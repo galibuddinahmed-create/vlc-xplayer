@@ -1,0 +1,111 @@
+package com.vlcxplayer.app.data.local
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+
+private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "xplayer_prefs")
+
+enum class SortOrder(val label: String) {
+    DATE_DESC("Date (Newest)"),
+    NAME_ASC("Name (A–Z)"),
+    SIZE_DESC("Size (Largest)"),
+    DURATION_DESC("Length (Longest)")
+}
+
+enum class LibraryTab {
+    FOLDERS,
+    ALL_VIDEOS,
+    STREAMS
+}
+
+data class AppSettings(
+    val oledDarkMode: Boolean = true,
+    val autoMatchLocalSubtitles: Boolean = true,
+    val localSubtitleFolderUri: String = "",
+    val subtitleLanguage: String = "eng",
+    val openSubtitlesApiKey: String = "",
+    val subDlApiKey: String = "",
+    val autoSyncOnDownload: Boolean = true,
+    val hardwareAcceleration: Boolean = true,
+    val isGridView: Boolean = false,
+    val sortOrder: SortOrder = SortOrder.DATE_DESC
+)
+
+class UserPreferences(private val context: Context) {
+    private object Keys {
+        val OLED_DARK_MODE = booleanPreferencesKey("oled_dark_mode")
+        val AUTO_MATCH_LOCAL_SUBS = booleanPreferencesKey("auto_match_local_subs")
+        val LOCAL_SUB_FOLDER_URI = stringPreferencesKey("local_sub_folder_uri")
+        val SUBTITLE_LANG = stringPreferencesKey("subtitle_lang")
+        val OS_API_KEY = stringPreferencesKey("os_api_key")
+        val SUBDL_API_KEY = stringPreferencesKey("subdl_api_key")
+        val AUTO_SYNC = booleanPreferencesKey("auto_sync_on_download")
+        val HW_ACCEL = booleanPreferencesKey("hw_accel")
+        val GRID_VIEW = booleanPreferencesKey("grid_view")
+        val SORT_ORDER = stringPreferencesKey("sort_order")
+    }
+
+    val settings: Flow<AppSettings> = context.dataStore.data.map { prefs ->
+        AppSettings(
+            oledDarkMode = prefs[Keys.OLED_DARK_MODE] ?: true,
+            autoMatchLocalSubtitles = prefs[Keys.AUTO_MATCH_LOCAL_SUBS] ?: true,
+            localSubtitleFolderUri = prefs[Keys.LOCAL_SUB_FOLDER_URI] ?: "",
+            subtitleLanguage = prefs[Keys.SUBTITLE_LANG] ?: "eng",
+            openSubtitlesApiKey = prefs[Keys.OS_API_KEY] ?: "",
+            subDlApiKey = prefs[Keys.SUBDL_API_KEY] ?: "",
+            autoSyncOnDownload = prefs[Keys.AUTO_SYNC] ?: true,
+            hardwareAcceleration = prefs[Keys.HW_ACCEL] ?: true,
+            isGridView = prefs[Keys.GRID_VIEW] ?: false,
+            sortOrder = runCatching {
+                SortOrder.valueOf(prefs[Keys.SORT_ORDER] ?: SortOrder.DATE_DESC.name)
+            }.getOrDefault(SortOrder.DATE_DESC)
+        )
+    }
+
+    suspend fun setOledDarkMode(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.OLED_DARK_MODE] = enabled }
+    }
+
+    suspend fun setAutoMatchLocalSubtitles(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.AUTO_MATCH_LOCAL_SUBS] = enabled }
+    }
+
+    suspend fun setLocalSubtitleFolderUri(uri: String) {
+        context.dataStore.edit { it[Keys.LOCAL_SUB_FOLDER_URI] = uri }
+    }
+
+    suspend fun setSubtitleLanguage(lang: String) {
+        context.dataStore.edit { it[Keys.SUBTITLE_LANG] = lang }
+    }
+
+    suspend fun setOpenSubtitlesApiKey(key: String) {
+        context.dataStore.edit { it[Keys.OS_API_KEY] = key.trim() }
+    }
+
+    suspend fun setSubDlApiKey(key: String) {
+        context.dataStore.edit { it[Keys.SUBDL_API_KEY] = key.trim() }
+    }
+
+    suspend fun setAutoSyncOnDownload(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.AUTO_SYNC] = enabled }
+    }
+
+    suspend fun setHardwareAcceleration(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.HW_ACCEL] = enabled }
+    }
+
+    suspend fun setGridView(grid: Boolean) {
+        context.dataStore.edit { it[Keys.GRID_VIEW] = grid }
+    }
+
+    suspend fun setSortOrder(order: SortOrder) {
+        context.dataStore.edit { it[Keys.SORT_ORDER] = order.name }
+    }
+}

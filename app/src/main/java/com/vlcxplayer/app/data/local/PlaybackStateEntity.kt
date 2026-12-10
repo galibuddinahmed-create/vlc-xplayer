@@ -1,0 +1,26 @@
+package com.vlcxplayer.app.data.local
+
+import androidx.room.Entity
+import androidx.room.PrimaryKey
+
+@Entity(tableName = "playback_states")
+data class PlaybackStateEntity(
+    @PrimaryKey
+    val uriString: String,
+    val title: String,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val externalSubtitlePath: String? = null,
+    val subtitleDelayMs: Long = 0L,
+    val audioDelayMs: Long = 0L,
+    val playbackSpeed: Float = 1.0f,
+    val lastPlayedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "stream_history")
+data class StreamHistoryEntity(
+    @PrimaryKey
+    val url: String,
+    val title: String,
+    val addedAt: Long = System.currentTimeMillis()
+)
