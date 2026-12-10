@@ -1,6 +1,7 @@
 package com.vlcxplayer.app.ui.library
 
 import android.app.Application
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.vlcxplayer.app.XPlayerApplication
@@ -9,9 +10,12 @@ import com.vlcxplayer.app.data.local.LibraryTab
 import com.vlcxplayer.app.data.local.PlaybackStateEntity
 import com.vlcxplayer.app.data.local.SortOrder
 import com.vlcxplayer.app.data.local.StreamHistoryEntity
+import com.vlcxplayer.app.data.media.Formatters
 import com.vlcxplayer.app.data.media.MediaStoreRepository
 import com.vlcxplayer.app.data.media.VideoFolder
 import com.vlcxplayer.app.data.media.VideoItem
+import com.vlcxplayer.app.data.media.VideoRowUiModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -20,19 +24,20 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
+@Immutable
 data class LibraryUiState(
     val isInitialLoading: Boolean = true,
     val isRefreshing: Boolean = false,
-    val videos: List<VideoItem> = emptyList(),
+    val videos: List<VideoRowUiModel> = emptyList(),
     val folders: List<VideoFolder> = emptyList(),
     val selectedFolder: VideoFolder? = null,
     val activeTab: LibraryTab = LibraryTab.FOLDERS,
     val searchQuery: String = "",
     val isSearchActive: Boolean = false,
-    val playbackStates: Map<String, PlaybackStateEntity> = emptyMap(),
     val lastPlayed: PlaybackStateEntity? = null,
     val streamHistory: List<StreamHistoryEntity> = emptyList(),
     val settings: AppSettings = AppSettings(),
@@ -79,7 +84,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         val searchOpen = uiFlags.second
         val banner = uiFlags.third
 
-        val statesList = persisted.first
+        val statesMap = persisted.first.associateBy { it.uriString }
         val lastPlayed = persisted.second
         val streams = persisted.third
         val settings = persisted.fourth
@@ -96,40 +101,62 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             }
         }
 
-        val folders = filtered.groupBy { it.bucketId }
-            .map { (bucketId, items) ->
+        // Precompute all formatted UI strings & progress on Dispatchers.Default so UI thread does zero work during scroll!
+        val rowModels = filtered.map { video ->
+            val st = statesMap[video.uri.toString()]
+            val total = if (video.durationMs > 0L) video.durationMs else (st?.durationMs ?: 0L)
+            val progress = if (st != null && total > 0L) {
+                (st.positionMs.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+            } else 0f
+
+            VideoRowUiModel(
+                video = video,
+                durationText = Formatters.formatDuration(video.durationMs),
+                sizeText = Formatters.formatFileSize(video.sizeBytes),
+                dimensionsText = if (video.width > 0 && video.height > 0) "${video.width}×${video.height}" else "",
+                resolutionBadge = video.resolutionBadge,
+                progress = progress,
+                hasSubtitle = st?.externalSubtitlePath != null,
+                hasResume = st != null && st.positionMs > 5_000L
+            )
+        }
+
+        val folders = rowModels.groupBy { it.video.bucketId }
+            .map { (bucketId, rows) ->
+                val totalBytes = rows.sumOf { it.video.sizeBytes }
+                val unwatched = rows.count { !it.hasResume }
                 VideoFolder(
                     bucketId = bucketId,
-                    name = items.firstOrNull()?.folderName ?: "Folder",
-                    videos = items,
-                    totalSizeBytes = items.sumOf { it.sizeBytes },
-                    coverUri = items.firstOrNull()?.uri
+                    name = rows.firstOrNull()?.video?.folderName ?: "Folder",
+                    videos = rows,
+                    videoCount = rows.size,
+                    totalSizeText = Formatters.formatFileSize(totalBytes),
+                    unwatchedCount = unwatched,
+                    coverUri = rows.firstOrNull()?.video?.uri
                 )
             }
-            .sortedByDescending { it.videos.size }
+            .sortedByDescending { it.videoCount }
 
         val selectedFolder = folderId?.let { id -> folders.firstOrNull { it.bucketId == id } }
 
         LibraryUiState(
             isInitialLoading = initLoad,
             isRefreshing = refreshing,
-            videos = filtered,
+            videos = rowModels,
             folders = folders,
             selectedFolder = selectedFolder,
             activeTab = tab,
             searchQuery = query,
             isSearchActive = searchOpen,
-            playbackStates = statesList.associateBy { it.uriString },
             lastPlayed = lastPlayed,
             streamHistory = streams,
             settings = settings,
             autoRefreshBanner = banner
         )
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), LibraryUiState())
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), LibraryUiState())
 
-    /**
-     * Starts live MediaStore ContentObserver so newly downloaded videos appear automatically.
-     */
     fun startAutoRefreshObserver() {
         if (observerStarted) return
         observerStarted = true

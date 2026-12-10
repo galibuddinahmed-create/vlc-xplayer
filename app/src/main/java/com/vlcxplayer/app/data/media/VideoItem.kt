@@ -1,7 +1,9 @@
 package com.vlcxplayer.app.data.media
 
 import android.net.Uri
+import androidx.compose.runtime.Immutable
 
+@Immutable
 data class VideoItem(
     val id: Long,
     val uri: Uri,
@@ -28,11 +30,26 @@ data class VideoItem(
         }
 }
 
+@Immutable
+data class VideoRowUiModel(
+    val video: VideoItem,
+    val durationText: String,
+    val sizeText: String,
+    val dimensionsText: String,
+    val resolutionBadge: String?,
+    val progress: Float,
+    val hasSubtitle: Boolean,
+    val hasResume: Boolean
+)
+
+@Immutable
 data class VideoFolder(
     val bucketId: String,
     val name: String,
-    val videos: List<VideoItem>,
-    val totalSizeBytes: Long,
+    val videos: List<VideoRowUiModel>,
+    val videoCount: Int,
+    val totalSizeText: String,
+    val unwatchedCount: Int,
     val coverUri: Uri?
 )
 

@@ -1,11 +1,13 @@
 package com.vlcxplayer.app
 
 import android.app.Application
+import android.graphics.Bitmap
 import coil.ImageLoader
 import coil.ImageLoaderFactory
-import coil.decode.VideoFrameDecoder
+import coil.memory.MemoryCache
 import com.vlcxplayer.app.data.local.AppDatabase
 import com.vlcxplayer.app.data.local.UserPreferences
+import com.vlcxplayer.app.data.media.FastVideoThumbFetcher
 
 class XPlayerApplication : Application(), ImageLoaderFactory {
 
@@ -24,9 +26,16 @@ class XPlayerApplication : Application(), ImageLoaderFactory {
     override fun newImageLoader(): ImageLoader {
         return ImageLoader.Builder(this)
             .components {
-                add(VideoFrameDecoder.Factory())
+                add(FastVideoThumbFetcher.Factory(this@XPlayerApplication))
             }
-            .crossfade(true)
+            .memoryCache {
+                MemoryCache.Builder(this)
+                    .maxSizePercent(0.28)
+                    .build()
+            }
+            .bitmapConfig(Bitmap.Config.RGB_565)
+            .allowHardware(true)
+            .crossfade(false)
             .build()
     }
 }

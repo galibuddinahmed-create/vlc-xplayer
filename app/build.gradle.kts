@@ -13,8 +13,8 @@ android {
         applicationId = "com.vlcxplayer.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.0.1"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -23,7 +23,9 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            signingConfig = signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -59,6 +61,7 @@ kotlin {
 
 dependencies {
     implementation(libs.androidx.core.ktx)
+    implementation("androidx.fragment:fragment-ktx:1.8.5")
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
     implementation(libs.androidx.lifecycle.runtime.compose)
@@ -87,9 +90,8 @@ dependencies {
     implementation(libs.okhttp)
     implementation(libs.gson)
 
-    // Video thumbnails
+    // Video thumbnails (OS-cached FastVideoThumbFetcher + Coil)
     implementation(libs.coil.compose)
-    implementation(libs.coil.video)
 
     // Coroutines
     implementation(libs.kotlinx.coroutines.android)

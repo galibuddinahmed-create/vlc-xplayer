@@ -7,6 +7,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -58,7 +59,6 @@ import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
@@ -89,7 +89,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
-import coil.request.videoFramePercent
 import com.vlcxplayer.app.data.local.LibraryTab
 import com.vlcxplayer.app.data.local.PlaybackStateEntity
 import com.vlcxplayer.app.data.local.SortOrder
@@ -97,6 +96,7 @@ import com.vlcxplayer.app.data.local.StreamHistoryEntity
 import com.vlcxplayer.app.data.media.Formatters
 import com.vlcxplayer.app.data.media.VideoFolder
 import com.vlcxplayer.app.data.media.VideoItem
+import com.vlcxplayer.app.data.media.VideoRowUiModel
 import com.vlcxplayer.app.ui.theme.LocalXColors
 import com.vlcxplayer.app.ui.theme.XBadgeBg
 import com.vlcxplayer.app.ui.theme.XCyanAccent
@@ -107,6 +107,10 @@ import com.vlcxplayer.app.ui.theme.XOrangeGlow
 import com.vlcxplayer.app.ui.theme.XTextMuted
 import com.vlcxplayer.app.ui.theme.XTextPrimary
 import com.vlcxplayer.app.ui.theme.XTextSecondary
+
+private val CardShape = RoundedCornerShape(14.dp)
+private val ThumbShape = RoundedCornerShape(10.dp)
+private val BadgeShape = RoundedCornerShape(4.dp)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -184,7 +188,7 @@ fun LibraryScreen(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = "${state.selectedFolder.videos.size} videos  •  ${Formatters.formatFileSize(state.selectedFolder.totalSizeBytes)}",
+                                    text = "${state.selectedFolder.videoCount} videos  •  ${state.selectedFolder.totalSizeText}",
                                     fontSize = 11.sp,
                                     color = XTextSecondary
                                 )
@@ -379,11 +383,13 @@ fun LibraryScreen(
                     ) {
                         when {
                             state.selectedFolder != null -> {
+                                val playlist = remember(state.selectedFolder.videos) {
+                                    state.selectedFolder.videos.map { it.video }
+                                }
                                 VideoCollectionView(
-                                    videos = state.selectedFolder.videos,
-                                    playbackStates = state.playbackStates,
+                                    rows = state.selectedFolder.videos,
                                     isGrid = state.settings.isGridView,
-                                    onVideoClick = { video -> onPlayVideo(video, state.selectedFolder.videos) }
+                                    onVideoClick = { video -> onPlayVideo(video, playlist) }
                                 )
                             }
                             state.activeTab == LibraryTab.FOLDERS -> {
@@ -392,7 +398,6 @@ fun LibraryScreen(
                                 } else {
                                     FolderListView(
                                         folders = state.folders,
-                                        playbackStates = state.playbackStates,
                                         lastPlayed = state.lastPlayed,
                                         onResumeLastPlayed = onResumeLastPlayed,
                                         onFolderClick = onOpenFolder
@@ -403,11 +408,11 @@ fun LibraryScreen(
                                 if (state.videos.isEmpty()) {
                                     EmptyLibraryView(onRefresh = onRefresh, onPickSingleVideo = onPickSingleVideo)
                                 } else {
+                                    val playlist = remember(state.videos) { state.videos.map { it.video } }
                                     VideoCollectionView(
-                                        videos = state.videos,
-                                        playbackStates = state.playbackStates,
+                                        rows = state.videos,
                                         isGrid = state.settings.isGridView,
-                                        onVideoClick = { video -> onPlayVideo(video, state.videos) }
+                                        onVideoClick = { video -> onPlayVideo(video, playlist) }
                                     )
                                 }
                             }
@@ -416,7 +421,6 @@ fun LibraryScreen(
                 }
             }
 
-            // Sleek live Auto-Refresh toast pill when new downloads appear
             AnimatedVisibility(
                 visible = state.autoRefreshBanner != null,
                 enter = slideInVertically(initialOffsetY = { -it }) + fadeIn(),
@@ -464,12 +468,13 @@ fun LibraryScreen(
 @Composable
 private fun FolderListView(
     folders: List<VideoFolder>,
-    playbackStates: Map<String, PlaybackStateEntity>,
     lastPlayed: PlaybackStateEntity?,
     onResumeLastPlayed: (PlaybackStateEntity) -> Unit,
     onFolderClick: (VideoFolder) -> Unit
 ) {
     val colors = LocalXColors.current
+    val cardBorder = remember(colors.border) { BorderStroke(0.75.dp, colors.border) }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
@@ -484,79 +489,75 @@ private fun FolderListView(
             }
         }
         items(folders, key = { it.bucketId }, contentType = { "folder" }) { folder ->
-            val unwatchedCount = remember(folder.videos, playbackStates) {
-                folder.videos.count { v ->
-                    val st = playbackStates[v.uri.toString()]
-                    st == null || st.positionMs < 5_000L
-                }
-            }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(colors.surface)
-                    .border(0.75.dp, colors.border, RoundedCornerShape(16.dp))
-                    .clickable { onFolderClick(folder) }
-                    .padding(10.dp),
-                verticalAlignment = Alignment.CenterVertically
+            Surface(
+                onClick = { onFolderClick(folder) },
+                color = colors.surface,
+                shape = CardShape,
+                border = cardBorder,
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Box(
-                    modifier = Modifier
-                        .width(86.dp)
-                        .height(58.dp)
-                        .clip(RoundedCornerShape(11.dp))
-                        .background(colors.surfaceElevated),
-                    contentAlignment = Alignment.Center
+                Row(
+                    modifier = Modifier.padding(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (folder.coverUri != null) {
-                        SmoothVideoThumb(uri = folder.coverUri, contentDescription = folder.name)
-                    }
                     Box(
                         modifier = Modifier
-                            .fillMaxSize()
-                            .background(Color(0x55000000))
-                    )
-                    Icon(
-                        imageVector = Icons.Default.Folder,
-                        contentDescription = null,
-                        tint = XOrangeBright,
-                        modifier = Modifier.size(24.dp)
-                    )
-                }
-
-                Spacer(Modifier.width(14.dp))
-
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = folder.name,
-                            color = XTextPrimary,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false)
-                        )
-                        if (unwatchedCount > 0) {
-                            Spacer(Modifier.width(8.dp))
-                            Box(
-                                modifier = Modifier
-                                    .size(6.dp)
-                                    .clip(CircleShape)
-                                    .background(XOrange)
-                            )
+                            .width(86.dp)
+                            .height(56.dp)
+                            .clip(ThumbShape)
+                            .background(colors.surfaceElevated),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (folder.coverUri != null) {
+                            FastThumbImage(uri = folder.coverUri, contentDescription = folder.name)
                         }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color(0x52000000))
+                        )
+                        Icon(
+                            imageVector = Icons.Default.Folder,
+                            contentDescription = null,
+                            tint = XOrangeBright,
+                            modifier = Modifier.size(22.dp)
+                        )
                     }
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = "${folder.videos.size} videos  •  ${Formatters.formatFileSize(folder.totalSizeBytes)}",
-                        color = XTextSecondary,
-                        fontSize = 12.sp
-                    )
+
+                    Spacer(Modifier.width(14.dp))
+
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = folder.name,
+                                color = XTextPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            if (folder.unwatchedCount > 0) {
+                                Spacer(Modifier.width(8.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(XOrange)
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = "${folder.videoCount} videos  •  ${folder.totalSizeText}",
+                            color = XTextSecondary,
+                            fontSize = 12.sp
+                        )
+                    }
                 }
             }
         }
-        item { Spacer(Modifier.height(74.dp)) }
+        item(key = "spacer") { Spacer(Modifier.height(74.dp)) }
     }
 }
 
@@ -569,85 +570,77 @@ private fun ContinueWatchingCard(
     val progress = if (state.durationMs > 0) {
         (state.positionMs.toFloat() / state.durationMs.toFloat()).coerceIn(0f, 1f)
     } else 0f
+    val thumbUri = remember(state.uriString) { Uri.parse(state.uriString) }
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(colors.surface)
-            .border(0.75.dp, XOrange.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
-            .clickable(onClick = onClick)
-            .padding(12.dp)
+    Surface(
+        onClick = onClick,
+        color = colors.surface,
+        shape = CardShape,
+        border = BorderStroke(0.75.dp, XOrange.copy(alpha = 0.35f)),
+        modifier = Modifier.fillMaxWidth()
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                modifier = Modifier
-                    .width(72.dp)
-                    .height(44.dp)
-                    .clip(RoundedCornerShape(9.dp))
-                    .background(colors.surfaceElevated),
-                contentAlignment = Alignment.Center
-            ) {
-                SmoothVideoThumb(uri = Uri.parse(state.uriString), contentDescription = state.title)
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     modifier = Modifier
-                        .size(26.dp)
-                        .clip(CircleShape)
-                        .background(XOrange.copy(alpha = 0.92f)),
+                        .width(72.dp)
+                        .height(44.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(colors.surfaceElevated),
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(Icons.Default.PlayArrow, contentDescription = "Resume", tint = Color.White, modifier = Modifier.size(16.dp))
+                    FastThumbImage(uri = thumbUri, contentDescription = state.title)
+                    Box(
+                        modifier = Modifier
+                            .size(26.dp)
+                            .clip(CircleShape)
+                            .background(XOrange.copy(alpha = 0.92f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = "Resume", tint = Color.White, modifier = Modifier.size(16.dp))
+                    }
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "CONTINUE WATCHING",
+                        color = XOrangeBright,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.8.sp
+                    )
+                    Text(
+                        text = state.title,
+                        color = XTextPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "${Formatters.formatDuration(state.positionMs)} / ${Formatters.formatDuration(state.durationMs)}",
+                        color = XTextSecondary,
+                        fontSize = 11.sp
+                    )
+                }
+                if (state.externalSubtitlePath != null) {
+                    Icon(
+                        imageVector = Icons.Default.ClosedCaption,
+                        contentDescription = "Subtitle Attached",
+                        tint = XCyanAccent,
+                        modifier = Modifier.size(18.dp)
+                    )
                 }
             }
-            Spacer(Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "CONTINUE WATCHING",
-                    color = XOrangeBright,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 0.8.sp
-                )
-                Text(
-                    text = state.title,
-                    color = XTextPrimary,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = "${Formatters.formatDuration(state.positionMs)} / ${Formatters.formatDuration(state.durationMs)}",
-                    color = XTextSecondary,
-                    fontSize = 11.sp
-                )
-            }
-            if (state.externalSubtitlePath != null) {
-                Icon(
-                    imageVector = Icons.Default.ClosedCaption,
-                    contentDescription = "Subtitle Attached",
-                    tint = XCyanAccent,
-                    modifier = Modifier.size(18.dp)
-                )
-            }
+            Spacer(Modifier.height(10.dp))
+            LightweightProgressBar(progress = progress, trackColor = colors.border)
         }
-        Spacer(Modifier.height(10.dp))
-        LinearProgressIndicator(
-            progress = { progress },
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(2.5.dp)
-                .clip(RoundedCornerShape(2.dp)),
-            color = XOrange,
-            trackColor = colors.border
-        )
     }
 }
 
 @Composable
 private fun VideoCollectionView(
-    videos: List<VideoItem>,
-    playbackStates: Map<String, PlaybackStateEntity>,
+    rows: List<VideoRowUiModel>,
     isGrid: Boolean,
     onVideoClick: (VideoItem) -> Unit
 ) {
@@ -659,12 +652,8 @@ private fun VideoCollectionView(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            items(videos, key = { it.id }, contentType = { "video_grid" }) { video ->
-                VideoGridCard(
-                    video = video,
-                    playbackState = playbackStates[video.uri.toString()],
-                    onClick = { onVideoClick(video) }
-                )
+            items(rows, key = { it.video.id }, contentType = { "video_grid" }) { row ->
+                VideoGridCard(row = row, onClick = { onVideoClick(row.video) })
             }
         }
     } else {
@@ -673,80 +662,67 @@ private fun VideoCollectionView(
             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(9.dp)
         ) {
-            items(videos, key = { it.id }, contentType = { "video_list" }) { video ->
-                VideoListCard(
-                    video = video,
-                    playbackState = playbackStates[video.uri.toString()],
-                    onClick = { onVideoClick(video) }
-                )
+            items(rows, key = { it.video.id }, contentType = { "video_list" }) { row ->
+                VideoListCard(row = row, onClick = { onVideoClick(row.video) })
             }
-            item { Spacer(Modifier.height(74.dp)) }
+            item(key = "spacer") { Spacer(Modifier.height(74.dp)) }
         }
     }
 }
 
 @Composable
 private fun VideoListCard(
-    video: VideoItem,
-    playbackState: PlaybackStateEntity?,
+    row: VideoRowUiModel,
     onClick: () -> Unit
 ) {
     val colors = LocalXColors.current
-    val progress = computeProgress(video.durationMs, playbackState)
+    val cardBorder = remember(colors.border) { BorderStroke(0.75.dp, colors.border) }
 
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(15.dp))
-            .background(colors.surface)
-            .border(0.75.dp, colors.border, RoundedCornerShape(15.dp))
-            .clickable(onClick = onClick)
-            .padding(9.dp),
-        verticalAlignment = Alignment.CenterVertically
+    Surface(
+        onClick = onClick,
+        color = colors.surface,
+        shape = CardShape,
+        border = cardBorder,
+        modifier = Modifier.fillMaxWidth()
     ) {
-        VideoThumbnailBox(
-            video = video,
-            progress = progress,
-            hasSubtitle = playbackState?.externalSubtitlePath != null,
-            modifier = Modifier
-                .width(122.dp)
-                .height(70.dp)
-        )
-        Spacer(Modifier.width(12.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = video.displayName,
-                color = XTextPrimary,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                lineHeight = 18.sp
+        Row(
+            modifier = Modifier.padding(9.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            VideoThumbnailBox(
+                row = row,
+                modifier = Modifier
+                    .width(122.dp)
+                    .height(70.dp)
             )
-            Spacer(Modifier.height(6.dp))
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = Formatters.formatFileSize(video.sizeBytes),
-                    color = XTextSecondary,
-                    fontSize = 11.sp
+                    text = row.video.displayName,
+                    color = XTextPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    lineHeight = 18.sp
                 )
-                if (video.width > 0 && video.height > 0) {
-                    Text(
-                        text = "${video.width}×${video.height}",
-                        color = XTextMuted,
-                        fontSize = 11.sp
-                    )
-                }
-                if (playbackState != null && playbackState.positionMs > 5_000L) {
-                    Text(
-                        text = "Resume",
-                        color = XOrangeBright,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold
-                    )
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(text = row.sizeText, color = XTextSecondary, fontSize = 11.sp)
+                    if (row.dimensionsText.isNotEmpty()) {
+                        Text(text = row.dimensionsText, color = XTextMuted, fontSize = 11.sp)
+                    }
+                    if (row.hasResume) {
+                        Text(
+                            text = "Resume",
+                            color = XOrangeBright,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                 }
             }
         }
@@ -755,83 +731,73 @@ private fun VideoListCard(
 
 @Composable
 private fun VideoGridCard(
-    video: VideoItem,
-    playbackState: PlaybackStateEntity?,
+    row: VideoRowUiModel,
     onClick: () -> Unit
 ) {
     val colors = LocalXColors.current
-    val progress = computeProgress(video.durationMs, playbackState)
+    val cardBorder = remember(colors.border) { BorderStroke(0.75.dp, colors.border) }
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(15.dp))
-            .background(colors.surface)
-            .border(0.75.dp, colors.border, RoundedCornerShape(15.dp))
-            .clickable(onClick = onClick)
+    Surface(
+        onClick = onClick,
+        color = colors.surface,
+        shape = CardShape,
+        border = cardBorder,
+        modifier = Modifier.fillMaxWidth()
     ) {
-        VideoThumbnailBox(
-            video = video,
-            progress = progress,
-            hasSubtitle = playbackState?.externalSubtitlePath != null,
-            modifier = Modifier
-                .fillMaxWidth()
-                .aspectRatio(16f / 10f)
-        )
-        Column(modifier = Modifier.padding(10.dp)) {
-            Text(
-                text = video.displayName,
-                color = XTextPrimary,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                lineHeight = 17.sp
+        Column {
+            VideoThumbnailBox(
+                row = row,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(16f / 10f)
             )
-            Spacer(Modifier.height(4.dp))
-            Text(
-                text = Formatters.formatFileSize(video.sizeBytes),
-                color = XTextSecondary,
-                fontSize = 11.sp
-            )
+            Column(modifier = Modifier.padding(10.dp)) {
+                Text(
+                    text = row.video.displayName,
+                    color = XTextPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    lineHeight = 17.sp
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(text = row.sizeText, color = XTextSecondary, fontSize = 11.sp)
+            }
         }
     }
 }
 
 @Composable
 private fun VideoThumbnailBox(
-    video: VideoItem,
-    progress: Float,
-    hasSubtitle: Boolean,
+    row: VideoRowUiModel,
     modifier: Modifier = Modifier
 ) {
     val colors = LocalXColors.current
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(10.dp))
+            .clip(ThumbShape)
             .background(colors.surfaceElevated)
     ) {
-        SmoothVideoThumb(uri = video.uri, contentDescription = video.title)
+        FastThumbImage(uri = row.video.uri, contentDescription = row.video.title)
 
-        video.resolutionBadge?.let { badge ->
+        row.resolutionBadge?.let { badge ->
             Box(
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .padding(5.dp)
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(if (badge == "4K") XOrange else XBadgeBg)
+                    .background(if (badge == "4K") XOrange else XBadgeBg, BadgeShape)
                     .padding(horizontal = 5.dp, vertical = 1.dp)
             ) {
                 Text(badge, color = Color.White, fontSize = 9.sp, fontWeight = FontWeight.Bold)
             }
         }
-        if (hasSubtitle) {
+        if (row.hasSubtitle) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(5.dp)
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(XBadgeBg)
+                    .background(XBadgeBg, BadgeShape)
                     .padding(horizontal = 4.dp, vertical = 1.dp)
             ) {
                 Text("SRT", color = XCyanAccent, fontSize = 9.sp, fontWeight = FontWeight.Bold)
@@ -841,43 +807,59 @@ private fun VideoThumbnailBox(
             modifier = Modifier
                 .align(Alignment.BottomEnd)
                 .padding(5.dp)
-                .clip(RoundedCornerShape(4.dp))
-                .background(XBadgeBg)
+                .background(XBadgeBg, BadgeShape)
                 .padding(horizontal = 5.dp, vertical = 1.dp)
         ) {
             Text(
-                text = Formatters.formatDuration(video.durationMs),
+                text = row.durationText,
                 color = Color.White,
                 fontSize = 10.sp,
                 fontWeight = FontWeight.SemiBold
             )
         }
-        if (progress > 0.01f) {
-            LinearProgressIndicator(
-                progress = { progress },
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .height(2.5.dp),
-                color = XOrange,
-                trackColor = Color(0x66000000)
+        if (row.progress > 0.01f) {
+            LightweightProgressBar(
+                progress = row.progress,
+                trackColor = Color(0x66000000),
+                modifier = Modifier.align(Alignment.BottomCenter)
             )
         }
     }
 }
 
+@Composable
+private fun LightweightProgressBar(
+    progress: Float,
+    trackColor: Color,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(2.5.dp)
+            .background(trackColor)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth(progress.coerceIn(0f, 1f))
+                .height(2.5.dp)
+                .background(XOrange)
+        )
+    }
+}
+
 /**
- * Memory-efficient video frame loader sized strictly to thumbnail bounds for buttery-smooth scrolling.
+ * Zero-jank OS + Disk-cached video thumbnail image (no crossfade allocation during flings).
  */
 @Composable
-private fun SmoothVideoThumb(uri: Uri, contentDescription: String) {
+private fun FastThumbImage(uri: Uri, contentDescription: String) {
     val context = LocalContext.current
     val request = remember(uri) {
         ImageRequest.Builder(context)
             .data(uri)
-            .size(360, 220)
-            .videoFramePercent(0.15)
-            .crossfade(180)
+            .memoryCacheKey(uri.toString())
+            .size(320, 192)
+            .crossfade(false)
             .build()
     }
     AsyncImage(
@@ -908,9 +890,8 @@ private fun NetworkStreamTab(
             Surface(
                 color = colors.surface,
                 shape = RoundedCornerShape(16.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .border(0.75.dp, colors.border, RoundedCornerShape(16.dp))
+                border = BorderStroke(0.75.dp, colors.border),
+                modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1096,11 +1077,4 @@ private fun EmptyLibraryView(
             }
         }
     }
-}
-
-private fun computeProgress(durationMs: Long, state: PlaybackStateEntity?): Float {
-    if (state == null) return 0f
-    val total = if (durationMs > 0) durationMs else state.durationMs
-    if (total <= 0L) return 0f
-    return (state.positionMs.toFloat() / total.toFloat()).coerceIn(0f, 1f)
 }
