@@ -219,8 +219,9 @@ fun LibraryScreen(
                                     if (state.folders.isEmpty()) {
                                         EmptyLibraryView(onRefresh = onRefresh, onPickSingleVideo = onPickSingleVideo)
                                     } else {
-                                        FolderGalleryView(
+                                        FolderCollectionView(
                                             folders = state.folders,
+                                            isGrid = state.settings.isGridView,
                                             recentlyWatched = state.recentlyWatched,
                                             historyExpanded = historyExpanded,
                                             onToggleHistoryExpanded = { historyExpanded = !historyExpanded },
@@ -401,7 +402,7 @@ private fun VeloHeader(
             HeaderIconPill(onClick = { onToggleSearch(true) }) {
                 Icon(Icons.Default.Search, contentDescription = "Search", tint = XTextPrimary, modifier = Modifier.size(18.dp))
             }
-            if (state.activeTab == LibraryTab.ALL_VIDEOS) {
+            if (state.activeTab != LibraryTab.STREAMS) {
                 HeaderIconPill(onClick = onToggleGridView) {
                     Icon(
                         imageVector = if (state.settings.isGridView) Icons.AutoMirrored.Filled.ViewList else Icons.Default.GridView,
@@ -410,8 +411,6 @@ private fun VeloHeader(
                         modifier = Modifier.size(18.dp)
                     )
                 }
-            }
-            if (state.activeTab != LibraryTab.STREAMS) {
                 Box {
                     HeaderIconPill(onClick = { onSortMenuChange(true) }) {
                         Icon(Icons.AutoMirrored.Filled.Sort, contentDescription = "Sort", tint = XTextPrimary, modifier = Modifier.size(18.dp))
@@ -537,11 +536,13 @@ private fun DockItem(
 }
 
 /**
- * 2026 Cinema Folder Gallery + Expandable Continue Watching Section!
+ * 1-Column Default Library View (thumbnail on the left, full folder name & details on the right)
+ * with optional 2-Column Gallery toggle from the header.
  */
 @Composable
-private fun FolderGalleryView(
+private fun FolderCollectionView(
     folders: List<VideoFolder>,
+    isGrid: Boolean,
     recentlyWatched: List<PlaybackStateEntity>,
     historyExpanded: Boolean,
     onToggleHistoryExpanded: () -> Unit,
@@ -551,6 +552,121 @@ private fun FolderGalleryView(
 ) {
     val colors = LocalXColors.current
     val cardBorder = remember(colors.border) { BorderStroke(0.75.dp, colors.border) }
+
+    if (!isGrid) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 96.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            if (recentlyWatched.isNotEmpty()) {
+                item(key = "continue_watching_section", contentType = "continue") {
+                    ExpandableContinueWatchingSection(
+                        recentlyWatched = recentlyWatched,
+                        expanded = historyExpanded,
+                        onToggleExpanded = onToggleHistoryExpanded,
+                        onResumeWatched = onResumeWatched,
+                        onRemoveHistoryItem = onRemoveHistoryItem
+                    )
+                }
+            }
+
+            item(key = "folders_label", contentType = "header") {
+                Text(
+                    text = "FOLDERS",
+                    color = XTextMuted,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.2.sp,
+                    modifier = Modifier.padding(top = 6.dp, bottom = 2.dp)
+                )
+            }
+
+            items(folders, key = { it.bucketId }, contentType = { "folder_row" }) { folder ->
+                Surface(
+                    onClick = { onFolderClick(folder) },
+                    color = colors.surface,
+                    shape = CardShape,
+                    border = cardBorder,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(116.dp)
+                                .height(68.dp)
+                                .clip(ThumbShape)
+                                .background(colors.surfaceElevated),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (folder.coverUri != null) {
+                                FastThumbImage(uri = folder.coverUri, contentDescription = folder.name)
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(Color(0x45000000))
+                            )
+                            Icon(
+                                imageVector = Icons.Default.Folder,
+                                contentDescription = null,
+                                tint = XOrangeBright,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(5.dp)
+                                    .background(XBadgeBg, BadgeShape)
+                                    .padding(horizontal = 5.dp, vertical = 1.dp)
+                            ) {
+                                Text(
+                                    text = "${folder.videoCount}",
+                                    color = Color.White,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                        Spacer(Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = folder.name,
+                                    color = XTextPrimary,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    lineHeight = 19.sp,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                if (folder.unwatchedCount > 0) {
+                                    Spacer(Modifier.width(7.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .size(6.dp)
+                                            .clip(CircleShape)
+                                            .background(XOrangeBright)
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(5.dp))
+                            Text(
+                                text = "${folder.videoCount} videos  •  ${folder.totalSizeText}",
+                                color = XTextSecondary,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
 
     LazyVerticalGrid(
         columns = GridCells.Fixed(2),
@@ -957,7 +1073,7 @@ private fun VideoListCard(
                     color = XTextPrimary,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Medium,
-                    maxLines = 2,
+                    maxLines = 3,
                     overflow = TextOverflow.Ellipsis,
                     lineHeight = 18.sp
                 )
