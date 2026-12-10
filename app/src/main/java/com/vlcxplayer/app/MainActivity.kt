@@ -81,6 +81,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val importToVaultLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris: List<Uri> ->
+        if (uris.isNotEmpty()) {
+            viewModel.handleSharedMediaToVault(uris)
+        }
+    }
+
     private val deleteIntentSenderLauncher = registerForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
@@ -103,6 +111,7 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.BLACK)
         )
         checkAndRefreshPermission()
+        handleIncomingShareIntent(intent)
 
         lifecycleScope.launch {
             viewModel.events.collect { event ->
@@ -185,6 +194,11 @@ class MainActivity : ComponentActivity() {
                     onDeleteVaultSingle = { item -> viewModel.deleteVaultVideos(listOf(item)) },
                     onDeleteVaultSelected = viewModel::deleteSelectedVaultVideos,
                     onLoadVaultThumb = { item -> viewModel.loadVaultThumb(item) },
+                    onLoadVaultFullPhoto = { item -> viewModel.loadVaultFullPhoto(item) },
+                    onImportToVault = {
+                        openingVaultPlayer = true
+                        importToVaultLauncher.launch(arrayOf("image/*", "video/*"))
+                    },
                     onPlayStream = { url, title ->
                         viewModel.saveStream(url, title)
                         val cleanTitle = title.ifBlank { url.substringAfterLast('/').ifBlank { "Network Stream" } }
@@ -193,6 +207,44 @@ class MainActivity : ComponentActivity() {
                     onDeleteStream = viewModel::deleteStream,
                     onSaveSettings = viewModel::updateSettings
                 )
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingShareIntent(intent)
+    }
+
+    private fun handleIncomingShareIntent(intent: Intent?) {
+        if (intent == null) return
+        val action = intent.action
+        val mime = intent.type
+        when (action) {
+            Intent.ACTION_SEND -> {
+                val uri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+                if (uri != null) {
+                    viewModel.handleSharedMediaToVault(listOf(uri), mime)
+                    intent.action = null
+                }
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val uris: List<Uri> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java) ?: emptyList()
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM) ?: emptyList()
+                }
+                if (uris.isNotEmpty()) {
+                    viewModel.handleSharedMediaToVault(uris, mime)
+                    intent.action = null
+                }
             }
         }
     }
@@ -217,6 +269,7 @@ class MainActivity : ComponentActivity() {
             runCatching {
                 pendingDeleteUris = uris
                 pendingDeleteWasAfterVault = reasonAfterVault
+                openingVaultPlayer = true
                 val pi = MediaStore.createDeleteRequest(contentResolver, uris)
                 deleteIntentSenderLauncher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
             }.onFailure {

@@ -24,7 +24,10 @@ data class VaultVideoEntity(
     val encryptedThumbPath: String?,
     val originalFolderName: String,
     val addedAt: Long = System.currentTimeMillis()
-)
+) {
+    val isImage: Boolean
+        get() = mimeType.startsWith("image/", ignoreCase = true)
+}
 
 @Dao
 interface VaultDao {

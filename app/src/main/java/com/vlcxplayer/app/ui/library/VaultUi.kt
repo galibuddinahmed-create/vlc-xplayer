@@ -8,6 +8,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.rememberTransformableState
+import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -26,9 +30,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Backspace
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteForever
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
@@ -43,32 +51,39 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.vlcxplayer.app.data.local.VaultVideoEntity
 import com.vlcxplayer.app.data.media.Formatters
 import com.vlcxplayer.app.ui.theme.LocalXColors
 import com.vlcxplayer.app.ui.theme.XBadgeBg
 import com.vlcxplayer.app.ui.theme.XCyanAccent
+import com.vlcxplayer.app.ui.theme.XGlassBorder
+import com.vlcxplayer.app.ui.theme.XGlassPill
 import com.vlcxplayer.app.ui.theme.XGreenSuccess
 import com.vlcxplayer.app.ui.theme.XOrange
 import com.vlcxplayer.app.ui.theme.XOrangeBright
@@ -79,6 +94,12 @@ import com.vlcxplayer.app.ui.theme.XTextPrimary
 import com.vlcxplayer.app.ui.theme.XTextSecondary
 
 private const val PIN_LENGTH = 4
+
+private enum class VaultFilter(val label: String) {
+    ALL("All"),
+    PHOTOS("Photos"),
+    VIDEOS("Videos")
+}
 
 @Composable
 fun VaultPinPadScreen(
@@ -100,9 +121,9 @@ fun VaultPinPadScreen(
         else -> "Private Vault"
     }
     val subtext = subtitleOverride ?: when {
-        isSetupMode && firstPin == null -> "Choose a 4-digit passcode to protect your AES-256 encrypted videos."
+        isSetupMode && firstPin == null -> "Choose a 4-digit passcode to protect your AES-256 encrypted photos & videos."
         isSetupMode && firstPin != null -> "Re-enter your 4-digit passcode to confirm."
-        else -> "Enter your 4-digit passcode to unlock hidden videos."
+        else -> "Enter your 4-digit passcode to unlock hidden photos & videos."
     }
 
     fun submitDigit(d: String) {
@@ -172,7 +193,6 @@ fun VaultPinPadScreen(
         Text(subtext, color = XTextSecondary, fontSize = 12.sp, textAlign = TextAlign.Center)
         Spacer(Modifier.height(22.dp))
 
-        // PIN Dots
         Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
             repeat(PIN_LENGTH) { i ->
                 val filled = i < entered.length
@@ -197,7 +217,6 @@ fun VaultPinPadScreen(
 
         Spacer(Modifier.height(18.dp))
 
-        // Clean OLED Keypad
         val rows = listOf(
             listOf("1", "2", "3"),
             listOf("4", "5", "6"),
@@ -251,18 +270,32 @@ fun VaultUnlockedGallery(
     onRestoreSingle: (VaultVideoEntity) -> Unit,
     onDeleteSingle: (VaultVideoEntity) -> Unit,
     onLoadThumb: suspend (VaultVideoEntity) -> Bitmap?,
+    onLoadFullPhoto: suspend (VaultVideoEntity) -> Bitmap?,
     onLockNow: () -> Unit,
-    onAddFromLibrary: () -> Unit,
+    onImportPhotosOrVideos: () -> Unit,
     onChangePin: (currentPin: String, newPin: String, onResult: (Boolean) -> Unit) -> Unit
 ) {
     val colors = LocalXColors.current
     val cardBorder = remember(colors.border) { BorderStroke(0.75.dp, colors.border) }
     val inSelectionMode = selectedIds.isNotEmpty()
+    var activeFilter by remember { mutableStateOf(VaultFilter.ALL) }
     var confirmDeleteItem by remember { mutableStateOf<VaultVideoEntity?>(null) }
+    var confirmUnhideItem by remember { mutableStateOf<VaultVideoEntity?>(null) }
     var showChangePinDialog by remember { mutableStateOf(false) }
+    var viewingPhotoId by remember { mutableStateOf<String?>(null) }
+
+    val photos = remember(items) { items.filter { it.isImage } }
+    val videos = remember(items) { items.filter { !it.isImage } }
+    val displayed = remember(items, activeFilter) {
+        when (activeFilter) {
+            VaultFilter.ALL -> items
+            VaultFilter.PHOTOS -> photos
+            VaultFilter.VIDEOS -> videos
+        }
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // Vault Security Status Strip
+        // Vault Security Status Strip + Actions
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -276,7 +309,7 @@ fun VaultUnlockedGallery(
             ) {
                 Icon(Icons.Default.Security, contentDescription = null, tint = XCyanAccent, modifier = Modifier.size(15.dp))
                 Text(
-                    text = "AES-256 Vault  •  ${items.size} hidden",
+                    text = "AES-256  •  ${items.size} hidden",
                     color = XTextSecondary,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium
@@ -288,13 +321,23 @@ fun VaultUnlockedGallery(
                         .clip(RoundedCornerShape(999.dp))
                         .background(colors.surface)
                         .border(0.75.dp, colors.border, RoundedCornerShape(999.dp))
-                        .clickable { showChangePinDialog = true }
+                        .clickable(onClick = onImportPhotosOrVideos)
                         .padding(horizontal = 10.dp, vertical = 5.dp)
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Icon(Icons.Default.Key, contentDescription = null, tint = XTextSecondary, modifier = Modifier.size(13.dp))
-                        Text("PIN", color = XTextSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Icon(Icons.Default.Add, contentDescription = "Import", tint = XCyanAccent, modifier = Modifier.size(14.dp))
+                        Text("Import", color = XCyanAccent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                     }
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(colors.surface)
+                        .border(0.75.dp, colors.border, RoundedCornerShape(999.dp))
+                        .clickable { showChangePinDialog = true }
+                        .padding(horizontal = 9.dp, vertical = 5.dp)
+                ) {
+                    Icon(Icons.Default.Key, contentDescription = "Change PIN", tint = XTextSecondary, modifier = Modifier.size(14.dp))
                 }
                 Box(
                     modifier = Modifier
@@ -312,7 +355,21 @@ fun VaultUnlockedGallery(
             }
         }
 
-        if (items.isEmpty()) {
+        // All / Photos / Videos Filter Pills
+        if (items.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                VaultFilterChip("All (${items.size})", activeFilter == VaultFilter.ALL) { activeFilter = VaultFilter.ALL }
+                VaultFilterChip("Photos (${photos.size})", activeFilter == VaultFilter.PHOTOS) { activeFilter = VaultFilter.PHOTOS }
+                VaultFilterChip("Videos (${videos.size})", activeFilter == VaultFilter.VIDEOS) { activeFilter = VaultFilter.VIDEOS }
+            }
+        }
+
+        if (displayed.isEmpty()) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
@@ -330,23 +387,28 @@ fun VaultUnlockedGallery(
                     Icon(Icons.Default.Lock, contentDescription = null, tint = XOrangeBright, modifier = Modifier.size(30.dp))
                 }
                 Spacer(Modifier.height(16.dp))
-                Text("Your Vault is empty", color = XTextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    text = if (items.isEmpty()) "Your Private Vault is empty" else "No ${activeFilter.label.lowercase()} in Vault",
+                    color = XTextPrimary,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold
+                )
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = "Encrypt private videos with AES-256 so they disappear from Gallery & File Managers and play directly in Velo.",
+                    text = "Share pictures or videos from Gallery/Photos to \"Encrypt to Velo Vault\", or tap Import below.",
                     color = XTextSecondary,
                     fontSize = 13.sp,
                     textAlign = TextAlign.Center
                 )
                 Spacer(Modifier.height(20.dp))
                 Button(
-                    onClick = onAddFromLibrary,
+                    onClick = onImportPhotosOrVideos,
                     colors = ButtonDefaults.buttonColors(containerColor = XOrange),
                     shape = RoundedCornerShape(12.dp)
                 ) {
                     Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Select Videos to Encrypt", color = Color.White, fontWeight = FontWeight.SemiBold)
+                    Text("Import Photos or Videos", color = Color.White, fontWeight = FontWeight.SemiBold)
                 }
                 Spacer(Modifier.height(70.dp))
             }
@@ -356,7 +418,7 @@ fun VaultUnlockedGallery(
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 100.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                items(items, key = { it.id }, contentType = { "vault_row" }) { item ->
+                items(displayed, key = { it.id }, contentType = { "vault_row" }) { item ->
                     val isSelected = item.id in selectedIds
                     var menuOpen by remember { mutableStateOf(false) }
 
@@ -370,13 +432,14 @@ fun VaultUnlockedGallery(
                             .combinedClickable(
                                 onClick = {
                                     if (inSelectionMode) onToggleSelect(item.id)
+                                    else if (item.isImage) viewingPhotoId = item.id
                                     else onPlayVaultVideo(item)
                                 },
                                 onLongClick = { onToggleSelect(item.id) }
                             )
                     ) {
                         Row(
-                            modifier = Modifier.padding(10.dp),
+                            modifier = Modifier.padding(start = 10.dp, top = 10.dp, bottom = 10.dp, end = 6.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             VaultThumbBox(
@@ -397,14 +460,26 @@ fun VaultUnlockedGallery(
                                 )
                                 Spacer(Modifier.height(6.dp))
                                 Text(
-                                    text = "${Formatters.formatFileSize(item.sizeBytes)}  •  Encrypted",
+                                    text = "${if (item.isImage) "Photo" else "Video"}  •  ${Formatters.formatFileSize(item.sizeBytes)}",
                                     color = XCyanAccent,
                                     fontSize = 11.sp
                                 )
                             }
                             if (!inSelectionMode) {
+                                // Direct 1-tap Unhide / Make Normal button!
+                                IconButton(
+                                    onClick = { confirmUnhideItem = item },
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.LockOpen,
+                                        contentDescription = "Unhide / Restore to Gallery",
+                                        tint = XGreenSuccess,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
                                 Box {
-                                    IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(34.dp)) {
+                                    IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(32.dp)) {
                                         Icon(Icons.Default.MoreVert, contentDescription = "Options", tint = XTextSecondary, modifier = Modifier.size(18.dp))
                                     }
                                     DropdownMenu(
@@ -413,19 +488,25 @@ fun VaultUnlockedGallery(
                                         modifier = Modifier.background(colors.surfaceElevated)
                                     ) {
                                         DropdownMenuItem(
-                                            text = { Text("Play", color = XTextPrimary) },
-                                            leadingIcon = { Icon(Icons.Default.PlayArrow, null, tint = XOrangeBright) },
+                                            text = { Text(if (item.isImage) "View Photo" else "Play Video", color = XTextPrimary) },
+                                            leadingIcon = {
+                                                Icon(
+                                                    if (item.isImage) Icons.Default.Image else Icons.Default.PlayArrow,
+                                                    null,
+                                                    tint = XOrangeBright
+                                                )
+                                            },
                                             onClick = {
                                                 menuOpen = false
-                                                onPlayVaultVideo(item)
+                                                if (item.isImage) viewingPhotoId = item.id else onPlayVaultVideo(item)
                                             }
                                         )
                                         DropdownMenuItem(
-                                            text = { Text("Restore to Gallery", color = XGreenSuccess) },
+                                            text = { Text("Unhide (Make Normal)", color = XGreenSuccess) },
                                             leadingIcon = { Icon(Icons.Default.LockOpen, null, tint = XGreenSuccess) },
                                             onClick = {
                                                 menuOpen = false
-                                                onRestoreSingle(item)
+                                                confirmUnhideItem = item
                                             }
                                         )
                                         DropdownMenuItem(
@@ -444,6 +525,59 @@ fun VaultUnlockedGallery(
                 }
             }
         }
+    }
+
+    // Full-Screen Zoomable Encrypted Photo Viewer
+    val activePhotoIndex = viewingPhotoId?.let { id -> photos.indexOfFirst { it.id == id } } ?: -1
+    if (activePhotoIndex in photos.indices) {
+        VaultPhotoViewerDialog(
+            photos = photos,
+            currentIndex = activePhotoIndex,
+            onNavigate = { newIdx -> viewingPhotoId = photos.getOrNull(newIdx)?.id },
+            onLoadFullPhoto = onLoadFullPhoto,
+            onUnhide = { item ->
+                viewingPhotoId = null
+                onRestoreSingle(item)
+            },
+            onDelete = { item ->
+                viewingPhotoId = null
+                confirmDeleteItem = item
+            },
+            onDismiss = { viewingPhotoId = null }
+        )
+    }
+
+    // Confirm Unhide / Restore back to normal Gallery
+    confirmUnhideItem?.let { target ->
+        AlertDialog(
+            onDismissRequest = { confirmUnhideItem = null },
+            containerColor = colors.surface,
+            title = { Text("Unhide & Make Normal?", color = XTextPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                val dest = if (target.isImage) "Pictures/Velo Restored/" else "Movies/Velo Restored/"
+                Text(
+                    "\"${target.displayName}\" will be decrypted back to your normal phone gallery ($dest) and removed from the encrypted Vault.",
+                    color = XTextSecondary,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmUnhideItem = null
+                        onRestoreSingle(target)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = XGreenSuccess)
+                ) {
+                    Text("Unhide to Gallery", color = Color.Black, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmUnhideItem = null }) {
+                    Text("Cancel", color = XTextSecondary)
+                }
+            }
+        )
     }
 
     confirmDeleteItem?.let { target ->
@@ -491,6 +625,210 @@ fun VaultUnlockedGallery(
 }
 
 @Composable
+private fun VaultFilterChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    val colors = LocalXColors.current
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(if (selected) XOrange else colors.surface)
+            .border(0.75.dp, if (selected) XOrange else colors.border, RoundedCornerShape(999.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+    ) {
+        Text(
+            text = label,
+            color = if (selected) Color.White else XTextSecondary,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold
+        )
+    }
+}
+
+@Composable
+private fun VaultPhotoViewerDialog(
+    photos: List<VaultVideoEntity>,
+    currentIndex: Int,
+    onNavigate: (Int) -> Unit,
+    onLoadFullPhoto: suspend (VaultVideoEntity) -> Bitmap?,
+    onUnhide: (VaultVideoEntity) -> Unit,
+    onDelete: (VaultVideoEntity) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val item = photos[currentIndex]
+    var bitmap by remember(item.id) { mutableStateOf<Bitmap?>(null) }
+    var loading by remember(item.id) { mutableStateOf(true) }
+    var scale by remember(item.id) { mutableFloatStateOf(1f) }
+    var offset by remember(item.id) { mutableStateOf(Offset.Zero) }
+
+    val transformState = rememberTransformableState { zoomChange, panChange, _ ->
+        val nextScale = (scale * zoomChange).coerceIn(1f, 5f)
+        scale = nextScale
+        offset = if (nextScale > 1.02f) offset + panChange else Offset.Zero
+    }
+
+    LaunchedEffect(item.id) {
+        loading = true
+        bitmap = onLoadFullPhoto(item)
+        loading = false
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = true)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+                .statusBarsPadding()
+        ) {
+            if (loading) {
+                CircularProgressIndicator(color = XOrange, modifier = Modifier.align(Alignment.Center))
+            } else {
+                val bmp = bitmap
+                if (bmp != null && !bmp.isRecycled) {
+                    Image(
+                        bitmap = bmp.asImageBitmap(),
+                        contentDescription = item.displayName,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(item.id) {
+                                detectTapGestures(
+                                    onDoubleTap = {
+                                        if (scale > 1.1f) {
+                                            scale = 1f
+                                            offset = Offset.Zero
+                                        } else {
+                                            scale = 2.5f
+                                        }
+                                    }
+                                )
+                            }
+                            .transformable(state = transformState)
+                            .graphicsLayer(
+                                scaleX = scale,
+                                scaleY = scale,
+                                translationX = offset.x,
+                                translationY = offset.y
+                            )
+                    )
+                } else {
+                    Text(
+                        text = "Unable to decrypt photo",
+                        color = XTextSecondary,
+                        modifier = Modifier.align(Alignment.Center)
+                    )
+                }
+            }
+
+            // Top Frosted Controls Bar
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(XGlassPill)
+                        .border(0.75.dp, XGlassBorder, CircleShape)
+                        .clickable(onClick = onDismiss),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.White, modifier = Modifier.size(20.dp))
+                }
+                Text(
+                    text = item.displayName,
+                    color = Color.White,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(XGlassPill)
+                        .border(0.75.dp, XGreenSuccess.copy(alpha = 0.6f), RoundedCornerShape(999.dp))
+                        .clickable { onUnhide(item) }
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        Icon(Icons.Default.LockOpen, contentDescription = null, tint = XGreenSuccess, modifier = Modifier.size(15.dp))
+                        Text("Unhide", color = XGreenSuccess, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(XGlassPill)
+                        .border(0.75.dp, XGlassBorder, CircleShape)
+                        .clickable { onDelete(item) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Default.DeleteForever, contentDescription = "Delete", tint = XRedDanger, modifier = Modifier.size(20.dp))
+                }
+            }
+
+            // Prev / Next Photo Navigation Pills
+            if (photos.size > 1) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 26.dp),
+                    horizontalArrangement = Arrangement.spacedBy(18.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(XGlassPill)
+                            .border(0.75.dp, XGlassBorder, CircleShape)
+                            .clickable(enabled = currentIndex > 0) { onNavigate(currentIndex - 1) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.KeyboardArrowLeft,
+                            contentDescription = "Previous Photo",
+                            tint = if (currentIndex > 0) Color.White else XTextMuted
+                        )
+                    }
+                    Text(
+                        text = "${currentIndex + 1} / ${photos.size}",
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(XGlassPill)
+                            .border(0.75.dp, XGlassBorder, CircleShape)
+                            .clickable(enabled = currentIndex < photos.lastIndex) { onNavigate(currentIndex + 1) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = "Next Photo",
+                            tint = if (currentIndex < photos.lastIndex) Color.White else XTextMuted
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun VaultThumbBox(
     item: VaultVideoEntity,
     isSelected: Boolean,
@@ -505,8 +843,8 @@ private fun VaultThumbBox(
 
     Box(
         modifier = Modifier
-            .width(120.dp)
-            .height(70.dp)
+            .width(114.dp)
+            .height(68.dp)
             .clip(RoundedCornerShape(11.dp))
             .background(colors.surfaceElevated),
         contentAlignment = Alignment.Center
@@ -520,7 +858,12 @@ private fun VaultThumbBox(
                 modifier = Modifier.fillMaxSize()
             )
         } else {
-            Icon(Icons.Default.Lock, contentDescription = null, tint = XTextMuted, modifier = Modifier.size(22.dp))
+            Icon(
+                imageVector = if (item.isImage) Icons.Default.Image else Icons.Default.Lock,
+                contentDescription = null,
+                tint = XTextMuted,
+                modifier = Modifier.size(22.dp)
+            )
         }
 
         Box(
@@ -541,10 +884,10 @@ private fun VaultThumbBox(
                 .padding(horizontal = 5.dp, vertical = 1.dp)
         ) {
             Text(
-                text = Formatters.formatDuration(item.durationMs),
-                color = Color.White,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.SemiBold
+                text = if (item.isImage) "PHOTO" else Formatters.formatDuration(item.durationMs),
+                color = if (item.isImage) XCyanAccent else Color.White,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold
             )
         }
 
@@ -574,7 +917,7 @@ fun VaultPinSetupDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    "Before encrypting videos into Velo Vault, set a 4-digit PIN passcode.",
+                    "Before encrypting photos or videos into Velo Vault, set a 4-digit PIN passcode.",
                     color = XTextSecondary,
                     fontSize = 13.sp
                 )

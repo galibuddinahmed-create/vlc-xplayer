@@ -171,6 +171,8 @@ fun LibraryScreen(
     onDeleteVaultSingle: (VaultVideoEntity) -> Unit,
     onDeleteVaultSelected: () -> Unit,
     onLoadVaultThumb: suspend (VaultVideoEntity) -> Bitmap?,
+    onLoadVaultFullPhoto: suspend (VaultVideoEntity) -> Bitmap?,
+    onImportToVault: () -> Unit,
     onPlayStream: (url: String, title: String) -> Unit,
     onDeleteStream: (String) -> Unit,
     onSaveSettings: (Boolean, Boolean, String, String, String, Boolean, Boolean) -> Unit
@@ -255,8 +257,9 @@ fun LibraryScreen(
                                 onRestoreSingle = onRestoreVaultSingle,
                                 onDeleteSingle = onDeleteVaultSingle,
                                 onLoadThumb = onLoadVaultThumb,
+                                onLoadFullPhoto = onLoadVaultFullPhoto,
                                 onLockNow = onLockVault,
-                                onAddFromLibrary = { onSelectTab(LibraryTab.ALL_VIDEOS) },
+                                onImportPhotosOrVideos = onImportToVault,
                                 onChangePin = onChangeVaultPin
                             )
                         }
@@ -394,7 +397,7 @@ fun LibraryScreen(
                         .navigationBarsPadding()
                         .padding(bottom = 16.dp),
                     actions = listOf(
-                        BulkActionSpec(Icons.Default.LockOpen, "Restore", XGreenSuccess, onRestoreVaultSelected),
+                        BulkActionSpec(Icons.Default.LockOpen, "Unhide", XGreenSuccess, onRestoreVaultSelected),
                         BulkActionSpec(Icons.Default.DeleteForever, "Delete", XRedDanger) { confirmBulkVaultDelete = true }
                     )
                 )
