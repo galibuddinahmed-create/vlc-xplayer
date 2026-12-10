@@ -13,21 +13,22 @@ data class SubtitleCue(
 
 object SrtParser {
 
+    // All patterns precompiled & Android ICU-safe (all literal braces escaped)
     private val timeRangeRegex = Regex(
         """(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})"""
     )
-
     private val shortVttRegex = Regex(
         """(\d{2}):(\d{2})\.(\d{1,3})\s*-->\s*(\d{2}):(\d{2})\.(\d{1,3})"""
     )
+    private val blockSplitRegex = Regex("""\n{2,}""")
+    private val htmlTagRegex = Regex("""<[^>]+>""")
+    private val assOverrideTagRegex = Regex("""\{\\[^\}]+\}""")
 
     fun decodeBytesToUtf8(bytes: ByteArray): String {
         if (bytes.isEmpty()) return ""
-        // Handle UTF-8 BOM
         if (bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte()) {
             return String(bytes, 3, bytes.size - 3, StandardCharsets.UTF_8)
         }
-        // Handle UTF-16 LE/BE BOM
         if (bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) {
             return String(bytes, 2, bytes.size - 2, StandardCharsets.UTF_16LE)
         }
@@ -35,7 +36,6 @@ object SrtParser {
             return String(bytes, 2, bytes.size - 2, StandardCharsets.UTF_16BE)
         }
 
-        // Validate UTF-8 strictly; fall back to Windows-1252 if invalid sequences exist
         return if (isValidUtf8(bytes)) {
             String(bytes, StandardCharsets.UTF_8)
         } else {
@@ -46,17 +46,20 @@ object SrtParser {
 
     fun parse(file: File): List<SubtitleCue> {
         if (!file.exists()) return emptyList()
-        val text = decodeBytesToUtf8(file.readBytes())
-        return parseText(text)
+        return runCatching {
+            val text = decodeBytesToUtf8(file.readBytes())
+            parseText(text)
+        }.getOrDefault(emptyList())
     }
 
     fun parseText(raw: String): List<SubtitleCue> {
+        if (raw.isBlank()) return emptyList()
         val normalized = raw
             .replace("\r\n", "\n")
             .replace("\r", "\n")
             .removePrefix("\uFEFF")
 
-        val blocks = normalized.split(Regex("""\n{2,}"""))
+        val blocks = normalized.split(blockSplitRegex)
         val cues = mutableListOf<SubtitleCue>()
         var idx = 1
 
@@ -88,8 +91,8 @@ object SrtParser {
             if (timeLineIndex >= 0 && startMs >= 0 && endMs > startMs) {
                 val body = lines.drop(timeLineIndex + 1)
                     .joinToString("\n")
-                    .replace(Regex("""<[^>]+>"""), "")
-                    .replace(Regex("""\{\\[^}]+}"""), "")
+                    .replace(htmlTagRegex, "")
+                    .replace(assOverrideTagRegex, "")
                     .trim()
                 if (body.isNotBlank()) {
                     cues.add(SubtitleCue(idx++, startMs, endMs, body))
@@ -99,10 +102,6 @@ object SrtParser {
         return cues.sortedBy { it.startMs }
     }
 
-    /**
-     * Applies linear FPS scaling + constant offset shift to every cue and writes a clean UTF-8 .srt file.
-     * t_new = t_old * fpsScale + offsetMs
-     */
     fun writeCalibratedSrt(
         cues: List<SubtitleCue>,
         offsetMs: Long,

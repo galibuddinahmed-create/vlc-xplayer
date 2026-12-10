@@ -99,9 +99,43 @@ class PlayerActivity : ComponentActivity() {
 
         vlcController = VlcPlayerController(
             context = this,
-            onStateUpdated = { syncControllerToState() },
+            onPositionUpdated = { pos, dur ->
+                uiState.update {
+                    it.copy(
+                        positionMs = pos,
+                        durationMs = if (dur > 0L) dur else it.durationMs
+                    )
+                }
+            },
+            onPlaybackStateChanged = { playing, buffering ->
+                uiState.update {
+                    it.copy(
+                        isPlaying = playing,
+                        isBuffering = buffering,
+                        errorMessage = if (playing) null else it.errorMessage,
+                        // Always keep controls visible when paused or buffering so user never gets stuck!
+                        controlsVisible = if (!playing || buffering) true else it.controlsVisible
+                    )
+                }
+                if (playing && !buffering) {
+                    scheduleAutoHideControls()
+                } else {
+                    hideControlsJob?.cancel()
+                }
+            },
+            onTracksOrMetadataChanged = { refreshTracksAndMetadata() },
             onPlaybackEnded = { handlePlaybackEnded() },
-            onError = { msg -> showToast(msg) }
+            onError = { msg ->
+                hideControlsJob?.cancel()
+                uiState.update {
+                    it.copy(
+                        isPlaying = false,
+                        isBuffering = false,
+                        controlsVisible = true,
+                        errorMessage = msg
+                    )
+                }
+            }
         )
 
         parseIntentPlaylist(intent)
@@ -127,10 +161,11 @@ class PlayerActivity : ComponentActivity() {
                     state = state,
                     onAttachVlcLayout = { layout -> vlcController.attachVideoLayout(layout) },
                     onBack = { finish() },
+                    onRetry = { reloadWithCurrentPosition(uiState.value.hwDecodingEnabled) },
                     onToggleControls = { toggleControlsVisibility() },
                     onTogglePlayPause = {
                         vlcController.togglePlayPause()
-                        scheduleAutoHideControls()
+                        if (vlcController.isPlaying) scheduleAutoHideControls() else hideControlsJob?.cancel()
                     },
                     onSeekTo = { ms ->
                         vlcController.seekTo(ms)
@@ -202,7 +237,7 @@ class PlayerActivity : ComponentActivity() {
                     onSelectAspectMode = { mode -> applyAspectMode(mode) },
                     onSetSleepTimerMinutes = { mins -> setSleepTimer(mins) },
                     onToggleHwDecoding = { enabled ->
-                        uiState.update { it.copy(hwDecodingEnabled = enabled) }
+                        uiState.update { it.copy(hwDecodingEnabled = enabled, errorMessage = null) }
                         lifecycleScope.launch { app.preferences.setHardwareAcceleration(enabled) }
                         reloadWithCurrentPosition(enabled)
                     }
@@ -228,7 +263,7 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (vlcController.isPlaying) {
+        if (!isFinishing && !isDestroyed && vlcController.isPlaying) {
             enterPipIfSupported()
         }
     }
@@ -243,6 +278,7 @@ class PlayerActivity : ComponentActivity() {
         saveProgressJob?.cancel()
         sleepTimerJob?.cancel()
         localSubScanJob?.cancel()
+        hideControlsJob?.cancel()
         vlcController.release()
         super.onDestroy()
     }
@@ -273,7 +309,7 @@ class PlayerActivity : ComponentActivity() {
         val uri = Uri.parse(uriStr)
         val title = playlistTitles.getOrElse(currentIndex) { "Video" }
         val saved = withContext(Dispatchers.IO) {
-            app.database.playbackStateDao().getState(uriStr)
+            runCatching { app.database.playbackStateDao().getState(uriStr) }.getOrNull()
         }
         val parsed = MediaFilenameParser.parse(title)
 
@@ -294,6 +330,7 @@ class PlayerActivity : ComponentActivity() {
                 hasPrevious = currentIndex > 0,
                 hasNext = currentIndex < playlistUris.lastIndex,
                 controlsVisible = true,
+                errorMessage = null,
                 subtitleTool = SubtitleToolState(
                     query = parsed.cleanTitle,
                     seasonInput = parsed.season?.toString().orEmpty(),
@@ -315,9 +352,7 @@ class PlayerActivity : ComponentActivity() {
             audioDelayMs = saved?.audioDelayMs ?: 0L,
             playbackSpeed = saved?.playbackSpeed ?: 1.0f
         )
-        scheduleAutoHideControls()
 
-        // Scan device for matching local subtitle files (.srt/.ass/.vtt) and auto-attach best match!
         scanAndAutoMatchLocalSubtitles(
             videoUri = uri,
             videoFilename = title,
@@ -331,15 +366,16 @@ class PlayerActivity : ComponentActivity() {
         alreadyHasExternalSub: Boolean
     ) {
         localSubScanJob = lifecycleScope.launch {
-            val matches = LocalSubtitleMatcher.findMatchingSubtitles(
-                context = this@PlayerActivity,
-                videoUri = videoUri,
-                videoFilename = videoFilename,
-                preferredLanguageIso3 = appSettings.subtitleLanguage,
-                safFolderTreeUri = appSettings.localSubtitleFolderUri
-            )
+            val matches = runCatching {
+                LocalSubtitleMatcher.findMatchingSubtitles(
+                    context = this@PlayerActivity,
+                    videoUri = videoUri,
+                    videoFilename = videoFilename,
+                    preferredLanguageIso3 = appSettings.subtitleLanguage,
+                    safFolderTreeUri = appSettings.localSubtitleFolderUri
+                )
+            }.getOrDefault(emptyList())
 
-            // Guard against playlist switch while scanning
             if (uiState.value.uriString != videoUri.toString()) return@launch
 
             uiState.update {
@@ -407,6 +443,7 @@ class PlayerActivity : ComponentActivity() {
     private fun reloadWithCurrentPosition(hwAccel: Boolean) {
         val state = uiState.value
         if (state.uriString.isBlank()) return
+        uiState.update { it.copy(errorMessage = null, isBuffering = true) }
         vlcController.playUri(
             uri = Uri.parse(state.uriString),
             hwAccel = hwAccel,
@@ -416,17 +453,13 @@ class PlayerActivity : ComponentActivity() {
             audioDelayMs = state.audioDelayMs,
             playbackSpeed = state.playbackSpeed
         )
-        showToast(if (hwAccel) "HW Decoding Enabled" else "SW Decoding Enabled")
+        showToast(if (hwAccel) "Hardware Decoding" else "Software Decoding")
     }
 
-    private fun syncControllerToState() {
+    private fun refreshTracksAndMetadata() {
         val (w, h, fps) = vlcController.getVideoMetadata()
         uiState.update {
             it.copy(
-                isPlaying = vlcController.isPlaying,
-                isBuffering = vlcController.isBuffering,
-                positionMs = vlcController.positionMs,
-                durationMs = vlcController.durationMs,
                 audioTracks = vlcController.getAudioTracks(),
                 currentAudioTrackId = vlcController.getCurrentAudioTrackId(),
                 subtitleTracks = vlcController.getSubtitleTracks(),
@@ -448,9 +481,13 @@ class PlayerActivity : ComponentActivity() {
     }
 
     private fun openSheet(sheet: ActiveSheet) {
+        hideControlsJob?.cancel()
         uiState.update { it.copy(activeSheet = sheet) }
         if (sheet == ActiveSheet.SUBTITLES && uiState.value.subtitleTool.candidates.isEmpty() && !uiState.value.subtitleTool.isSearching) {
             runOnlineSubtitleSearch(null)
+        }
+        if (sheet == ActiveSheet.NONE && uiState.value.isPlaying) {
+            scheduleAutoHideControls()
         }
     }
 
@@ -463,22 +500,36 @@ class PlayerActivity : ComponentActivity() {
                     subtitleTool = it.subtitleTool.copy(
                         isSearching = true,
                         errorMessage = null,
-                        statusMessage = "Computing video hash & searching subtitle sources..."
+                        statusMessage = "Computing hash & searching subtitle providers..."
                     )
                 )
             }
 
-            val bundle = subtitleRepo.searchSubtitles(
-                videoUri = state.uriString.takeIf { it.isNotBlank() }?.let { Uri.parse(it) },
-                rawFilename = state.title,
-                manualQuery = subTool.query,
-                seasonOverride = subTool.seasonInput.toIntOrNull(),
-                episodeOverride = subTool.episodeInput.toIntOrNull(),
-                languageIso3 = subTool.languageIso3,
-                videoFps = state.videoFps,
-                settings = appSettings,
-                forcedTitleMatch = forcedTitle
-            )
+            val bundle = runCatching {
+                subtitleRepo.searchSubtitles(
+                    videoUri = state.uriString.takeIf { it.isNotBlank() }?.let { Uri.parse(it) },
+                    rawFilename = state.title,
+                    manualQuery = subTool.query,
+                    seasonOverride = subTool.seasonInput.toIntOrNull(),
+                    episodeOverride = subTool.episodeInput.toIntOrNull(),
+                    languageIso3 = subTool.languageIso3,
+                    videoFps = state.videoFps,
+                    settings = appSettings,
+                    forcedTitleMatch = forcedTitle
+                )
+            }.getOrNull()
+
+            if (bundle == null) {
+                uiState.update {
+                    it.copy(
+                        subtitleTool = it.subtitleTool.copy(
+                            isSearching = false,
+                            errorMessage = "Subtitle search failed. Check your internet connection."
+                        )
+                    )
+                }
+                return@launch
+            }
 
             uiState.update {
                 it.copy(
@@ -565,18 +616,32 @@ class PlayerActivity : ComponentActivity() {
                 )
             }
 
-            val cal = SubtitleAutoCalibrator.autoCalibrate(
-                context = this@PlayerActivity,
-                videoUri = Uri.parse(state.uriString),
-                srtFile = srtFile,
-                videoFps = state.videoFps,
-                subtitleFpsHint = state.subtitleTool.activeSubtitleFpsHint,
-                currentPositionMs = state.positionMs,
-                durationMs = state.durationMs,
-                onProgress = { msg ->
-                    uiState.update { it.copy(subtitleTool = it.subtitleTool.copy(statusMessage = msg)) }
+            val cal = runCatching {
+                SubtitleAutoCalibrator.autoCalibrate(
+                    context = this@PlayerActivity,
+                    videoUri = Uri.parse(state.uriString),
+                    srtFile = srtFile,
+                    videoFps = state.videoFps,
+                    subtitleFpsHint = state.subtitleTool.activeSubtitleFpsHint,
+                    currentPositionMs = state.positionMs,
+                    durationMs = state.durationMs,
+                    onProgress = { msg ->
+                        uiState.update { it.copy(subtitleTool = it.subtitleTool.copy(statusMessage = msg)) }
+                    }
+                )
+            }.getOrNull()
+
+            if (cal == null) {
+                uiState.update {
+                    it.copy(
+                        subtitleTool = it.subtitleTool.copy(
+                            isCalibrating = false,
+                            errorMessage = "Auto-calibration could not scan this audio track. Use 1-Tap Hear & Sync below."
+                        )
+                    )
                 }
-            )
+                return@launch
+            }
 
             if (cal.calibratedFile != null && cal.calibratedFile.exists()) {
                 val updatedCues = withContext(Dispatchers.IO) { SrtParser.parse(cal.calibratedFile) }
@@ -636,26 +701,28 @@ class PlayerActivity : ComponentActivity() {
         if (delayMs == 0L) return
 
         lifecycleScope.launch {
-            val file = File(path)
-            val cues = withContext(Dispatchers.IO) { SrtParser.parse(file) }
-            if (cues.isEmpty()) return@launch
-            val baked = withContext(Dispatchers.IO) {
-                SrtParser.writeCalibratedSrt(cues, delayMs, 1.0, file)
-            }
-            val newCues = withContext(Dispatchers.IO) { SrtParser.parse(baked) }
-            vlcController.attachExternalSubtitle(baked)
-            vlcController.setSubtitleDelayMs(0L)
-            uiState.update {
-                it.copy(
-                    subtitleDelayMs = 0L,
-                    subtitleTool = it.subtitleTool.copy(
-                        activeSrtCues = newCues,
-                        statusMessage = "Saved ${delayMs}ms shift permanently into SRT."
+            runCatching {
+                val file = File(path)
+                val cues = withContext(Dispatchers.IO) { SrtParser.parse(file) }
+                if (cues.isEmpty()) return@runCatching
+                val baked = withContext(Dispatchers.IO) {
+                    SrtParser.writeCalibratedSrt(cues, delayMs, 1.0, file)
+                }
+                val newCues = withContext(Dispatchers.IO) { SrtParser.parse(baked) }
+                vlcController.attachExternalSubtitle(baked)
+                vlcController.setSubtitleDelayMs(0L)
+                uiState.update {
+                    it.copy(
+                        subtitleDelayMs = 0L,
+                        subtitleTool = it.subtitleTool.copy(
+                            activeSrtCues = newCues,
+                            statusMessage = "Saved ${delayMs}ms shift permanently into SRT."
+                        )
                     )
-                )
+                }
+                savePlaybackStateNow()
+                showToast("Timing saved into SRT!")
             }
-            savePlaybackStateNow()
-            showToast("Timing saved into SRT!")
         }
     }
 
@@ -705,7 +772,7 @@ class PlayerActivity : ComponentActivity() {
     }
 
     private fun enterPipIfSupported() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !isFinishing && !isDestroyed) {
             val w = uiState.value.videoWidth.takeIf { it > 0 } ?: 16
             val h = uiState.value.videoHeight.takeIf { it > 0 } ?: 9
             val ratio = Rational(w, h)
@@ -781,7 +848,8 @@ class PlayerActivity : ComponentActivity() {
         hideControlsJob?.cancel()
         hideControlsJob = lifecycleScope.launch {
             delay(3_800L)
-            if (uiState.value.isPlaying && uiState.value.activeSheet == ActiveSheet.NONE) {
+            val s = uiState.value
+            if (s.isPlaying && !s.isBuffering && s.errorMessage == null && s.activeSheet == ActiveSheet.NONE) {
                 uiState.update { it.copy(controlsVisible = false) }
             }
         }
@@ -812,19 +880,21 @@ class PlayerActivity : ComponentActivity() {
         if (state.uriString.isBlank()) return
         val pos = if (resetPosition) 0L else state.positionMs
         lifecycleScope.launch(Dispatchers.IO) {
-            app.database.playbackStateDao().upsert(
-                PlaybackStateEntity(
-                    uriString = state.uriString,
-                    title = state.title,
-                    positionMs = pos,
-                    durationMs = state.durationMs,
-                    externalSubtitlePath = state.subtitleTool.activeExternalSrtPath,
-                    subtitleDelayMs = state.subtitleDelayMs,
-                    audioDelayMs = state.audioDelayMs,
-                    playbackSpeed = state.playbackSpeed,
-                    lastPlayedAt = System.currentTimeMillis()
+            runCatching {
+                app.database.playbackStateDao().upsert(
+                    PlaybackStateEntity(
+                        uriString = state.uriString,
+                        title = state.title,
+                        positionMs = pos,
+                        durationMs = state.durationMs,
+                        externalSubtitlePath = state.subtitleTool.activeExternalSrtPath,
+                        subtitleDelayMs = state.subtitleDelayMs,
+                        audioDelayMs = state.audioDelayMs,
+                        playbackSpeed = state.playbackSpeed,
+                        lastPlayedAt = System.currentTimeMillis()
+                    )
                 )
-            )
+            }
         }
     }
 

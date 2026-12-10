@@ -39,13 +39,14 @@ class SubtitleEngineTest {
 
             2
             00:01:00,000 --> 00:01:03,000
-            Second line here.
+            {\an8}Second line here.
         """.trimIndent()
 
         val cues = SrtParser.parseText(sample)
         assertEquals(2, cues.size)
         assertEquals(10_000L, cues[0].startMs)
         assertEquals("Hello world!", cues[0].text)
+        assertEquals("Second line here.", cues[1].text)
 
         val temp = File.createTempFile("cal_test", ".srt")
         try {

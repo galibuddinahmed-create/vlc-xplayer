@@ -4,6 +4,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -32,17 +33,21 @@ import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.FastRewind
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
-import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.ScreenRotation
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
@@ -54,6 +59,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -76,6 +82,9 @@ import com.vlcxplayer.app.data.subtitle.TitleMatch
 import com.vlcxplayer.app.player.ActiveSheet
 import com.vlcxplayer.app.player.AspectMode
 import com.vlcxplayer.app.player.PlayerUiState
+import com.vlcxplayer.app.ui.theme.XCyanAccent
+import com.vlcxplayer.app.ui.theme.XGlassBorder
+import com.vlcxplayer.app.ui.theme.XGlassPill
 import com.vlcxplayer.app.ui.theme.XHudScrim
 import com.vlcxplayer.app.ui.theme.XOrange
 import com.vlcxplayer.app.ui.theme.XOrangeBright
@@ -92,6 +101,7 @@ fun PlayerScreen(
     state: PlayerUiState,
     onAttachVlcLayout: (VLCVideoLayout) -> Unit,
     onBack: () -> Unit,
+    onRetry: () -> Unit,
     onToggleControls: () -> Unit,
     onTogglePlayPause: () -> Unit,
     onSeekTo: (Long) -> Unit,
@@ -103,8 +113,8 @@ fun PlayerScreen(
     onToggleOrientation: () -> Unit,
     onEnterPip: () -> Unit,
     onOpenSheet: (ActiveSheet) -> Unit,
-    onBrightnessDrag: (Float) -> Float, // returns new brightness 0..1
-    onVolumeDrag: (Float) -> Int,       // returns new volume 0..200
+    onBrightnessDrag: (Float) -> Float,
+    onVolumeDrag: (Float) -> Int,
     onSelectSubtitleTrack: (Int) -> Unit,
     onSelectLocalSubtitle: (LocalSubtitleCandidate) -> Unit,
     onPickLocalSubtitleFile: () -> Unit,
@@ -137,6 +147,17 @@ fun PlayerScreen(
     var isScrubbingSlider by remember { mutableStateOf(false) }
     var sliderPositionMs by remember { mutableFloatStateOf(0f) }
 
+    // CRITICAL: Keep latest state references inside pointerInput(Unit) so gesture detection
+    // NEVER cancels or restarts when positionMs ticks!
+    val latestState by rememberUpdatedState(state)
+    val latestContainerSize by rememberUpdatedState(containerSize)
+    val latestToggleControls by rememberUpdatedState(onToggleControls)
+    val latestTogglePlayPause by rememberUpdatedState(onTogglePlayPause)
+    val latestSeekBy by rememberUpdatedState(onSeekBy)
+    val latestSeekTo by rememberUpdatedState(onSeekTo)
+    val latestBrightnessDrag by rememberUpdatedState(onBrightnessDrag)
+    val latestVolumeDrag by rememberUpdatedState(onVolumeDrag)
+
     LaunchedEffect(doubleTapFeedback) {
         if (doubleTapFeedback != null) {
             delay(650L)
@@ -150,7 +171,7 @@ fun PlayerScreen(
             .background(Color.Black)
             .onSizeChanged { containerSize = it }
     ) {
-        // 1. Official LibVLC Video Surface + Native Subtitle Rendering
+        // 1. Official LibVLC Surface + Native Subtitle Renderer
         AndroidView(
             factory = { ctx ->
                 VLCVideoLayout(ctx).also { onAttachVlcLayout(it) }
@@ -158,45 +179,48 @@ fun PlayerScreen(
             modifier = Modifier.fillMaxSize()
         )
 
-        // 2. XPlayer-Style Touch Gesture Layer (Disabled in PiP or when a sheet is open)
-        if (!state.isInPipMode && state.activeSheet == ActiveSheet.NONE) {
+        // 2. Stable Gesture Layer (Never cancelled by time ticks!)
+        if (!state.isInPipMode && state.activeSheet == ActiveSheet.NONE && state.errorMessage == null) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerInput(state.isLocked, state.positionMs, state.durationMs, containerSize) {
+                    .pointerInput(Unit) {
                         detectTapGestures(
-                            onTap = { onToggleControls() },
+                            onTap = { latestToggleControls() },
                             onDoubleTap = { offset ->
-                                if (state.isLocked) return@detectTapGestures
-                                val w = containerSize.width.coerceAtLeast(1)
+                                if (latestState.isLocked) {
+                                    latestToggleControls()
+                                    return@detectTapGestures
+                                }
+                                val w = latestContainerSize.width.coerceAtLeast(1)
                                 when {
-                                    offset.x < w * 0.35f -> {
-                                        onSeekBy(-10_000L)
-                                        doubleTapFeedback = "« 10s"
+                                    offset.x < w * 0.34f -> {
+                                        latestSeekBy(-10_000L)
+                                        doubleTapFeedback = "−10s"
                                     }
-                                    offset.x > w * 0.65f -> {
-                                        onSeekBy(10_000L)
-                                        doubleTapFeedback = "10s »"
+                                    offset.x > w * 0.66f -> {
+                                        latestSeekBy(10_000L)
+                                        doubleTapFeedback = "+10s"
                                     }
-                                    else -> onTogglePlayPause()
+                                    else -> latestTogglePlayPause()
                                 }
                             }
                         )
                     }
-                    .pointerInput(state.isLocked, containerSize) {
+                    .pointerInput(Unit) {
                         detectDragGestures(
-                            onDragStart = { startOffset ->
-                                if (state.isLocked) {
+                            onDragStart = {
+                                if (latestState.isLocked) {
                                     gestureMode = GestureMode.NONE
                                     return@detectDragGestures
                                 }
-                                seekStartPositionMs = state.positionMs
+                                seekStartPositionMs = latestState.positionMs
                                 seekDeltaMs = 0L
                                 gestureMode = GestureMode.NONE
                             },
                             onDragEnd = {
                                 if (gestureMode == GestureMode.SEEK && seekDeltaMs != 0L) {
-                                    onSeekTo((seekStartPositionMs + seekDeltaMs).coerceAtLeast(0L))
+                                    latestSeekTo((seekStartPositionMs + seekDeltaMs).coerceAtLeast(0L))
                                 }
                                 gestureMode = GestureMode.NONE
                                 seekDeltaMs = 0L
@@ -206,15 +230,15 @@ fun PlayerScreen(
                                 seekDeltaMs = 0L
                             },
                             onDrag = { change, dragAmount ->
-                                if (state.isLocked) return@detectDragGestures
+                                if (latestState.isLocked) return@detectDragGestures
                                 change.consume()
-                                val w = containerSize.width.coerceAtLeast(1).toFloat()
-                                val h = containerSize.height.coerceAtLeast(1).toFloat()
+                                val w = latestContainerSize.width.coerceAtLeast(1).toFloat()
+                                val h = latestContainerSize.height.coerceAtLeast(1).toFloat()
 
                                 if (gestureMode == GestureMode.NONE) {
-                                    if (abs(dragAmount.x) > abs(dragAmount.y) * 1.2f && abs(dragAmount.x) > 4f) {
+                                    if (abs(dragAmount.x) > abs(dragAmount.y) * 1.25f && abs(dragAmount.x) > 5f) {
                                         gestureMode = GestureMode.SEEK
-                                    } else if (abs(dragAmount.y) > 4f) {
+                                    } else if (abs(dragAmount.y) > 5f) {
                                         gestureMode = if (change.position.x < w / 2f) {
                                             GestureMode.BRIGHTNESS
                                         } else {
@@ -226,11 +250,11 @@ fun PlayerScreen(
                                 when (gestureMode) {
                                     GestureMode.BRIGHTNESS -> {
                                         val delta = -dragAmount.y / (h * 0.65f)
-                                        brightnessHudValue = onBrightnessDrag(delta)
+                                        brightnessHudValue = latestBrightnessDrag(delta)
                                     }
                                     GestureMode.VOLUME -> {
                                         val delta = -dragAmount.y / (h * 0.65f)
-                                        volumeHudValue = onVolumeDrag(delta)
+                                        volumeHudValue = latestVolumeDrag(delta)
                                     }
                                     GestureMode.SEEK -> {
                                         val deltaMs = ((dragAmount.x / w) * 90_000f).toLong()
@@ -245,14 +269,56 @@ fun PlayerScreen(
         }
 
         // 3. Buffering Spinner
-        if (state.isBuffering && !state.isInPipMode) {
+        if (state.isBuffering && state.errorMessage == null && !state.isInPipMode) {
             CircularProgressIndicator(
                 color = XOrange,
+                strokeWidth = 3.dp,
                 modifier = Modifier.align(Alignment.Center)
             )
         }
 
-        // 4. Gesture HUD Overlays (Brightness / Volume / Scrub Seek / Double-Tap)
+        // 4. Error Recovery Card (never gets stuck on a black screen!)
+        state.errorMessage?.let { errMsg ->
+            Column(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(horizontal = 28.dp)
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(XHudScrim)
+                    .border(0.75.dp, XGlassBorder, RoundedCornerShape(20.dp))
+                    .padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text("Playback Issue", color = XTextPrimary, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                Text(errMsg, color = XTextSecondary, fontSize = 13.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(
+                        onClick = onRetry,
+                        colors = ButtonDefaults.buttonColors(containerColor = XOrange),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Retry", color = Color.White, fontWeight = FontWeight.SemiBold)
+                    }
+                    OutlinedButton(
+                        onClick = { onToggleHwDecoding(!state.hwDecodingEnabled) },
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text(
+                            if (state.hwDecodingEnabled) "Try SW Decode" else "Try HW Decode",
+                            color = XTextPrimary
+                        )
+                    }
+                    OutlinedButton(onClick = onBack, shape = RoundedCornerShape(10.dp)) {
+                        Text("Back", color = XTextSecondary)
+                    }
+                }
+            }
+        }
+
+        // 5. Gesture HUD Overlays
         if (gestureMode == GestureMode.BRIGHTNESS) {
             CenterHudPill(
                 modifier = Modifier.align(Alignment.Center),
@@ -263,19 +329,26 @@ fun PlayerScreen(
         } else if (gestureMode == GestureMode.VOLUME) {
             CenterHudPill(
                 modifier = Modifier.align(Alignment.Center),
-                icon = { Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = null, tint = if (volumeHudValue > 100) XOrange else XTextPrimary) },
+                icon = {
+                    Icon(
+                        Icons.AutoMirrored.Filled.VolumeUp,
+                        contentDescription = null,
+                        tint = if (volumeHudValue > 100) XCyanAccent else XTextPrimary
+                    )
+                },
                 text = if (volumeHudValue > 100) "Boost ${volumeHudValue}%" else "Volume ${volumeHudValue}%",
                 fraction = (volumeHudValue / 200f).coerceIn(0f, 1f)
             )
         } else if (gestureMode == GestureMode.SEEK) {
             val targetMs = (seekStartPositionMs + seekDeltaMs).coerceIn(0L, state.durationMs.coerceAtLeast(1L))
-            val sign = if (seekDeltaMs >= 0) "+" else "-"
+            val sign = if (seekDeltaMs >= 0) "+" else "−"
             Box(
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(XHudScrim)
-                    .padding(horizontal = 20.dp, vertical = 12.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(XGlassPill)
+                    .border(0.75.dp, XGlassBorder, RoundedCornerShape(16.dp))
+                    .padding(horizontal = 22.dp, vertical = 14.dp)
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(
@@ -297,66 +370,68 @@ fun PlayerScreen(
         doubleTapFeedback?.let { label ->
             Box(
                 modifier = Modifier
-                    .align(if (label.startsWith("«")) Alignment.CenterStart else Alignment.CenterEnd)
-                    .padding(horizontal = 42.dp)
+                    .align(if (label.startsWith("−")) Alignment.CenterStart else Alignment.CenterEnd)
+                    .padding(horizontal = 44.dp)
                     .clip(RoundedCornerShape(24.dp))
-                    .background(XHudScrim)
+                    .background(XGlassPill)
+                    .border(0.75.dp, XGlassBorder, RoundedCornerShape(24.dp))
                     .padding(horizontal = 18.dp, vertical = 10.dp)
             ) {
-                Text(label, color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                Text(label, color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
             }
         }
 
-        // Toast Feedback Pill (Aspect Mode / Auto-Sync / Lock)
+        // Toast Pill
         state.toastMessage?.let { msg ->
             Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .padding(top = 68.dp)
                     .clip(RoundedCornerShape(20.dp))
-                    .background(XHudScrim)
+                    .background(XGlassPill)
+                    .border(0.75.dp, XGlassBorder, RoundedCornerShape(20.dp))
                     .padding(horizontal = 16.dp, vertical = 8.dp)
             ) {
-                Text(msg, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                Text(msg, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
             }
         }
 
-        // 5. Screen Lock Unlock Pill
+        // 6. Lock Screen Floating Unlock Pill
         if (state.isLocked && state.controlsVisible && !state.isInPipMode) {
             IconButton(
                 onClick = onToggleLock,
                 modifier = Modifier
                     .align(Alignment.CenterStart)
-                    .padding(start = 20.dp)
-                    .size(48.dp)
+                    .padding(start = 22.dp)
+                    .size(50.dp)
                     .clip(CircleShape)
-                    .background(XHudScrim)
+                    .background(XGlassPill)
+                    .border(0.75.dp, XOrange.copy(alpha = 0.6f), CircleShape)
             ) {
-                Icon(Icons.Default.Lock, contentDescription = "Unlock Screen", tint = XOrange)
+                Icon(Icons.Default.Lock, contentDescription = "Unlock Screen", tint = XOrangeBright)
             }
         }
 
-        // 6. Full XPlayer-Style Top + Bottom Controls Overlay
+        // 7. Modern 2026 Cinema Player HUD
         AnimatedVisibility(
-            visible = state.controlsVisible && !state.isLocked && !state.isInPipMode && state.activeSheet == ActiveSheet.NONE,
+            visible = state.controlsVisible && !state.isLocked && !state.isInPipMode && state.activeSheet == ActiveSheet.NONE && state.errorMessage == null,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.fillMaxSize()
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
-                // Top Gradient Bar
+                // Top Bar
                 Row(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .fillMaxWidth()
-                        .background(
-                            Brush.verticalGradient(listOf(Color(0xCC000000), Color.Transparent))
-                        )
-                        .padding(horizontal = 12.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                        .background(Brush.verticalGradient(listOf(Color(0xCC000000), Color.Transparent)))
+                        .padding(horizontal = 14.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Color.White)
+                    GlassCircleButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Color.White, modifier = Modifier.size(20.dp))
                     }
                     Text(
                         text = state.title,
@@ -367,44 +442,76 @@ fun PlayerScreen(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
-                    // Subtitle + Online Search & Auto-Sync button (highlighted with orange dot when active)
-                    IconButton(onClick = { onOpenSheet(ActiveSheet.SUBTITLES) }) {
+                    GlassCircleButton(onClick = { onOpenSheet(ActiveSheet.SUBTITLES) }) {
+                        val subActive = state.currentSubtitleTrackId != -1 || state.subtitleTool.activeExternalSrtPath != null
                         Icon(
                             imageVector = Icons.Default.ClosedCaption,
-                            contentDescription = "Subtitles & Auto-Sync",
-                            tint = if (state.currentSubtitleTrackId != -1 || state.subtitleTool.activeExternalSrtPath != null) XOrangeBright else Color.White
+                            contentDescription = "Subtitles",
+                            tint = if (subActive) XCyanAccent else Color.White,
+                            modifier = Modifier.size(20.dp)
                         )
                     }
-                    IconButton(onClick = { onOpenSheet(ActiveSheet.AUDIO_TRACKS) }) {
-                        Icon(Icons.Default.Audiotrack, contentDescription = "Audio Track", tint = Color.White)
+                    GlassCircleButton(onClick = { onOpenSheet(ActiveSheet.AUDIO_TRACKS) }) {
+                        Icon(Icons.Default.Audiotrack, contentDescription = "Audio", tint = Color.White, modifier = Modifier.size(19.dp))
                     }
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(Color(0x55000000))
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(XGlassPill)
+                            .border(0.75.dp, XGlassBorder, RoundedCornerShape(20.dp))
                             .clickable { onOpenSheet(ActiveSheet.SPEED) }
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                            .padding(horizontal = 11.dp, vertical = 8.dp)
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.Speed, contentDescription = null, tint = XOrangeBright, modifier = Modifier.size(15.dp))
-                            Spacer(Modifier.width(3.dp))
-                            Text("${state.playbackSpeed}x", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            Icon(Icons.Default.Speed, contentDescription = null, tint = XOrangeBright, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("${state.playbackSpeed}x", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
-                    IconButton(onClick = { onOpenSheet(ActiveSheet.MORE_OPTIONS) }) {
-                        Icon(Icons.Default.MoreVert, contentDescription = "More", tint = Color.White)
+                    GlassCircleButton(onClick = { onOpenSheet(ActiveSheet.MORE_OPTIONS) }) {
+                        Icon(Icons.Default.MoreHoriz, contentDescription = "More", tint = Color.White, modifier = Modifier.size(20.dp))
                     }
                 }
 
-                // Bottom Gradient Bar (Seekbar + XPlayer Action Row)
+                // Centered Frosted Cinema Transport Cluster
+                if (!state.isBuffering) {
+                    Row(
+                        modifier = Modifier.align(Alignment.Center),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(24.dp)
+                    ) {
+                        GlassCircleButton(onClick = { onSeekBy(-10_000L) }, size = 48.dp) {
+                            Icon(Icons.Default.FastRewind, contentDescription = "Rewind 10s", tint = Color.White, modifier = Modifier.size(26.dp))
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(66.dp)
+                                .clip(CircleShape)
+                                .background(XOrange)
+                                .border(1.dp, Color(0x44FFFFFF), CircleShape)
+                                .clickable(onClick = onTogglePlayPause),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (state.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                contentDescription = "Play/Pause",
+                                tint = Color.White,
+                                modifier = Modifier.size(38.dp)
+                            )
+                        }
+                        GlassCircleButton(onClick = { onSeekBy(10_000L) }, size = 48.dp) {
+                            Icon(Icons.Default.FastForward, contentDescription = "Forward 10s", tint = Color.White, modifier = Modifier.size(26.dp))
+                        }
+                    }
+                }
+
+                // Bottom Bar (Scrubber + Utility Dock)
                 Column(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .background(
-                            Brush.verticalGradient(listOf(Color.Transparent, Color(0xDD000000)))
-                        )
-                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                        .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xE0000000))))
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
                 ) {
                     val effectivePos = if (isScrubbingSlider) sliderPositionMs.toLong() else state.positionMs
                     val maxDuration = state.durationMs.coerceAtLeast(1L)
@@ -417,7 +524,7 @@ fun PlayerScreen(
                             text = Formatters.formatDuration(effectivePos),
                             color = Color.White,
                             fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium
+                            fontWeight = FontWeight.SemiBold
                         )
                         Slider(
                             value = effectivePos.coerceIn(0L, maxDuration).toFloat(),
@@ -434,9 +541,9 @@ fun PlayerScreen(
                                 .weight(1f)
                                 .padding(horizontal = 10.dp),
                             colors = SliderDefaults.colors(
-                                thumbColor = XOrange,
+                                thumbColor = XOrangeBright,
                                 activeTrackColor = XOrange,
-                                inactiveTrackColor = Color(0x55FFFFFF)
+                                inactiveTrackColor = Color(0x40FFFFFF)
                             )
                         )
                         Text(
@@ -451,66 +558,34 @@ fun PlayerScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        // Left Utilities: Lock + PiP
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            IconButton(onClick = onToggleLock) {
-                                Icon(Icons.Default.LockOpen, contentDescription = "Lock Screen", tint = Color.White)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            GlassCircleButton(onClick = onToggleLock, size = 38.dp) {
+                                Icon(Icons.Default.LockOpen, contentDescription = "Lock", tint = Color.White, modifier = Modifier.size(18.dp))
                             }
-                            IconButton(onClick = onEnterPip) {
-                                Icon(Icons.Default.PictureInPictureAlt, contentDescription = "Picture in Picture", tint = Color.White)
-                            }
-                        }
-
-                        // Center Transport Controls
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            IconButton(onClick = onPrevious, enabled = state.hasPrevious) {
-                                Icon(
-                                    Icons.Default.SkipPrevious,
-                                    contentDescription = "Previous",
-                                    tint = if (state.hasPrevious) Color.White else Color(0x55FFFFFF),
-                                    modifier = Modifier.size(28.dp)
-                                )
-                            }
-                            IconButton(onClick = { onSeekBy(-10_000L) }) {
-                                Icon(Icons.Default.FastRewind, contentDescription = "Rewind 10s", tint = Color.White, modifier = Modifier.size(28.dp))
-                            }
-                            IconButton(
-                                onClick = onTogglePlayPause,
-                                modifier = Modifier
-                                    .size(54.dp)
-                                    .clip(CircleShape)
-                                    .background(XOrange)
-                            ) {
-                                Icon(
-                                    imageVector = if (state.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                    contentDescription = "Play/Pause",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(34.dp)
-                                )
-                            }
-                            IconButton(onClick = { onSeekBy(10_000L) }) {
-                                Icon(Icons.Default.FastForward, contentDescription = "Forward 10s", tint = Color.White, modifier = Modifier.size(28.dp))
-                            }
-                            IconButton(onClick = onNext, enabled = state.hasNext) {
-                                Icon(
-                                    Icons.Default.SkipNext,
-                                    contentDescription = "Next",
-                                    tint = if (state.hasNext) Color.White else Color(0x55FFFFFF),
-                                    modifier = Modifier.size(28.dp)
-                                )
+                            GlassCircleButton(onClick = onEnterPip, size = 38.dp) {
+                                Icon(Icons.Default.PictureInPictureAlt, contentDescription = "PiP", tint = Color.White, modifier = Modifier.size(18.dp))
                             }
                         }
 
-                        // Right Utilities: Aspect Ratio + Rotate
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            IconButton(onClick = onCycleAspectMode) {
-                                Icon(Icons.Default.AspectRatio, contentDescription = "Aspect Ratio", tint = Color.White)
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            if (state.hasPrevious) {
+                                GlassCircleButton(onClick = onPrevious, size = 38.dp) {
+                                    Icon(Icons.Default.SkipPrevious, contentDescription = "Previous", tint = Color.White, modifier = Modifier.size(20.dp))
+                                }
                             }
-                            IconButton(onClick = onToggleOrientation) {
-                                Icon(Icons.Default.ScreenRotation, contentDescription = "Rotate Screen", tint = Color.White)
+                            if (state.hasNext) {
+                                GlassCircleButton(onClick = onNext, size = 38.dp) {
+                                    Icon(Icons.Default.SkipNext, contentDescription = "Next", tint = Color.White, modifier = Modifier.size(20.dp))
+                                }
+                            }
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            GlassCircleButton(onClick = onCycleAspectMode, size = 38.dp) {
+                                Icon(Icons.Default.AspectRatio, contentDescription = "Aspect Ratio", tint = Color.White, modifier = Modifier.size(18.dp))
+                            }
+                            GlassCircleButton(onClick = onToggleOrientation, size = 38.dp) {
+                                Icon(Icons.Default.ScreenRotation, contentDescription = "Rotate", tint = Color.White, modifier = Modifier.size(18.dp))
                             }
                         }
                     }
@@ -518,12 +593,12 @@ fun PlayerScreen(
             }
         }
 
-        // 7. Bottom Sheets (Subtitles & Auto-Sync / Audio Tracks / Speed / More Options)
+        // 8. Bottom Sheets
         if (state.activeSheet != ActiveSheet.NONE && !state.isInPipMode) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color(0x88000000))
+                    .background(Color(0x99000000))
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null
@@ -534,7 +609,7 @@ fun PlayerScreen(
                     modifier = Modifier.clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null
-                    ) { /* consume click inside sheet */ }
+                    ) { }
                 ) {
                     when (state.activeSheet) {
                         ActiveSheet.SUBTITLES -> SubtitleSearchAndSyncSheet(
@@ -582,6 +657,25 @@ fun PlayerScreen(
 }
 
 @Composable
+private fun GlassCircleButton(
+    onClick: () -> Unit,
+    size: androidx.compose.ui.unit.Dp = 40.dp,
+    content: @Composable () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .size(size)
+            .clip(CircleShape)
+            .background(XGlassPill)
+            .border(0.75.dp, XGlassBorder, CircleShape)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        content()
+    }
+}
+
+@Composable
 private fun CenterHudPill(
     modifier: Modifier = Modifier,
     icon: @Composable () -> Unit,
@@ -590,9 +684,10 @@ private fun CenterHudPill(
 ) {
     Column(
         modifier = modifier
-            .clip(RoundedCornerShape(14.dp))
-            .background(XHudScrim)
-            .padding(horizontal = 20.dp, vertical = 14.dp),
+            .clip(RoundedCornerShape(16.dp))
+            .background(XGlassPill)
+            .border(0.75.dp, XGlassBorder, RoundedCornerShape(16.dp))
+            .padding(horizontal = 22.dp, vertical = 14.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
@@ -600,15 +695,15 @@ private fun CenterHudPill(
         Text(text, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
         Box(
             modifier = Modifier
-                .width(120.dp)
-                .height(5.dp)
-                .clip(RoundedCornerShape(3.dp))
-                .background(Color(0x55FFFFFF))
+                .width(124.dp)
+                .height(4.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(Color(0x44FFFFFF))
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth(fraction.coerceIn(0f, 1f))
-                    .height(5.dp)
+                    .height(4.dp)
                     .background(XOrange)
             )
         }

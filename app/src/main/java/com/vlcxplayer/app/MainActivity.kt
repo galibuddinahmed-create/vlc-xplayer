@@ -96,10 +96,11 @@ class MainActivity : ComponentActivity() {
                         val index = playlist.indexOfFirst { it.id == video.id }.coerceAtLeast(0)
                         launchPlayer(video.uri, video.displayName, uris, titles, index)
                     },
-                    onResumeLastPlayed = { last ->
-                        val uri = Uri.parse(last.uriString)
-                        launchPlayer(uri, last.title, listOf(last.uriString), listOf(last.title), 0)
+                    onResumeWatched = { item ->
+                        val uri = Uri.parse(item.uriString)
+                        launchPlayer(uri, item.title, listOf(item.uriString), listOf(item.title), 0)
                     },
+                    onRemoveHistoryItem = viewModel::removeHistoryItem,
                     onPlayStream = { url, title ->
                         viewModel.saveStream(url, title)
                         val cleanTitle = title.ifBlank { url.substringAfterLast('/').ifBlank { "Network Stream" } }

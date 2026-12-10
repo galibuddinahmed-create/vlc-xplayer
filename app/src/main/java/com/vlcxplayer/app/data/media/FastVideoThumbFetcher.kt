@@ -7,13 +7,13 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.util.Size
+import androidx.core.graphics.drawable.toDrawable
 import coil.ImageLoader
 import coil.decode.DataSource
 import coil.fetch.DrawableResult
 import coil.fetch.FetchResult
 import coil.fetch.Fetcher
 import coil.request.Options
-import androidx.core.graphics.drawable.toDrawable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.withContext
@@ -21,16 +21,15 @@ import java.io.File
 import java.io.FileOutputStream
 
 /**
- * Ultra-fast, scroll-safe video thumbnail fetcher:
- * 1. Checks a lightweight local JPEG disk cache first (instant ~1ms load, zero video demuxing).
- * 2. On Android 10+, uses OS-cached ContentResolver.loadThumbnail (microseconds, hardware-cached).
- * 3. Falls back to MediaMetadataRetriever keyframe at 0us (never seeks deep into 4K files).
- * 4. Caps concurrency to 2 background threads so fast flinging never saturates CPU or storage I/O.
+ * Crash-safe, scroll-safe video thumbnail fetcher:
+ * 1. Local JPEG disk cache hit (~1ms).
+ * 2. Android 10+ OS-cached ContentResolver.loadThumbnail.
+ * 3. Safe MediaMetadataRetriever keyframe-at-0 fallback.
+ * 4. Caps decode concurrency to 2 background threads and guards against OOM/corrupt files.
  */
 class FastVideoThumbFetcher(
     private val context: Context,
-    private val uri: Uri,
-    private val options: Options
+    private val uri: Uri
 ) : Fetcher {
 
     companion object {
@@ -41,57 +40,69 @@ class FastVideoThumbFetcher(
     }
 
     override suspend fun fetch(): FetchResult? = withContext(thumbDispatcher) {
-        val cacheDir = File(context.cacheDir, "video_thumbs").apply { if (!exists()) mkdirs() }
-        val key = "${uri.toString().hashCode().toUInt()}.jpg"
-        val cacheFile = File(cacheDir, key)
+        try {
+            val cacheDir = File(context.cacheDir, "video_thumbs").apply { if (!exists()) mkdirs() }
+            val key = "${uri.toString().hashCode().toUInt()}.jpg"
+            val cacheFile = File(cacheDir, key)
 
-        // 1. Fast disk cache hit (~1ms)
-        if (cacheFile.exists() && cacheFile.length() > 512L) {
-            val decodeOpts = BitmapFactory.Options().apply {
-                inPreferredConfig = Bitmap.Config.RGB_565
+            if (cacheFile.exists() && cacheFile.length() > 512L) {
+                val decodeOpts = BitmapFactory.Options().apply {
+                    inPreferredConfig = Bitmap.Config.RGB_565
+                }
+                val cachedBitmap = try {
+                    BitmapFactory.decodeFile(cacheFile.absolutePath, decodeOpts)
+                } catch (_: Throwable) {
+                    null
+                }
+                if (cachedBitmap != null && !cachedBitmap.isRecycled) {
+                    return@withContext DrawableResult(
+                        drawable = cachedBitmap.toDrawable(context.resources),
+                        isSampled = true,
+                        dataSource = DataSource.DISK
+                    )
+                }
             }
-            val cachedBitmap = runCatching { BitmapFactory.decodeFile(cacheFile.absolutePath, decodeOpts) }.getOrNull()
-            if (cachedBitmap != null) {
-                return@withContext DrawableResult(
-                    drawable = cachedBitmap.toDrawable(context.resources),
-                    isSampled = true,
-                    dataSource = DataSource.DISK
-                )
+
+            var bitmap: Bitmap? = null
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && uri.scheme.equals("content", ignoreCase = true)) {
+                bitmap = try {
+                    context.contentResolver.loadThumbnail(uri, Size(THUMB_W, THUMB_H), null)
+                } catch (_: Throwable) {
+                    null
+                }
             }
-        }
 
-        // 2. OS hardware-cached thumbnail (Android 10+)
-        var bitmap: Bitmap? = null
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && uri.scheme.equals("content", ignoreCase = true)) {
-            bitmap = runCatching {
-                context.contentResolver.loadThumbnail(uri, Size(THUMB_W, THUMB_H), null)
-            }.getOrNull()
-        }
-
-        // 3. Lightweight fallback: nearest sync frame at t=0 (fast, no deep seeking)
-        if (bitmap == null) {
-            bitmap = extractKeyframeFallback(context, uri)
-        }
-
-        if (bitmap == null) return@withContext null
-
-        // Downscale if needed & save compressed JPEG to disk cache for instant future scrolling
-        val scaled = scaleDownIfNeeded(bitmap, THUMB_W, THUMB_H)
-        if (scaled !== bitmap) {
-            bitmap.recycle()
-        }
-
-        runCatching {
-            FileOutputStream(cacheFile).use { fos ->
-                scaled.compress(Bitmap.CompressFormat.JPEG, 78, fos)
+            if (bitmap == null) {
+                bitmap = extractKeyframeFallback(context, uri)
             }
-        }
 
-        DrawableResult(
-            drawable = scaled.toDrawable(context.resources),
-            isSampled = true,
-            dataSource = DataSource.DISK
-        )
+            if (bitmap == null || bitmap.isRecycled) return@withContext null
+
+            val scaled = try {
+                scaleDownIfNeeded(bitmap, THUMB_W, THUMB_H)
+            } catch (_: Throwable) {
+                bitmap
+            }
+            if (scaled !== bitmap && !bitmap.isRecycled) {
+                bitmap.recycle()
+            }
+
+            try {
+                FileOutputStream(cacheFile).use { fos ->
+                    scaled.compress(Bitmap.CompressFormat.JPEG, 78, fos)
+                }
+            } catch (_: Throwable) {
+                // Ignore disk cache write errors
+            }
+
+            DrawableResult(
+                drawable = scaled.toDrawable(context.resources),
+                isSampled = true,
+                dataSource = DataSource.DISK
+            )
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     private fun extractKeyframeFallback(context: Context, uri: Uri): Bitmap? {
@@ -111,7 +122,10 @@ class FastVideoThumbFetcher(
         } catch (_: Throwable) {
             null
         } finally {
-            runCatching { retriever.release() }
+            try {
+                retriever.release()
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -127,7 +141,7 @@ class FastVideoThumbFetcher(
         override fun create(data: Uri, options: Options, imageLoader: ImageLoader): Fetcher? {
             val scheme = data.scheme?.lowercase() ?: return null
             if (scheme != "content" && scheme != "file") return null
-            return FastVideoThumbFetcher(context.applicationContext, data, options)
+            return FastVideoThumbFetcher(context.applicationContext, data)
         }
     }
 }

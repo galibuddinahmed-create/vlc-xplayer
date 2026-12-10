@@ -2,6 +2,8 @@ package com.vlcxplayer.app.data.subtitle
 
 import android.content.Context
 import android.net.Uri
+import com.google.gson.JsonArray
+import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.vlcxplayer.app.data.local.AppSettings
 import kotlinx.coroutines.Dispatchers
@@ -23,23 +25,22 @@ import kotlin.math.abs
 
 class OnlineSubtitleRepository(private val context: Context) {
 
+    companion object {
+        private val safeIdRegex = Regex("""[^a-zA-Z0-9_-]""")
+        private val yifyRowRegex = Regex(
+            """<tr[^>]*data-id="(\d+)"[^>]*>.*?<span class="sub-lang">([^<]+)</span>.*?<a[^>]+href="(/subtitles/[^"]+)"[^>]*>.*?</span>\s*([^<]+)</a>""",
+            setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
+        )
+    }
+
     private val client = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
 
-    private val userAgent = "XPlayerVLC/1.0 (Android)"
+    private val userAgent = "VeloPlayer/2.0 (Android)"
 
-    /**
-     * Full smart search:
-     * 1. Parses filename (or manual query + season/episode).
-     * 2. Computes 64-bit OpenSubtitles hash for exact release matching if local file.
-     * 3. Resolves IMDb ID via IMDb suggestions + Cinemeta.
-     * 4. Queries OpenSubtitles v3 (keyless), YIFY Subtitles (keyless for movies),
-     *    plus OpenSubtitles.com REST API v1 and SubDL if user configured optional keys.
-     * 5. Deduplicates and ranks by hash match, release group, source tag, FPS, and language.
-     */
     suspend fun searchSubtitles(
         videoUri: Uri?,
         rawFilename: String,
@@ -130,10 +131,6 @@ class OnlineSubtitleRepository(private val context: Context) {
         )
     }
 
-    /**
-     * Downloads a subtitle candidate (.srt, .zip, or .gz), extracts the best .srt inside if archived,
-     * normalizes encoding to clean UTF-8, and saves it locally.
-     */
     suspend fun downloadSubtitle(
         candidate: OnlineSubtitleCandidate,
         videoKey: String,
@@ -160,12 +157,14 @@ class OnlineSubtitleRepository(private val context: Context) {
 
             val rawSrtBytes = extractSrtBytesIfArchived(bytes, candidate.isZipArchive || finalUrl.endsWith(".zip", true))
             val utf8Text = SrtParser.decodeBytesToUtf8(rawSrtBytes)
-            if (SrtParser.parseText(utf8Text).isEmpty()) {
+            val parsedCues = SrtParser.parseText(utf8Text)
+            if (parsedCues.isEmpty()) {
                 error("Downloaded file did not contain readable SRT subtitle cues.")
             }
 
             val dir = File(context.filesDir, "subtitles").apply { mkdirs() }
-            val safeName = "${videoKey.hashCode().toUInt()}_${candidate.language}_${candidate.id.take(16).replace(Regex("[^a-zA-Z0-9_-]"), "")}.srt"
+            val cleanId = candidate.id.take(16).replace(safeIdRegex, "")
+            val safeName = "${videoKey.hashCode().toUInt()}_${candidate.language}_$cleanId.srt"
             val outFile = File(dir, safeName)
             outFile.writeText(utf8Text, StandardCharsets.UTF_8)
             outFile
@@ -175,7 +174,6 @@ class OnlineSubtitleRepository(private val context: Context) {
     private fun resolveImdbTitles(query: String, yearHint: Int?, preferSeries: Boolean): List<TitleMatch> {
         val matches = mutableListOf<TitleMatch>()
 
-        // 1. Official IMDb public suggestion JSON
         runCatching {
             val encoded = URLEncoder.encode(query.lowercase(), "UTF-8").replace("+", "%20")
             val url = "https://v3.sg.media-imdb.com/suggestion/x/$encoded.json"
@@ -184,23 +182,23 @@ class OnlineSubtitleRepository(private val context: Context) {
                 if (resp.isSuccessful) {
                     val body = resp.body?.string().orEmpty()
                     val root = JsonParser.parseString(body).asJsonObject
-                    val arr = root.getAsJsonArray("d") ?: return@use
+                    val arr = root.safeArray("d") ?: return@use
                     for (el in arr) {
+                        if (!el.isJsonObject) continue
                         val obj = el.asJsonObject
-                        val id = obj.get("id")?.asString ?: continue
+                        val id = obj.safeString("id") ?: continue
                         if (!id.startsWith("tt")) continue
-                        val title = obj.get("l")?.asString ?: continue
-                        val qid = obj.get("qid")?.asString?.lowercase().orEmpty()
+                        val title = obj.safeString("l") ?: continue
+                        val qid = obj.safeString("qid")?.lowercase().orEmpty()
                         val isTv = qid.contains("tv") || qid.contains("series") || qid.contains("mini")
-                        val y = obj.get("y")?.asInt
-                        val poster = obj.getAsJsonObject("i")?.get("imageUrl")?.asString
+                        val y = obj.safeInt("y")
+                        val poster = obj.safeObj("i")?.safeString("imageUrl")
                         matches.add(TitleMatch(id, title, y, isTv, poster))
                     }
                 }
             }
         }
 
-        // 2. Fallback: Stremio Cinemeta catalog search
         if (matches.isEmpty()) {
             runCatching {
                 val type = if (preferSeries) "series" else "movie"
@@ -210,14 +208,15 @@ class OnlineSubtitleRepository(private val context: Context) {
                 client.newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) {
                         val root = JsonParser.parseString(resp.body?.string().orEmpty()).asJsonObject
-                        val metas = root.getAsJsonArray("metas") ?: return@use
+                        val metas = root.safeArray("metas") ?: return@use
                         for (el in metas) {
+                            if (!el.isJsonObject) continue
                             val obj = el.asJsonObject
-                            val id = obj.get("imdb_id")?.asString ?: obj.get("id")?.asString ?: continue
+                            val id = obj.safeString("imdb_id") ?: obj.safeString("id") ?: continue
                             if (!id.startsWith("tt")) continue
-                            val name = obj.get("name")?.asString ?: continue
-                            val year = obj.get("releaseInfo")?.asString?.take(4)?.toIntOrNull()
-                            val poster = obj.get("poster")?.asString
+                            val name = obj.safeString("name") ?: continue
+                            val year = obj.safeString("releaseInfo")?.take(4)?.toIntOrNull()
+                            val poster = obj.safeString("poster")
                             matches.add(TitleMatch(id, name, year, preferSeries, poster))
                         }
                     }
@@ -225,7 +224,6 @@ class OnlineSubtitleRepository(private val context: Context) {
             }
         }
 
-        // Rank best title matches (matching series/movie type + matching year)
         return matches.distinctBy { it.imdbId }.sortedByDescending { m ->
             var score = 0
             if (m.isSeries == preferSeries) score += 30
@@ -268,23 +266,24 @@ class OnlineSubtitleRepository(private val context: Context) {
                 if (!resp.isSuccessful) return@use
                 val body = resp.body?.string().orEmpty()
                 val root = JsonParser.parseString(body).asJsonObject
-                val subs = root.getAsJsonArray("subtitles") ?: return@use
+                val subs = root.safeArray("subtitles") ?: return@use
 
                 for (el in subs) {
+                    if (!el.isJsonObject) continue
                     val obj = el.asJsonObject
-                    val lang = obj.get("lang")?.asString?.lowercase().orEmpty()
+                    val lang = obj.safeString("lang")?.lowercase().orEmpty()
                     if (languageIso3 != "all" && !langMatches(lang, languageIso3)) continue
 
-                    val subUrl = obj.get("url")?.asString ?: continue
-                    val id = obj.get("id")?.asString ?: subUrl.hashCode().toString()
-                    val fileName = obj.get("subtitleFileName")?.asString
-                        ?: obj.get("movieReleaseName")?.asString
+                    val subUrl = obj.safeString("url") ?: continue
+                    val id = obj.safeString("id") ?: subUrl.hashCode().toString()
+                    val fileName = obj.safeString("subtitleFileName")
+                        ?: obj.safeString("movieReleaseName")
                         ?: "${title.title}.$lang.srt"
-                    val releaseName = obj.get("movieReleaseName")?.asString ?: fileName
-                    val group = obj.get("releaseGroup")?.asString?.takeIf { it.isNotBlank() }
-                    val fpsMilli = obj.get("fpsMilli")?.asLong ?: 0L
+                    val releaseName = obj.safeString("movieReleaseName") ?: fileName
+                    val group = obj.safeString("releaseGroup")?.takeIf { it.isNotBlank() }
+                    val fpsMilli = obj.safeLong("fpsMilli") ?: 0L
                     val fps = if (fpsMilli > 1000L) fpsMilli / 1000.0 else null
-                    val matchType = obj.get("m")?.asString ?: ""
+                    val matchType = obj.safeString("m").orEmpty()
 
                     list.add(
                         OnlineSubtitleCandidate(
@@ -306,9 +305,6 @@ class OnlineSubtitleRepository(private val context: Context) {
         return list
     }
 
-    /**
-     * Scrapes public YIFY Subtitles HTML movie pages for additional curated movie .srt releases.
-     */
     private fun fetchFromYifySubtitles(imdbId: String, languageIso3: String): List<OnlineSubtitleCandidate> {
         val list = mutableListOf<OnlineSubtitleCandidate>()
         val targetLangName = iso3ToEnglishName(languageIso3).lowercase()
@@ -323,18 +319,13 @@ class OnlineSubtitleRepository(private val context: Context) {
                 client.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) return@use false
                     val html = resp.body?.string().orEmpty()
-                    val rowRegex = Regex(
-                        """<tr[^>]*data-id="(\d+)"[^>]*>.*?<span class="sub-lang">([^<]+)</span>.*?<a[^>]+href="(/subtitles/[^"]+)"[^>]*>.*?</span>\s*([^<]+)</a>""",
-                        setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
-                    )
-                    for (m in rowRegex.findAll(html)) {
+                    for (m in yifyRowRegex.findAll(html)) {
                         val subId = m.groupValues[1]
                         val langName = m.groupValues[2].trim()
                         val pagePath = m.groupValues[3].trim()
                         val release = m.groupValues[4].trim()
                         if (languageIso3 != "all" && !langName.lowercase().contains(targetLangName)) continue
 
-                        // YIFY zip URLs map /subtitles/<slug> -> /subtitle/<slug>.zip
                         val slug = pagePath.removePrefix("/subtitles/").trim('/')
                         val zipUrl = "$base/subtitle/$slug.zip"
                         list.add(
@@ -388,18 +379,19 @@ class OnlineSubtitleRepository(private val context: Context) {
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use
                 val root = JsonParser.parseString(resp.body?.string().orEmpty()).asJsonObject
-                val data = root.getAsJsonArray("data") ?: return@use
+                val data = root.safeArray("data") ?: return@use
                 for (el in data) {
+                    if (!el.isJsonObject) continue
                     val item = el.asJsonObject
-                    val attrs = item.getAsJsonObject("attributes") ?: continue
-                    val files = attrs.getAsJsonArray("files") ?: continue
-                    if (files.size() == 0) continue
+                    val attrs = item.safeObj("attributes") ?: continue
+                    val files = attrs.safeArray("files") ?: continue
+                    if (files.size() == 0 || !files[0].isJsonObject) continue
                     val firstFile = files[0].asJsonObject
-                    val fileId = firstFile.get("file_id")?.asLong ?: continue
-                    val fileName = firstFile.get("file_name")?.asString ?: "${parsed.cleanTitle}.srt"
-                    val release = attrs.get("release")?.asString ?: fileName
-                    val fps = attrs.get("fps")?.asDouble?.takeIf { it > 0 }
-                    val hashMatch = attrs.get("moviehash_match")?.asBoolean ?: false
+                    val fileId = firstFile.safeLong("file_id") ?: continue
+                    val fileName = firstFile.safeString("file_name") ?: "${parsed.cleanTitle}.srt"
+                    val release = attrs.safeString("release") ?: fileName
+                    val fps = attrs.safeDouble("fps")?.takeIf { it > 0 }
+                    val hashMatch = attrs.safeBoolean("moviehash_match") ?: false
 
                     list.add(
                         OnlineSubtitleCandidate(
@@ -432,7 +424,7 @@ class OnlineSubtitleRepository(private val context: Context) {
         return client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) error("OpenSubtitles download auth failed (${resp.code})")
             val root = JsonParser.parseString(resp.body?.string().orEmpty()).asJsonObject
-            root.get("link")?.asString ?: error("Missing download link in OpenSubtitles response")
+            root.safeString("link") ?: error("Missing download link in OpenSubtitles response")
         }
     }
 
@@ -467,11 +459,12 @@ class OnlineSubtitleRepository(private val context: Context) {
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use
                 val root = JsonParser.parseString(resp.body?.string().orEmpty()).asJsonObject
-                val subs = root.getAsJsonArray("subtitles") ?: return@use
+                val subs = root.safeArray("subtitles") ?: return@use
                 for (el in subs) {
+                    if (!el.isJsonObject) continue
                     val obj = el.asJsonObject
-                    val subPath = obj.get("url")?.asString ?: continue
-                    val release = obj.get("release_name")?.asString ?: obj.get("name")?.asString ?: "subtitle.srt"
+                    val subPath = obj.safeString("url") ?: continue
+                    val release = obj.safeString("release_name") ?: obj.safeString("name") ?: "subtitle.srt"
                     list.add(
                         OnlineSubtitleCandidate(
                             id = "subdl_${subPath.hashCode()}",
@@ -490,31 +483,34 @@ class OnlineSubtitleRepository(private val context: Context) {
     }
 
     private fun extractSrtBytesIfArchived(bytes: ByteArray, hintZip: Boolean): ByteArray {
-        // Check ZIP magic header PK\x03\x04
         val isZip = hintZip || (bytes.size >= 4 && bytes[0] == 0x50.toByte() && bytes[1] == 0x4B.toByte())
         if (isZip) {
-            val zis = ZipInputStream(ByteArrayInputStream(bytes))
-            var bestEntryBytes: ByteArray? = null
-            var entry = zis.nextEntry
-            while (entry != null) {
-                if (!entry.isDirectory) {
-                    val name = entry.name.lowercase()
-                    if (name.endsWith(".srt") || name.endsWith(".vtt") || name.endsWith(".ass")) {
-                        val content = zis.readBytes()
-                        if (bestEntryBytes == null || name.endsWith(".srt")) {
-                            bestEntryBytes = content
-                            if (name.endsWith(".srt")) break
+            runCatching {
+                ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
+                    var bestEntryBytes: ByteArray? = null
+                    var entry = zis.nextEntry
+                    while (entry != null) {
+                        if (!entry.isDirectory) {
+                            val name = entry.name.lowercase()
+                            if (name.endsWith(".srt") || name.endsWith(".vtt") || name.endsWith(".ass")) {
+                                val content = zis.readBytes()
+                                if (bestEntryBytes == null || name.endsWith(".srt")) {
+                                    bestEntryBytes = content
+                                    if (name.endsWith(".srt")) break
+                                }
+                            }
                         }
+                        entry = zis.nextEntry
                     }
+                    if (bestEntryBytes != null) return bestEntryBytes
                 }
-                entry = zis.nextEntry
             }
-            if (bestEntryBytes != null) return bestEntryBytes
         }
 
-        // Check GZIP magic header 1F 8B
         if (bytes.size >= 2 && bytes[0] == 0x1F.toByte() && bytes[1] == 0x8B.toByte()) {
-            return GZIPInputStream(ByteArrayInputStream(bytes)).use { it.readBytes() }
+            return runCatching {
+                GZIPInputStream(ByteArrayInputStream(bytes)).use { it.readBytes() }
+            }.getOrDefault(bytes)
         }
         return bytes
     }
@@ -607,4 +603,26 @@ class OnlineSubtitleRepository(private val context: Context) {
         "ind" -> "Indonesian"
         else -> "English"
     }
+
+    // Null-safe Gson helpers (never throw on JsonNull or type mismatch)
+    private fun JsonObject.safeString(key: String): String? =
+        get(key)?.takeIf { it.isJsonPrimitive }?.asString
+
+    private fun JsonObject.safeInt(key: String): Int? =
+        runCatching { get(key)?.takeIf { it.isJsonPrimitive }?.asInt }.getOrNull()
+
+    private fun JsonObject.safeLong(key: String): Long? =
+        runCatching { get(key)?.takeIf { it.isJsonPrimitive }?.asLong }.getOrNull()
+
+    private fun JsonObject.safeDouble(key: String): Double? =
+        runCatching { get(key)?.takeIf { it.isJsonPrimitive }?.asDouble }.getOrNull()
+
+    private fun JsonObject.safeBoolean(key: String): Boolean? =
+        runCatching { get(key)?.takeIf { it.isJsonPrimitive }?.asBoolean }.getOrNull()
+
+    private fun JsonObject.safeObj(key: String): JsonObject? =
+        get(key)?.takeIf { it.isJsonObject }?.asJsonObject
+
+    private fun JsonObject.safeArray(key: String): JsonArray? =
+        get(key)?.takeIf { it.isJsonArray }?.asJsonArray
 }

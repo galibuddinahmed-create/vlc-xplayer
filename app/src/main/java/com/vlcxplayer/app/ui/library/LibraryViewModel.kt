@@ -38,7 +38,7 @@ data class LibraryUiState(
     val activeTab: LibraryTab = LibraryTab.FOLDERS,
     val searchQuery: String = "",
     val isSearchActive: Boolean = false,
-    val lastPlayed: PlaybackStateEntity? = null,
+    val recentlyWatched: List<PlaybackStateEntity> = emptyList(),
     val streamHistory: List<StreamHistoryEntity> = emptyList(),
     val settings: AppSettings = AppSettings(),
     val autoRefreshBanner: String? = null
@@ -70,8 +70,8 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         combine(searchQuery, isSearchActive, autoRefreshBanner) { q, open, banner ->
             Triple(q, open, banner)
         },
-        combine(dao.observeAllStates(), dao.observeLastPlayed(), dao.observeStreams(), prefs.settings) { statesList, lastPlayed, streams, settings ->
-            Quad(statesList, lastPlayed, streams, settings)
+        combine(dao.observeAllStates(), dao.observeRecentlyWatched(), dao.observeStreams(), prefs.settings) { statesList, recent, streams, settings ->
+            Quad(statesList, recent, streams, settings)
         }
     ) { core, uiFlags, persisted ->
         val vids = core.first
@@ -85,7 +85,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         val banner = uiFlags.third
 
         val statesMap = persisted.first.associateBy { it.uriString }
-        val lastPlayed = persisted.second
+        val recent = persisted.second
         val streams = persisted.third
         val settings = persisted.fourth
 
@@ -101,7 +101,6 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             }
         }
 
-        // Precompute all formatted UI strings & progress on Dispatchers.Default so UI thread does zero work during scroll!
         val rowModels = filtered.map { video ->
             val st = statesMap[video.uri.toString()]
             val total = if (video.durationMs > 0L) video.durationMs else (st?.durationMs ?: 0L)
@@ -148,7 +147,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             activeTab = tab,
             searchQuery = query,
             isSearchActive = searchOpen,
-            lastPlayed = lastPlayed,
+            recentlyWatched = recent,
             streamHistory = streams,
             settings = settings,
             autoRefreshBanner = banner
@@ -231,6 +230,12 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
 
     fun setSortOrder(order: SortOrder) {
         viewModelScope.launch { prefs.setSortOrder(order) }
+    }
+
+    fun removeHistoryItem(uriString: String) {
+        viewModelScope.launch {
+            dao.deleteState(uriString)
+        }
     }
 
     fun saveStream(url: String, title: String) {

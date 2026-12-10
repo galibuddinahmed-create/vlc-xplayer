@@ -14,8 +14,11 @@ interface PlaybackStateDao {
     @Query("SELECT * FROM playback_states WHERE uriString = :uriString LIMIT 1")
     suspend fun getState(uriString: String): PlaybackStateEntity?
 
-    @Query("SELECT * FROM playback_states ORDER BY lastPlayedAt DESC LIMIT 1")
-    fun observeLastPlayed(): Flow<PlaybackStateEntity?>
+    @Query("SELECT * FROM playback_states ORDER BY lastPlayedAt DESC LIMIT 15")
+    fun observeRecentlyWatched(): Flow<List<PlaybackStateEntity>>
+
+    @Query("DELETE FROM playback_states WHERE uriString = :uriString")
+    suspend fun deleteState(uriString: String)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(state: PlaybackStateEntity)

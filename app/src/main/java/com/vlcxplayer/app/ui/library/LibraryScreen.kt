@@ -3,8 +3,10 @@ package com.vlcxplayer.app.ui.library
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
@@ -21,11 +23,14 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
@@ -39,9 +44,12 @@ import androidx.compose.material.icons.filled.AddLink
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -55,21 +63,13 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FloatingActionButton
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -81,6 +81,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -100,6 +101,8 @@ import com.vlcxplayer.app.data.media.VideoRowUiModel
 import com.vlcxplayer.app.ui.theme.LocalXColors
 import com.vlcxplayer.app.ui.theme.XBadgeBg
 import com.vlcxplayer.app.ui.theme.XCyanAccent
+import com.vlcxplayer.app.ui.theme.XGlassBorder
+import com.vlcxplayer.app.ui.theme.XGlassPill
 import com.vlcxplayer.app.ui.theme.XGreenSuccess
 import com.vlcxplayer.app.ui.theme.XOrange
 import com.vlcxplayer.app.ui.theme.XOrangeBright
@@ -108,9 +111,10 @@ import com.vlcxplayer.app.ui.theme.XTextMuted
 import com.vlcxplayer.app.ui.theme.XTextPrimary
 import com.vlcxplayer.app.ui.theme.XTextSecondary
 
-private val CardShape = RoundedCornerShape(14.dp)
-private val ThumbShape = RoundedCornerShape(10.dp)
-private val BadgeShape = RoundedCornerShape(4.dp)
+private val CardShape = RoundedCornerShape(18.dp)
+private val ThumbShape = RoundedCornerShape(12.dp)
+private val BadgeShape = RoundedCornerShape(6.dp)
+private val PillShape = RoundedCornerShape(999.dp)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -129,7 +133,8 @@ fun LibraryScreen(
     onToggleGridView: () -> Unit,
     onSelectSortOrder: (SortOrder) -> Unit,
     onPlayVideo: (VideoItem, List<VideoItem>) -> Unit,
-    onResumeLastPlayed: (PlaybackStateEntity) -> Unit,
+    onResumeWatched: (PlaybackStateEntity) -> Unit,
+    onRemoveHistoryItem: (String) -> Unit,
     onPlayStream: (url: String, title: String) -> Unit,
     onDeleteStream: (String) -> Unit,
     onSaveSettings: (Boolean, Boolean, String, String, String, Boolean, Boolean) -> Unit
@@ -137,319 +142,152 @@ fun LibraryScreen(
     val colors = LocalXColors.current
     var sortMenuOpen by remember { mutableStateOf(false) }
     var settingsOpen by remember { mutableStateOf(false) }
+    var historyExpanded by remember { mutableStateOf(false) }
 
     BackHandler(enabled = state.selectedFolder != null || state.isSearchActive) {
         if (state.isSearchActive) onToggleSearch(false)
         else if (state.selectedFolder != null) onCloseFolder()
     }
 
-    Scaffold(
-        containerColor = colors.bg,
-        topBar = {
-            Column {
-                TopAppBar(
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = colors.bg,
-                        titleContentColor = XTextPrimary
-                    ),
-                    navigationIcon = {
-                        if (state.selectedFolder != null) {
-                            IconButton(onClick = onCloseFolder) {
-                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = XTextPrimary)
-                            }
-                        }
-                    },
-                    title = {
-                        if (state.isSearchActive) {
-                            OutlinedTextField(
-                                value = state.searchQuery,
-                                onValueChange = onSearchQueryChange,
-                                placeholder = { Text("Search movies, episodes...", color = XTextMuted, fontSize = 14.sp) },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth(),
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedBorderColor = XOrange,
-                                    unfocusedBorderColor = colors.border,
-                                    focusedTextColor = XTextPrimary,
-                                    unfocusedTextColor = XTextPrimary,
-                                    cursorColor = XOrange,
-                                    focusedContainerColor = colors.surface,
-                                    unfocusedContainerColor = colors.surface
-                                ),
-                                shape = RoundedCornerShape(12.dp)
-                            )
-                        } else if (state.selectedFolder != null) {
-                            Column {
-                                Text(
-                                    text = state.selectedFolder.name,
-                                    fontSize = 18.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = "${state.selectedFolder.videoCount} videos  •  ${state.selectedFolder.totalSizeText}",
-                                    fontSize = 11.sp,
-                                    color = XTextSecondary
-                                )
-                            }
-                        } else {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(28.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(Brush.linearGradient(listOf(XOrange, XOrangeBright))),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(Icons.Default.PlayArrow, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                                }
-                                Spacer(Modifier.width(10.dp))
-                                Text(
-                                    text = "XPlayer",
-                                    fontSize = 19.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = (-0.4).sp,
-                                    color = XTextPrimary
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(5.dp))
-                                        .background(XOrangeGlow)
-                                        .padding(horizontal = 5.dp, vertical = 1.dp)
-                                ) {
-                                    Text(
-                                        text = "VLC",
-                                        fontSize = 9.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = XOrangeBright
-                                    )
-                                }
-                            }
-                        }
-                    },
-                    actions = {
-                        if (state.isSearchActive) {
-                            IconButton(onClick = { onToggleSearch(false) }) {
-                                Icon(Icons.Default.Close, contentDescription = "Close Search", tint = XTextPrimary)
-                            }
-                        } else {
-                            IconButton(onClick = { onToggleSearch(true) }) {
-                                Icon(Icons.Default.Search, contentDescription = "Search", tint = XTextPrimary)
-                            }
-                            if (state.activeTab != LibraryTab.STREAMS) {
-                                IconButton(onClick = onToggleGridView) {
-                                    Icon(
-                                        imageVector = if (state.settings.isGridView) Icons.AutoMirrored.Filled.ViewList else Icons.Default.GridView,
-                                        contentDescription = "Toggle Layout",
-                                        tint = XTextPrimary
-                                    )
-                                }
-                                Box {
-                                    IconButton(onClick = { sortMenuOpen = true }) {
-                                        Icon(Icons.AutoMirrored.Filled.Sort, contentDescription = "Sort", tint = XTextPrimary)
-                                    }
-                                    DropdownMenu(
-                                        expanded = sortMenuOpen,
-                                        onDismissRequest = { sortMenuOpen = false },
-                                        modifier = Modifier.background(colors.surfaceElevated)
-                                    ) {
-                                        SortOrder.entries.forEach { order ->
-                                            DropdownMenuItem(
-                                                text = {
-                                                    Text(
-                                                        text = order.label,
-                                                        color = if (order == state.settings.sortOrder) XOrange else XTextPrimary,
-                                                        fontWeight = if (order == state.settings.sortOrder) FontWeight.Bold else FontWeight.Normal
-                                                    )
-                                                },
-                                                onClick = {
-                                                    onSelectSortOrder(order)
-                                                    sortMenuOpen = false
-                                                }
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                            IconButton(onClick = { settingsOpen = true }) {
-                                Icon(Icons.Default.Settings, contentDescription = "Settings", tint = XTextPrimary)
-                            }
-                        }
-                    }
-                )
-                HorizontalDivider(thickness = 0.5.dp, color = colors.border)
-            }
-        },
-        bottomBar = {
-            Column {
-                HorizontalDivider(thickness = 0.5.dp, color = colors.border)
-                NavigationBar(
-                    containerColor = colors.bg,
-                    tonalElevation = 0.dp
-                ) {
-                    NavigationBarItem(
-                        selected = state.activeTab == LibraryTab.FOLDERS,
-                        onClick = { onSelectTab(LibraryTab.FOLDERS) },
-                        icon = { Icon(Icons.Default.Folder, contentDescription = "Folders") },
-                        label = { Text("Folders", fontSize = 11.sp) },
-                        colors = NavigationBarItemDefaults.colors(
-                            selectedIconColor = XOrange,
-                            selectedTextColor = XOrange,
-                            unselectedIconColor = XTextMuted,
-                            unselectedTextColor = XTextMuted,
-                            indicatorColor = XOrangeGlow
-                        )
-                    )
-                    NavigationBarItem(
-                        selected = state.activeTab == LibraryTab.ALL_VIDEOS,
-                        onClick = { onSelectTab(LibraryTab.ALL_VIDEOS) },
-                        icon = { Icon(Icons.Default.VideoLibrary, contentDescription = "Videos") },
-                        label = { Text("Videos", fontSize = 11.sp) },
-                        colors = NavigationBarItemDefaults.colors(
-                            selectedIconColor = XOrange,
-                            selectedTextColor = XOrange,
-                            unselectedIconColor = XTextMuted,
-                            unselectedTextColor = XTextMuted,
-                            indicatorColor = XOrangeGlow
-                        )
-                    )
-                    NavigationBarItem(
-                        selected = state.activeTab == LibraryTab.STREAMS,
-                        onClick = { onSelectTab(LibraryTab.STREAMS) },
-                        icon = { Icon(Icons.Default.Wifi, contentDescription = "Stream") },
-                        label = { Text("Stream", fontSize = 11.sp) },
-                        colors = NavigationBarItemDefaults.colors(
-                            selectedIconColor = XOrange,
-                            selectedTextColor = XOrange,
-                            unselectedIconColor = XTextMuted,
-                            unselectedTextColor = XTextMuted,
-                            indicatorColor = XOrangeGlow
-                        )
-                    )
-                }
-            }
-        },
-        floatingActionButton = {
-            val lastPlayed = state.lastPlayed
-            if (lastPlayed != null && state.activeTab != LibraryTab.STREAMS) {
-                FloatingActionButton(
-                    onClick = { onResumeLastPlayed(lastPlayed) },
-                    containerColor = XOrange,
-                    contentColor = Color.White,
-                    shape = CircleShape,
-                    modifier = Modifier.size(54.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.PlayArrow,
-                        contentDescription = "Resume Last Video",
-                        modifier = Modifier.size(28.dp)
-                    )
-                }
-            }
-        }
-    ) { padding ->
-        Box(
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.bg)
+    ) {
+        Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding)
+                .statusBarsPadding()
         ) {
-            when {
-                state.activeTab == LibraryTab.STREAMS -> {
-                    NetworkStreamTab(
-                        streams = state.streamHistory,
-                        onPlayStream = onPlayStream,
-                        onDeleteStream = onDeleteStream,
-                        onPickSingleVideo = onPickSingleVideo
-                    )
-                }
-                !hasStoragePermission -> {
-                    PermissionRequiredCard(
-                        onRequestPermission = onRequestPermission,
-                        onPickSingleVideo = onPickSingleVideo
-                    )
-                }
-                state.isInitialLoading -> {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator(color = XOrange, strokeWidth = 2.5.dp)
+            // Modern 2026 Editorial Header
+            VeloHeader(
+                state = state,
+                sortMenuOpen = sortMenuOpen,
+                onSortMenuChange = { sortMenuOpen = it },
+                onCloseFolder = onCloseFolder,
+                onToggleSearch = onToggleSearch,
+                onSearchQueryChange = onSearchQueryChange,
+                onToggleGridView = onToggleGridView,
+                onSelectSortOrder = onSelectSortOrder,
+                onOpenSettings = { settingsOpen = true }
+            )
+
+            // Main Content
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            ) {
+                when {
+                    state.activeTab == LibraryTab.STREAMS -> {
+                        NetworkStreamTab(
+                            streams = state.streamHistory,
+                            onPlayStream = onPlayStream,
+                            onDeleteStream = onDeleteStream,
+                            onPickSingleVideo = onPickSingleVideo
+                        )
                     }
-                }
-                else -> {
-                    PullToRefreshBox(
-                        isRefreshing = state.isRefreshing,
-                        onRefresh = onRefresh,
-                        modifier = Modifier.fillMaxSize()
-                    ) {
-                        when {
-                            state.selectedFolder != null -> {
-                                val playlist = remember(state.selectedFolder.videos) {
-                                    state.selectedFolder.videos.map { it.video }
-                                }
-                                VideoCollectionView(
-                                    rows = state.selectedFolder.videos,
-                                    isGrid = state.settings.isGridView,
-                                    onVideoClick = { video -> onPlayVideo(video, playlist) }
-                                )
-                            }
-                            state.activeTab == LibraryTab.FOLDERS -> {
-                                if (state.folders.isEmpty()) {
-                                    EmptyLibraryView(onRefresh = onRefresh, onPickSingleVideo = onPickSingleVideo)
-                                } else {
-                                    FolderListView(
-                                        folders = state.folders,
-                                        lastPlayed = state.lastPlayed,
-                                        onResumeLastPlayed = onResumeLastPlayed,
-                                        onFolderClick = onOpenFolder
-                                    )
-                                }
-                            }
-                            else -> {
-                                if (state.videos.isEmpty()) {
-                                    EmptyLibraryView(onRefresh = onRefresh, onPickSingleVideo = onPickSingleVideo)
-                                } else {
-                                    val playlist = remember(state.videos) { state.videos.map { it.video } }
+                    !hasStoragePermission -> {
+                        PermissionRequiredCard(
+                            onRequestPermission = onRequestPermission,
+                            onPickSingleVideo = onPickSingleVideo
+                        )
+                    }
+                    state.isInitialLoading -> {
+                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator(color = XOrange, strokeWidth = 2.5.dp)
+                        }
+                    }
+                    else -> {
+                        PullToRefreshBox(
+                            isRefreshing = state.isRefreshing,
+                            onRefresh = onRefresh,
+                            modifier = Modifier.fillMaxSize()
+                        ) {
+                            when {
+                                state.selectedFolder != null -> {
+                                    val playlist = remember(state.selectedFolder.videos) {
+                                        state.selectedFolder.videos.map { it.video }
+                                    }
                                     VideoCollectionView(
-                                        rows = state.videos,
+                                        rows = state.selectedFolder.videos,
                                         isGrid = state.settings.isGridView,
                                         onVideoClick = { video -> onPlayVideo(video, playlist) }
                                     )
                                 }
+                                state.activeTab == LibraryTab.FOLDERS -> {
+                                    if (state.folders.isEmpty()) {
+                                        EmptyLibraryView(onRefresh = onRefresh, onPickSingleVideo = onPickSingleVideo)
+                                    } else {
+                                        FolderGalleryView(
+                                            folders = state.folders,
+                                            recentlyWatched = state.recentlyWatched,
+                                            historyExpanded = historyExpanded,
+                                            onToggleHistoryExpanded = { historyExpanded = !historyExpanded },
+                                            onResumeWatched = onResumeWatched,
+                                            onRemoveHistoryItem = onRemoveHistoryItem,
+                                            onFolderClick = onOpenFolder
+                                        )
+                                    }
+                                }
+                                else -> {
+                                    if (state.videos.isEmpty()) {
+                                        EmptyLibraryView(onRefresh = onRefresh, onPickSingleVideo = onPickSingleVideo)
+                                    } else {
+                                        val playlist = remember(state.videos) { state.videos.map { it.video } }
+                                        VideoCollectionView(
+                                            rows = state.videos,
+                                            isGrid = state.settings.isGridView,
+                                            onVideoClick = { video -> onPlayVideo(video, playlist) }
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            AnimatedVisibility(
-                visible = state.autoRefreshBanner != null,
-                enter = slideInVertically(initialOffsetY = { -it }) + fadeIn(),
-                exit = slideOutVertically(targetOffsetY = { -it }) + fadeOut(),
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 10.dp)
-            ) {
-                state.autoRefreshBanner?.let { banner ->
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(20.dp))
-                            .background(colors.surfaceElevated)
-                            .border(0.75.dp, XGreenSuccess.copy(alpha = 0.5f), RoundedCornerShape(20.dp))
-                            .padding(horizontal = 14.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Box(
+                // Subtle Auto-Refresh Banner Pill
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = state.autoRefreshBanner != null,
+                    enter = slideInVertically(initialOffsetY = { -it }) + fadeIn(),
+                    exit = slideOutVertically(targetOffsetY = { -it }) + fadeOut(),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 8.dp)
+                ) {
+                    state.autoRefreshBanner?.let { banner ->
+                        Row(
                             modifier = Modifier
-                                .size(7.dp)
-                                .clip(CircleShape)
-                                .background(XGreenSuccess)
-                        )
-                        Text(banner, color = XTextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                .clip(PillShape)
+                                .background(colors.surfaceElevated)
+                                .border(0.75.dp, XCyanAccent.copy(alpha = 0.5f), PillShape)
+                                .padding(horizontal = 14.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(7.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(XCyanAccent)
+                            )
+                            Text(banner, color = XTextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        }
                     }
                 }
             }
         }
+
+        // Modern 2026 Floating Frosted Pill Navigation Dock
+        FloatingVeloDock(
+            activeTab = state.activeTab,
+            onSelectTab = onSelectTab,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(bottom = 16.dp)
+        )
     }
 
     if (settingsOpen) {
@@ -466,29 +304,285 @@ fun LibraryScreen(
 }
 
 @Composable
-private fun FolderListView(
+private fun VeloHeader(
+    state: LibraryUiState,
+    sortMenuOpen: Boolean,
+    onSortMenuChange: (Boolean) -> Unit,
+    onCloseFolder: () -> Unit,
+    onToggleSearch: (Boolean) -> Unit,
+    onSearchQueryChange: (String) -> Unit,
+    onToggleGridView: () -> Unit,
+    onSelectSortOrder: (SortOrder) -> Unit,
+    onOpenSettings: () -> Unit
+) {
+    val colors = LocalXColors.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        if (state.isSearchActive) {
+            OutlinedTextField(
+                value = state.searchQuery,
+                onValueChange = onSearchQueryChange,
+                placeholder = { Text("Search movies, shows, folders...", color = XTextMuted, fontSize = 14.sp) },
+                singleLine = true,
+                modifier = Modifier.weight(1f),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = XOrange,
+                    unfocusedBorderColor = colors.border,
+                    focusedTextColor = XTextPrimary,
+                    unfocusedTextColor = XTextPrimary,
+                    cursorColor = XOrange,
+                    focusedContainerColor = colors.surface,
+                    unfocusedContainerColor = colors.surface
+                ),
+                shape = PillShape
+            )
+            HeaderIconPill(onClick = { onToggleSearch(false) }) {
+                Icon(Icons.Default.Close, contentDescription = "Close", tint = XTextPrimary, modifier = Modifier.size(19.dp))
+            }
+        } else if (state.selectedFolder != null) {
+            HeaderIconPill(onClick = onCloseFolder) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = XTextPrimary, modifier = Modifier.size(19.dp))
+            }
+            Column(modifier = Modifier.weight(1f).padding(start = 4.dp)) {
+                Text(
+                    text = state.selectedFolder.name,
+                    color = XTextPrimary,
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.4).sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "${state.selectedFolder.videoCount} videos  •  ${state.selectedFolder.totalSizeText}",
+                    color = XTextSecondary,
+                    fontSize = 11.sp
+                )
+            }
+            HeaderIconPill(onClick = onToggleGridView) {
+                Icon(
+                    imageVector = if (state.settings.isGridView) Icons.AutoMirrored.Filled.ViewList else Icons.Default.GridView,
+                    contentDescription = "Layout",
+                    tint = XTextPrimary,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            HeaderIconPill(onClick = { onToggleSearch(true) }) {
+                Icon(Icons.Default.Search, contentDescription = "Search", tint = XTextPrimary, modifier = Modifier.size(18.dp))
+            }
+        } else {
+            // Minimalist 2026 "velo" geometric wordmark
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "velo",
+                    color = XTextPrimary,
+                    fontSize = 26.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = (-1.0).sp
+                )
+                Spacer(Modifier.width(3.dp))
+                Box(
+                    modifier = Modifier
+                        .padding(top = 8.dp)
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(XOrange)
+                )
+            }
+
+            HeaderIconPill(onClick = { onToggleSearch(true) }) {
+                Icon(Icons.Default.Search, contentDescription = "Search", tint = XTextPrimary, modifier = Modifier.size(18.dp))
+            }
+            if (state.activeTab == LibraryTab.ALL_VIDEOS) {
+                HeaderIconPill(onClick = onToggleGridView) {
+                    Icon(
+                        imageVector = if (state.settings.isGridView) Icons.AutoMirrored.Filled.ViewList else Icons.Default.GridView,
+                        contentDescription = "Layout",
+                        tint = XTextPrimary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+            if (state.activeTab != LibraryTab.STREAMS) {
+                Box {
+                    HeaderIconPill(onClick = { onSortMenuChange(true) }) {
+                        Icon(Icons.AutoMirrored.Filled.Sort, contentDescription = "Sort", tint = XTextPrimary, modifier = Modifier.size(18.dp))
+                    }
+                    DropdownMenu(
+                        expanded = sortMenuOpen,
+                        onDismissRequest = { onSortMenuChange(false) },
+                        modifier = Modifier.background(colors.surfaceElevated)
+                    ) {
+                        SortOrder.entries.forEach { order ->
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = order.label,
+                                        color = if (order == state.settings.sortOrder) XOrangeBright else XTextPrimary,
+                                        fontWeight = if (order == state.settings.sortOrder) FontWeight.Bold else FontWeight.Normal
+                                    )
+                                },
+                                onClick = {
+                                    onSelectSortOrder(order)
+                                    onSortMenuChange(false)
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+            HeaderIconPill(onClick = onOpenSettings) {
+                Icon(Icons.Default.Settings, contentDescription = "Settings", tint = XTextPrimary, modifier = Modifier.size(18.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun HeaderIconPill(onClick: () -> Unit, content: @Composable () -> Unit) {
+    val colors = LocalXColors.current
+    Box(
+        modifier = Modifier
+            .size(38.dp)
+            .clip(CircleShape)
+            .background(colors.surface)
+            .border(0.75.dp, colors.border, CircleShape)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        content()
+    }
+}
+
+@Composable
+private fun FloatingVeloDock(
+    activeTab: LibraryTab,
+    onSelectTab: (LibraryTab) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = LocalXColors.current
+    Surface(
+        modifier = modifier,
+        shape = PillShape,
+        color = colors.surfaceElevated.copy(alpha = 0.94f),
+        border = BorderStroke(0.75.dp, XGlassBorder),
+        shadowElevation = 12.dp
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 5.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            DockItem(
+                icon = Icons.Default.Folder,
+                label = "Library",
+                selected = activeTab == LibraryTab.FOLDERS,
+                onClick = { onSelectTab(LibraryTab.FOLDERS) }
+            )
+            DockItem(
+                icon = Icons.Default.VideoLibrary,
+                label = "Videos",
+                selected = activeTab == LibraryTab.ALL_VIDEOS,
+                onClick = { onSelectTab(LibraryTab.ALL_VIDEOS) }
+            )
+            DockItem(
+                icon = Icons.Default.Wifi,
+                label = "Stream",
+                selected = activeTab == LibraryTab.STREAMS,
+                onClick = { onSelectTab(LibraryTab.STREAMS) }
+            )
+        }
+    }
+}
+
+@Composable
+private fun DockItem(
+    icon: ImageVector,
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .clip(PillShape)
+            .background(if (selected) XOrange else Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(horizontal = if (selected) 16.dp else 14.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = if (selected) Color.White else XTextSecondary,
+            modifier = Modifier.size(18.dp)
+        )
+        if (selected) {
+            Text(
+                text = label,
+                color = Color.White,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+    }
+}
+
+/**
+ * 2026 Cinema Folder Gallery + Expandable Continue Watching Section!
+ */
+@Composable
+private fun FolderGalleryView(
     folders: List<VideoFolder>,
-    lastPlayed: PlaybackStateEntity?,
-    onResumeLastPlayed: (PlaybackStateEntity) -> Unit,
+    recentlyWatched: List<PlaybackStateEntity>,
+    historyExpanded: Boolean,
+    onToggleHistoryExpanded: () -> Unit,
+    onResumeWatched: (PlaybackStateEntity) -> Unit,
+    onRemoveHistoryItem: (String) -> Unit,
     onFolderClick: (VideoFolder) -> Unit
 ) {
     val colors = LocalXColors.current
     val cardBorder = remember(colors.border) { BorderStroke(0.75.dp, colors.border) }
 
-    LazyColumn(
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(2),
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 96.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        if (lastPlayed != null) {
-            item(key = "continue_watching", contentType = "banner") {
-                ContinueWatchingCard(
-                    state = lastPlayed,
-                    onClick = { onResumeLastPlayed(lastPlayed) }
+        if (recentlyWatched.isNotEmpty()) {
+            item(key = "continue_watching_section", span = { GridItemSpan(2) }, contentType = "continue") {
+                ExpandableContinueWatchingSection(
+                    recentlyWatched = recentlyWatched,
+                    expanded = historyExpanded,
+                    onToggleExpanded = onToggleHistoryExpanded,
+                    onResumeWatched = onResumeWatched,
+                    onRemoveHistoryItem = onRemoveHistoryItem
                 )
             }
         }
-        items(folders, key = { it.bucketId }, contentType = { "folder" }) { folder ->
+
+        item(key = "folders_label", span = { GridItemSpan(2) }, contentType = "header") {
+            Text(
+                text = "FOLDERS",
+                color = XTextMuted,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.2.sp,
+                modifier = Modifier.padding(top = 6.dp, bottom = 2.dp)
+            )
+        }
+
+        items(folders, key = { it.bucketId }, contentType = { "folder_tile" }) { folder ->
             Surface(
                 onClick = { onFolderClick(folder) },
                 color = colors.surface,
@@ -496,144 +590,306 @@ private fun FolderListView(
                 border = cardBorder,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Row(
-                    modifier = Modifier.padding(10.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(1.38f)
                 ) {
+                    if (folder.coverUri != null) {
+                        FastThumbImage(uri = folder.coverUri, contentDescription = folder.name)
+                    }
+                    // Cinema bottom gradient vignette
                     Box(
                         modifier = Modifier
-                            .width(86.dp)
-                            .height(56.dp)
-                            .clip(ThumbShape)
-                            .background(colors.surfaceElevated),
-                        contentAlignment = Alignment.Center
+                            .fillMaxSize()
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(Color(0x18000000), Color(0x55000000), Color(0xEC000000))
+                                )
+                            )
+                    )
+                    // Top-right count pill
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(8.dp)
+                            .background(XGlassPill, PillShape)
+                            .border(0.5.dp, XGlassBorder, PillShape)
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        if (folder.coverUri != null) {
-                            FastThumbImage(uri = folder.coverUri, contentDescription = folder.name)
+                        if (folder.unwatchedCount > 0) {
+                            Box(
+                                modifier = Modifier
+                                    .size(5.dp)
+                                    .clip(CircleShape)
+                                    .background(XOrangeBright)
+                            )
                         }
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .background(Color(0x52000000))
-                        )
-                        Icon(
-                            imageVector = Icons.Default.Folder,
-                            contentDescription = null,
-                            tint = XOrangeBright,
-                            modifier = Modifier.size(22.dp)
+                        Text(
+                            text = "${folder.videoCount}",
+                            color = Color.White,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold
                         )
                     }
 
-                    Spacer(Modifier.width(14.dp))
-
-                    Column(modifier = Modifier.weight(1f)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = folder.name,
-                                color = XTextPrimary,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false)
-                            )
-                            if (folder.unwatchedCount > 0) {
-                                Spacer(Modifier.width(8.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .size(6.dp)
-                                        .clip(CircleShape)
-                                        .background(XOrange)
-                                )
-                            }
-                        }
-                        Spacer(Modifier.height(4.dp))
+                    // Bottom title & size
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .padding(11.dp)
+                    ) {
                         Text(
-                            text = "${folder.videoCount} videos  •  ${folder.totalSizeText}",
-                            color = XTextSecondary,
-                            fontSize = 12.sp
+                            text = folder.name,
+                            color = Color.White,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = folder.totalSizeText,
+                            color = Color(0xFFB8C0D4),
+                            fontSize = 11.sp
                         )
                     }
                 }
             }
         }
-        item(key = "spacer") { Spacer(Modifier.height(74.dp)) }
     }
 }
 
 @Composable
-private fun ContinueWatchingCard(
-    state: PlaybackStateEntity,
-    onClick: () -> Unit
+private fun ExpandableContinueWatchingSection(
+    recentlyWatched: List<PlaybackStateEntity>,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    onResumeWatched: (PlaybackStateEntity) -> Unit,
+    onRemoveHistoryItem: (String) -> Unit
 ) {
     val colors = LocalXColors.current
-    val progress = if (state.durationMs > 0) {
-        (state.positionMs.toFloat() / state.durationMs.toFloat()).coerceIn(0f, 1f)
+    val latest = recentlyWatched.first()
+    val previousItems = recentlyWatched.drop(1)
+
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        // Section Header + Expand Button
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "CONTINUE WATCHING",
+                color = XTextMuted,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.2.sp
+            )
+            if (previousItems.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .clip(PillShape)
+                        .background(colors.surface)
+                        .border(0.75.dp, colors.border, PillShape)
+                        .clickable(onClick = onToggleExpanded)
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.History,
+                        contentDescription = null,
+                        tint = XOrangeBright,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Text(
+                        text = if (expanded) "Collapse" else "History (${previousItems.size})",
+                        color = XOrangeBright,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Icon(
+                        imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                        contentDescription = if (expanded) "Collapse History" else "Expand History",
+                        tint = XOrangeBright,
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
+            }
+        }
+
+        // Cinema Hero Card for most recent video
+        val heroProgress = if (latest.durationMs > 0) {
+            (latest.positionMs.toFloat() / latest.durationMs.toFloat()).coerceIn(0f, 1f)
+        } else 0f
+        val heroUri = remember(latest.uriString) { Uri.parse(latest.uriString) }
+
+        Surface(
+            onClick = { onResumeWatched(latest) },
+            color = colors.surface,
+            shape = CardShape,
+            border = BorderStroke(0.75.dp, XOrange.copy(alpha = 0.4f)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(148.dp)
+            ) {
+                FastThumbImage(uri = heroUri, contentDescription = latest.title)
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(Color(0x22000000), Color(0x66000000), Color(0xEE000000))
+                            )
+                        )
+                )
+
+                // Top-left subtitle badge if attached
+                if (latest.externalSubtitlePath != null) {
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(10.dp)
+                            .background(XGlassPill, PillShape)
+                            .border(0.5.dp, XGlassBorder, PillShape)
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(Icons.Default.ClosedCaption, contentDescription = null, tint = XCyanAccent, modifier = Modifier.size(13.dp))
+                        Text("SRT", color = XCyanAccent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+
+                // Bottom info + Play button
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .fillMaxWidth()
+                        .padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = latest.title,
+                            color = Color.White,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        val remainingMs = (latest.durationMs - latest.positionMs).coerceAtLeast(0L)
+                        val timeMeta = if (latest.durationMs > 0L) {
+                            "${Formatters.formatDuration(latest.positionMs)}  •  ${Formatters.formatDuration(remainingMs)} left"
+                        } else {
+                            Formatters.formatDuration(latest.positionMs)
+                        }
+                        Text(text = timeMeta, color = Color(0xFFC2C9DC), fontSize = 11.sp)
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Box(
+                        modifier = Modifier
+                            .size(42.dp)
+                            .clip(CircleShape)
+                            .background(XOrange),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = "Resume", tint = Color.White, modifier = Modifier.size(24.dp))
+                    }
+                }
+
+                LightweightProgressBar(
+                    progress = heroProgress,
+                    trackColor = Color(0x44FFFFFF),
+                    modifier = Modifier.align(Alignment.BottomCenter)
+                )
+            }
+        }
+
+        // Smoothly Expandable Previously Watched History List!
+        AnimatedVisibility(
+            visible = expanded && previousItems.isNotEmpty(),
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut()
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                previousItems.forEach { item ->
+                    PreviouslyWatchedRow(
+                        item = item,
+                        onClick = { onResumeWatched(item) },
+                        onRemove = { onRemoveHistoryItem(item.uriString) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PreviouslyWatchedRow(
+    item: PlaybackStateEntity,
+    onClick: () -> Unit,
+    onRemove: () -> Unit
+) {
+    val colors = LocalXColors.current
+    val progress = if (item.durationMs > 0) {
+        (item.positionMs.toFloat() / item.durationMs.toFloat()).coerceIn(0f, 1f)
     } else 0f
-    val thumbUri = remember(state.uriString) { Uri.parse(state.uriString) }
+    val thumbUri = remember(item.uriString) { Uri.parse(item.uriString) }
 
     Surface(
         onClick = onClick,
         color = colors.surface,
-        shape = CardShape,
-        border = BorderStroke(0.75.dp, XOrange.copy(alpha = 0.35f)),
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(0.75.dp, colors.border),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Column(modifier = Modifier.padding(12.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    modifier = Modifier
-                        .width(72.dp)
-                        .height(44.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(colors.surfaceElevated),
-                    contentAlignment = Alignment.Center
-                ) {
-                    FastThumbImage(uri = thumbUri, contentDescription = state.title)
-                    Box(
-                        modifier = Modifier
-                            .size(26.dp)
-                            .clip(CircleShape)
-                            .background(XOrange.copy(alpha = 0.92f)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(Icons.Default.PlayArrow, contentDescription = "Resume", tint = Color.White, modifier = Modifier.size(16.dp))
-                    }
-                }
-                Spacer(Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "CONTINUE WATCHING",
-                        color = XOrangeBright,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 0.8.sp
-                    )
-                    Text(
-                        text = state.title,
-                        color = XTextPrimary,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = "${Formatters.formatDuration(state.positionMs)} / ${Formatters.formatDuration(state.durationMs)}",
-                        color = XTextSecondary,
-                        fontSize = 11.sp
-                    )
-                }
-                if (state.externalSubtitlePath != null) {
-                    Icon(
-                        imageVector = Icons.Default.ClosedCaption,
-                        contentDescription = "Subtitle Attached",
-                        tint = XCyanAccent,
-                        modifier = Modifier.size(18.dp)
+        Row(
+            modifier = Modifier.padding(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(86.dp)
+                    .height(52.dp)
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(colors.surfaceElevated)
+            ) {
+                FastThumbImage(uri = thumbUri, contentDescription = item.title)
+                if (progress > 0.01f) {
+                    LightweightProgressBar(
+                        progress = progress,
+                        trackColor = Color(0x66000000),
+                        modifier = Modifier.align(Alignment.BottomCenter)
                     )
                 }
             }
-            Spacer(Modifier.height(10.dp))
-            LightweightProgressBar(progress = progress, trackColor = colors.border)
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = item.title,
+                    color = XTextPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = "${Formatters.formatDuration(item.positionMs)} / ${Formatters.formatDuration(item.durationMs)}",
+                    color = XTextSecondary,
+                    fontSize = 11.sp
+                )
+            }
+            IconButton(onClick = onRemove, modifier = Modifier.size(32.dp)) {
+                Icon(Icons.Default.Close, contentDescription = "Remove from history", tint = XTextMuted, modifier = Modifier.size(16.dp))
+            }
         }
     }
 }
@@ -648,9 +904,9 @@ private fun VideoCollectionView(
         LazyVerticalGrid(
             columns = GridCells.Fixed(2),
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(12.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 96.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             items(rows, key = { it.video.id }, contentType = { "video_grid" }) { row ->
                 VideoGridCard(row = row, onClick = { onVideoClick(row.video) })
@@ -659,13 +915,12 @@ private fun VideoCollectionView(
     } else {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(9.dp)
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 96.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             items(rows, key = { it.video.id }, contentType = { "video_list" }) { row ->
                 VideoListCard(row = row, onClick = { onVideoClick(row.video) })
             }
-            item(key = "spacer") { Spacer(Modifier.height(74.dp)) }
         }
     }
 }
@@ -686,16 +941,16 @@ private fun VideoListCard(
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
-            modifier = Modifier.padding(9.dp),
+            modifier = Modifier.padding(10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             VideoThumbnailBox(
                 row = row,
                 modifier = Modifier
-                    .width(122.dp)
-                    .height(70.dp)
+                    .width(126.dp)
+                    .height(72.dp)
             )
-            Spacer(Modifier.width(12.dp))
+            Spacer(Modifier.width(13.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = row.video.displayName,
@@ -706,7 +961,7 @@ private fun VideoListCard(
                     overflow = TextOverflow.Ellipsis,
                     lineHeight = 18.sp
                 )
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(7.dp))
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -751,7 +1006,7 @@ private fun VideoGridCard(
                     .fillMaxWidth()
                     .aspectRatio(16f / 10f)
             )
-            Column(modifier = Modifier.padding(10.dp)) {
+            Column(modifier = Modifier.padding(11.dp)) {
                 Text(
                     text = row.video.displayName,
                     color = XTextPrimary,
@@ -785,9 +1040,9 @@ private fun VideoThumbnailBox(
             Box(
                 modifier = Modifier
                     .align(Alignment.TopStart)
-                    .padding(5.dp)
+                    .padding(6.dp)
                     .background(if (badge == "4K") XOrange else XBadgeBg, BadgeShape)
-                    .padding(horizontal = 5.dp, vertical = 1.dp)
+                    .padding(horizontal = 5.dp, vertical = 1.5.dp)
             ) {
                 Text(badge, color = Color.White, fontSize = 9.sp, fontWeight = FontWeight.Bold)
             }
@@ -796,9 +1051,9 @@ private fun VideoThumbnailBox(
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .padding(5.dp)
+                    .padding(6.dp)
                     .background(XBadgeBg, BadgeShape)
-                    .padding(horizontal = 4.dp, vertical = 1.dp)
+                    .padding(horizontal = 5.dp, vertical = 1.5.dp)
             ) {
                 Text("SRT", color = XCyanAccent, fontSize = 9.sp, fontWeight = FontWeight.Bold)
             }
@@ -806,9 +1061,9 @@ private fun VideoThumbnailBox(
         Box(
             modifier = Modifier
                 .align(Alignment.BottomEnd)
-                .padding(5.dp)
+                .padding(6.dp)
                 .background(XBadgeBg, BadgeShape)
-                .padding(horizontal = 5.dp, vertical = 1.dp)
+                .padding(horizontal = 6.dp, vertical = 2.dp)
         ) {
             Text(
                 text = row.durationText,
@@ -848,9 +1103,6 @@ private fun LightweightProgressBar(
     }
 }
 
-/**
- * Zero-jank OS + Disk-cached video thumbnail image (no crossfade allocation during flings).
- */
 @Composable
 private fun FastThumbImage(uri: Uri, contentDescription: String) {
     val context = LocalContext.current
@@ -883,24 +1135,24 @@ private fun NetworkStreamTab(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
             Surface(
                 color = colors.surface,
-                shape = RoundedCornerShape(16.dp),
+                shape = CardShape,
                 border = BorderStroke(0.75.dp, colors.border),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.AddLink, contentDescription = null, tint = XOrange)
+                        Icon(Icons.Default.AddLink, contentDescription = null, tint = XOrangeBright)
                         Spacer(Modifier.width(8.dp))
                         Text("Network Stream", color = XTextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                     }
                     Text(
-                        text = "Play direct HTTP/HTTPS, HLS (.m3u8), DASH, RTSP, MKV, or MP4 links via LibVLC.",
+                        text = "Play HTTP/HTTPS, HLS (.m3u8), DASH, RTSP, MKV, or MP4 links via LibVLC.",
                         color = XTextSecondary,
                         fontSize = 12.sp
                     )
@@ -916,17 +1168,18 @@ private fun NetworkStreamTab(
                             unfocusedBorderColor = colors.border,
                             focusedTextColor = XTextPrimary,
                             unfocusedTextColor = XTextPrimary,
-                            focusedLabelColor = XOrange,
+                            focusedLabelColor = XOrangeBright,
                             unfocusedLabelColor = XTextSecondary,
                             cursorColor = XOrange,
                             focusedContainerColor = colors.bg,
                             unfocusedContainerColor = colors.bg
-                        )
+                        ),
+                        shape = RoundedCornerShape(12.dp)
                     )
                     OutlinedTextField(
                         value = titleInput,
                         onValueChange = { titleInput = it },
-                        label = { Text("Title (optional, helps subtitle matching)") },
+                        label = { Text("Title (optional, helps subtitle search)") },
                         placeholder = { Text("Inception 2010", color = XTextMuted) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
@@ -935,12 +1188,13 @@ private fun NetworkStreamTab(
                             unfocusedBorderColor = colors.border,
                             focusedTextColor = XTextPrimary,
                             unfocusedTextColor = XTextPrimary,
-                            focusedLabelColor = XOrange,
+                            focusedLabelColor = XOrangeBright,
                             unfocusedLabelColor = XTextSecondary,
                             cursorColor = XOrange,
                             focusedContainerColor = colors.bg,
                             unfocusedContainerColor = colors.bg
-                        )
+                        ),
+                        shape = RoundedCornerShape(12.dp)
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Button(
@@ -950,15 +1204,15 @@ private fun NetworkStreamTab(
                                 }
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = XOrange),
-                            shape = RoundedCornerShape(10.dp),
+                            shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.weight(1f)
                         ) {
                             Icon(Icons.Default.PlayArrow, contentDescription = null)
                             Spacer(Modifier.width(6.dp))
                             Text("Stream", fontWeight = FontWeight.SemiBold)
                         }
-                        OutlinedButton(onClick = onPickSingleVideo, shape = RoundedCornerShape(10.dp)) {
-                            Icon(Icons.Default.FolderOpen, contentDescription = null, tint = XOrange)
+                        OutlinedButton(onClick = onPickSingleVideo, shape = RoundedCornerShape(12.dp)) {
+                            Icon(Icons.Default.FolderOpen, contentDescription = null, tint = XOrangeBright)
                             Spacer(Modifier.width(6.dp))
                             Text("File", color = XTextPrimary)
                         }
@@ -969,27 +1223,29 @@ private fun NetworkStreamTab(
 
         if (streams.isNotEmpty()) {
             item {
-                Text("Recent Streams", color = XTextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Text("RECENT STREAMS", color = XTextMuted, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.2.sp)
             }
             items(streams, key = { it.url }) { stream ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(colors.surface)
-                        .border(0.75.dp, colors.border, RoundedCornerShape(12.dp))
-                        .clickable { onPlayStream(stream.url, stream.title) }
-                        .padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                Surface(
+                    onClick = { onPlayStream(stream.url, stream.title) },
+                    color = colors.surface,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(0.75.dp, colors.border),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Icon(Icons.Default.Wifi, contentDescription = null, tint = XCyanAccent)
-                    Spacer(Modifier.width(12.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(stream.title, color = XTextPrimary, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(stream.url, color = XTextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    IconButton(onClick = { onDeleteStream(stream.url) }) {
-                        Icon(Icons.Default.Delete, contentDescription = "Delete", tint = XTextMuted)
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Default.Wifi, contentDescription = null, tint = XCyanAccent)
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(stream.title, color = XTextPrimary, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(stream.url, color = XTextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        IconButton(onClick = { onDeleteStream(stream.url) }) {
+                            Icon(Icons.Default.Delete, contentDescription = "Delete", tint = XTextMuted)
+                        }
                     }
                 }
             }
@@ -1016,13 +1272,13 @@ private fun PermissionRequiredCard(
                 .background(XOrangeGlow),
             contentAlignment = Alignment.Center
         ) {
-            Icon(Icons.Default.VideoFile, contentDescription = null, tint = XOrange, modifier = Modifier.size(34.dp))
+            Icon(Icons.Default.VideoFile, contentDescription = null, tint = XOrangeBright, modifier = Modifier.size(34.dp))
         }
         Spacer(Modifier.height(18.dp))
-        Text("Access Your Videos", color = XTextPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        Text("Welcome to Velo", color = XTextPrimary, fontSize = 22.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(8.dp))
         Text(
-            text = "Allow video access so XPlayer VLC automatically detects newly downloaded movies and matches local subtitles.",
+            text = "Allow video access so Velo can organize your library, auto-detect new downloads, and auto-match local subtitles.",
             color = XTextSecondary,
             fontSize = 13.sp
         )
@@ -1041,7 +1297,7 @@ private fun PermissionRequiredCard(
             shape = RoundedCornerShape(12.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Icon(Icons.Default.FolderOpen, contentDescription = null, tint = XOrange)
+            Icon(Icons.Default.FolderOpen, contentDescription = null, tint = XOrangeBright)
             Spacer(Modifier.width(8.dp))
             Text("Or Pick a Single Video File", color = XTextPrimary)
         }
@@ -1062,17 +1318,17 @@ private fun EmptyLibraryView(
     ) {
         Icon(Icons.Default.VideoLibrary, contentDescription = null, tint = XTextMuted, modifier = Modifier.size(52.dp))
         Spacer(Modifier.height(12.dp))
-        Text("No videos found", color = XTextPrimary, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+        Text("No videos yet", color = XTextPrimary, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(6.dp))
-        Text("Downloaded videos will appear here automatically.", color = XTextSecondary, fontSize = 13.sp)
+        Text("New downloads on your phone appear here automatically.", color = XTextSecondary, fontSize = 13.sp)
         Spacer(Modifier.height(18.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Button(onClick = onRefresh, colors = ButtonDefaults.buttonColors(containerColor = XOrange), shape = RoundedCornerShape(10.dp)) {
+            Button(onClick = onRefresh, colors = ButtonDefaults.buttonColors(containerColor = XOrange), shape = RoundedCornerShape(12.dp)) {
                 Icon(Icons.Default.Refresh, contentDescription = null)
                 Spacer(Modifier.width(6.dp))
                 Text("Rescan")
             }
-            OutlinedButton(onClick = onPickSingleVideo, shape = RoundedCornerShape(10.dp)) {
+            OutlinedButton(onClick = onPickSingleVideo, shape = RoundedCornerShape(12.dp)) {
                 Text("Open File", color = XTextPrimary)
             }
         }

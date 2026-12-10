@@ -20,6 +20,13 @@ object MediaFilenameParser {
         Regex("""(?i)\bSeason[\s._-]*(\d{1,2})[\s._-]*Episode[\s._-]*(\d{1,3})\b""")
     )
 
+    private val leadingBracketRegex = Regex("""^\s*\[[^\]]+\]\s*""")
+    private val anyBracketRegex = Regex("""\[[^\]]+\]""")
+    private val releaseGroupRegex = Regex("""-([A-Za-z0-9]{2,14})(?:\[.*\])?$""")
+    private val nonGroupTokenRegex = Regex("""(?i)(dl|ray|rip|bit|hd|cam|x264|x265|hevc)""")
+    private val trailingDashSpaceRegex = Regex("""[\s-]+$""")
+    private val multiSpaceRegex = Regex("""\s{2,}""")
+
     private val yearRegex = Regex("""(?<!\d)(19[2-9]\d|20[0-3]\d)(?!\d)""")
     private val resolutionRegex = Regex("""(?i)\b(2160p|1080p|720p|480p|4k|uhd)\b""")
     private val sourceRegex = Regex("""(?i)\b(remux|blu-?ray|bdrip|brrip|web-?dl|webrip|hdtv|dvdrip|cam|ts|hdcam|amzn|nf|dsnp|atvp)\b""")
@@ -29,10 +36,9 @@ object MediaFilenameParser {
 
     fun parse(filename: String): ParsedMediaQuery {
         val noExt = filename.substringBeforeLast('.')
-        // Strip leading [Group] tags like [SubsPlease]
         val strippedBrackets = noExt
-            .replace(Regex("""^\s*\[[^\]]+]\s*"""), "")
-            .replace(Regex("""\[[^\]]+]"""), " ")
+            .replace(leadingBracketRegex, "")
+            .replace(anyBracketRegex, " ")
 
         var season: Int? = null
         var episode: Int? = null
@@ -53,13 +59,11 @@ object MediaFilenameParser {
             ?.replace("blu-ray", "bluray")
             ?.replace("webdl", "web-dl")
 
-        // Release group is usually after the last hyphen at the end of scene filenames
-        val releaseGroup = Regex("""-([A-Za-z0-9]{2,14})(?:\[.*])?$""")
+        val releaseGroup = releaseGroupRegex
             .find(noExt.trim())
             ?.groupValues?.get(1)
-            ?.takeIf { !it.matches(Regex("""(?i)(dl|ray|rip|bit|hd|cam|x264|x265|hevc)""")) }
+            ?.takeIf { !it.matches(nonGroupTokenRegex) }
 
-        // Find year (prefer year occurring after the first word)
         val yearMatch = yearRegex.findAll(strippedBrackets).lastOrNull { it.range.first > 2 }
         val year = yearMatch?.groupValues?.get(1)?.toIntOrNull()
         if (yearMatch != null && season == null) {
@@ -72,8 +76,8 @@ object MediaFilenameParser {
             .replace('(', ' ')
             .replace(')', ' ')
             .replace(junkTokensRegex, "")
-            .replace(Regex("""[\s-]+$"""), "")
-            .replace(Regex("""\s{2,}"""), " ")
+            .replace(trailingDashSpaceRegex, "")
+            .replace(multiSpaceRegex, " ")
             .trim()
 
         val cleanTitle = rawTitlePart.ifBlank {

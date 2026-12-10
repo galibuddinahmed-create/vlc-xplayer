@@ -77,6 +77,7 @@ data class PlayerUiState(
     val hasPrevious: Boolean = false,
     val hasNext: Boolean = false,
     val isInPipMode: Boolean = false,
+    val errorMessage: String? = null,
     val toastMessage: String? = null,
     val activeSheet: ActiveSheet = ActiveSheet.NONE,
     val subtitleTool: SubtitleToolState = SubtitleToolState()

@@ -3,10 +3,16 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+    <!-- Subtle outer iris halo -->
     <path
-        android:fillColor="#FF6D2D"
-        android:pathData="M54,24A30,30 0 1,0 54,84A30,30 0 1,0 54,24Z" />
+        android:fillColor="#267C6BFF"
+        android:pathData="M54,20A34,34 0 1,0 54,88A34,34 0 1,0 54,20Z" />
+    <!-- Sleek Electric Indigo squircle badge -->
+    <path
+        android:fillColor="#7C6BFF"
+        android:pathData="M34,28L74,28A6,6 0 0,1 80,34L80,74A6,6 0 0,1 74,80L34,80A6,6 0 0,1 28,74L28,34A6,6 0 0,1 34,28Z" />
+    <!-- Clean modern geometric play prism -->
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M45,39L45,69L70,54Z" />
+        android:pathData="M45,40.5C45,38.8 46.8,37.8 48.3,38.6L67.2,50.1C68.6,51 68.6,53 67.2,53.9L48.3,65.4C46.8,66.2 45,65.2 45,63.5Z" />
 </vector>
