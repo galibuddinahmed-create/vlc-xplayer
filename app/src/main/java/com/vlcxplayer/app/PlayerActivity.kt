@@ -57,6 +57,7 @@ class PlayerActivity : ComponentActivity() {
         const val EXTRA_PLAYLIST_URIS = "extra_playlist_uris"
         const val EXTRA_PLAYLIST_TITLES = "extra_playlist_titles"
         const val EXTRA_START_INDEX = "extra_start_index"
+        const val EXTRA_IS_VAULT_VIDEO = "extra_is_vault_video"
     }
 
     private lateinit var app: XPlayerApplication
@@ -70,6 +71,7 @@ class PlayerActivity : ComponentActivity() {
     private var playlistUris: List<String> = emptyList()
     private var playlistTitles: List<String> = emptyList()
     private var currentIndex: Int = 0
+    private var isVaultSession: Boolean = false
     private var currentBrightness: Float = 0.6f
     private var virtualVolumePercent: Int = 100
 
@@ -284,6 +286,12 @@ class PlayerActivity : ComponentActivity() {
     }
 
     private fun parseIntentPlaylist(intent: Intent) {
+        isVaultSession = intent.getBooleanExtra(EXTRA_IS_VAULT_VIDEO, false)
+        if (isVaultSession) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
         val uris = intent.getStringArrayListExtra(EXTRA_PLAYLIST_URIS)
         val titles = intent.getStringArrayListExtra(EXTRA_PLAYLIST_TITLES)
         if (!uris.isNullOrEmpty()) {
@@ -876,6 +884,7 @@ class PlayerActivity : ComponentActivity() {
     }
 
     private fun savePlaybackStateNow(resetPosition: Boolean = false) {
+        if (isVaultSession) return // Never leak encrypted Vault videos into public Continue Watching history!
         val state = uiState.value
         if (state.uriString.isBlank()) return
         val pos = if (resetPosition) 0L else state.positionMs

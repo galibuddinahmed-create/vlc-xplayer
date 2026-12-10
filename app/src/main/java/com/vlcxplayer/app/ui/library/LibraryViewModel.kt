@@ -1,6 +1,8 @@
 package com.vlcxplayer.app.ui.library
 
 import android.app.Application
+import android.graphics.Bitmap
+import android.net.Uri
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -10,6 +12,7 @@ import com.vlcxplayer.app.data.local.LibraryTab
 import com.vlcxplayer.app.data.local.PlaybackStateEntity
 import com.vlcxplayer.app.data.local.SortOrder
 import com.vlcxplayer.app.data.local.StreamHistoryEntity
+import com.vlcxplayer.app.data.local.VaultVideoEntity
 import com.vlcxplayer.app.data.media.Formatters
 import com.vlcxplayer.app.data.media.MediaStoreRepository
 import com.vlcxplayer.app.data.media.VideoFolder
@@ -19,14 +22,23 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+
+sealed interface LibraryOneShotEvent {
+    data class RequestOsDelete(val uris: List<Uri>, val reasonAfterVault: Boolean = false) : LibraryOneShotEvent
+    data class ShareVideos(val uris: List<Uri>) : LibraryOneShotEvent
+    data class PlayVaultVideo(val streamUrl: String, val title: String) : LibraryOneShotEvent
+}
 
 @Immutable
 data class LibraryUiState(
@@ -41,7 +53,13 @@ data class LibraryUiState(
     val recentlyWatched: List<PlaybackStateEntity> = emptyList(),
     val streamHistory: List<StreamHistoryEntity> = emptyList(),
     val settings: AppSettings = AppSettings(),
-    val autoRefreshBanner: String? = null
+    val autoRefreshBanner: String? = null,
+    val selectedVideoIds: Set<Long> = emptySet(),
+    val vaultVideos: List<VaultVideoEntity> = emptyList(),
+    val selectedVaultIds: Set<String> = emptySet(),
+    val isVaultUnlocked: Boolean = false,
+    val vaultBusyMessage: String? = null,
+    val showPinSetupModal: Boolean = false
 )
 
 @OptIn(FlowPreview::class)
@@ -49,6 +67,8 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     private val app = application as XPlayerApplication
     private val mediaRepo = MediaStoreRepository(application)
     private val dao = app.database.playbackStateDao()
+    private val vaultDao = app.database.vaultDao()
+    private val vaultRepo = app.vaultRepository
     private val prefs = app.preferences
 
     private val rawVideos = MutableStateFlow<List<VideoItem>>(emptyList())
@@ -60,6 +80,16 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     private val isSearchActive = MutableStateFlow(false)
     private val autoRefreshBanner = MutableStateFlow<String?>(null)
 
+    private val selectedVideoIds = MutableStateFlow<Set<Long>>(emptySet())
+    private val selectedVaultIds = MutableStateFlow<Set<String>>(emptySet())
+    private val isVaultUnlocked = MutableStateFlow(vaultRepo.isUnlocked())
+    private val vaultBusyMessage = MutableStateFlow<String?>(null)
+    private val showPinSetupModal = MutableStateFlow(false)
+    private var pendingVideosToEncryptAfterPin: List<VideoItem>? = null
+
+    private val _events = MutableSharedFlow<LibraryOneShotEvent>(extraBufferCapacity = 4)
+    val events: SharedFlow<LibraryOneShotEvent> = _events.asSharedFlow()
+
     private var observerStarted = false
     private var bannerJob: Job? = null
 
@@ -67,13 +97,16 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         combine(rawVideos, isInitialLoading, isRefreshing, selectedFolderId, activeTab) { vids, initLoad, refreshing, folderId, tab ->
             Quint(vids, initLoad, refreshing, folderId, tab)
         },
-        combine(searchQuery, isSearchActive, autoRefreshBanner) { q, open, banner ->
-            Triple(q, open, banner)
+        combine(searchQuery, isSearchActive, autoRefreshBanner, selectedVideoIds) { q, open, banner, selIds ->
+            Quad(q, open, banner, selIds)
         },
         combine(dao.observeAllStates(), dao.observeRecentlyWatched(), dao.observeStreams(), prefs.settings) { statesList, recent, streams, settings ->
             Quad(statesList, recent, streams, settings)
+        },
+        combine(vaultDao.observeAll(), selectedVaultIds, isVaultUnlocked, vaultBusyMessage, showPinSetupModal) { vList, vSel, unlocked, busy, pinModal ->
+            Quint(vList, vSel, unlocked, busy, pinModal)
         }
-    ) { core, uiFlags, persisted ->
+    ) { core, uiFlags, persisted, vaultState ->
         val vids = core.first
         val initLoad = core.second
         val refreshing = core.third
@@ -83,6 +116,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         val query = uiFlags.first
         val searchOpen = uiFlags.second
         val banner = uiFlags.third
+        val selVidIds = uiFlags.fourth
 
         val statesMap = persisted.first.associateBy { it.uriString }
         val recent = persisted.second
@@ -150,7 +184,13 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             recentlyWatched = recent,
             streamHistory = streams,
             settings = settings,
-            autoRefreshBanner = banner
+            autoRefreshBanner = banner,
+            selectedVideoIds = selVidIds,
+            vaultVideos = vaultState.first,
+            selectedVaultIds = vaultState.second,
+            isVaultUnlocked = vaultState.third,
+            vaultBusyMessage = vaultState.fourth,
+            showPinSetupModal = vaultState.fifth
         )
     }
         .flowOn(Dispatchers.Default)
@@ -181,35 +221,42 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             isInitialLoading.value = false
             isRefreshing.value = false
 
+            // Prune stale selections if files were deleted
+            val validIds = updated.map { it.id }.toSet()
+            if (selectedVideoIds.value.isNotEmpty()) {
+                selectedVideoIds.value = selectedVideoIds.value.intersect(validIds)
+            }
+
             if (fromObserver && addedCount > 0) {
-                showAutoRefreshBanner(
-                    if (addedCount == 1) "1 new video found" else "$addedCount new videos found"
-                )
+                showBanner(if (addedCount == 1) "1 new video found" else "$addedCount new videos found")
             }
         }
     }
 
-    private fun showAutoRefreshBanner(text: String) {
+    fun showBanner(text: String) {
         bannerJob?.cancel()
         autoRefreshBanner.value = text
         bannerJob = viewModelScope.launch {
-            delay(3_000L)
+            delay(3_200L)
             autoRefreshBanner.value = null
         }
     }
 
     fun selectTab(tab: LibraryTab) {
         activeTab.value = tab
+        clearSelection()
         if (tab != LibraryTab.FOLDERS) {
             selectedFolderId.value = null
         }
     }
 
     fun openFolder(folder: VideoFolder) {
+        clearSelection()
         selectedFolderId.value = folder.bucketId
     }
 
     fun closeFolder() {
+        clearSelection()
         selectedFolderId.value = null
     }
 
@@ -232,10 +279,204 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch { prefs.setSortOrder(order) }
     }
 
-    fun removeHistoryItem(uriString: String) {
-        viewModelScope.launch {
-            dao.deleteState(uriString)
+    // ---- Multi-select, Share, Delete & Bulk Delete ----
+
+    fun toggleVideoSelection(videoId: Long) {
+        val current = selectedVideoIds.value
+        selectedVideoIds.value = if (videoId in current) current - videoId else current + videoId
+    }
+
+    fun selectAllVisibleVideos() {
+        val visible = uiState.value.selectedFolder?.videos ?: uiState.value.videos
+        val allIds = visible.map { it.video.id }.toSet()
+        selectedVideoIds.value = if (selectedVideoIds.value.size == allIds.size && allIds.isNotEmpty()) {
+            emptySet()
+        } else {
+            allIds
         }
+    }
+
+    fun clearSelection() {
+        selectedVideoIds.value = emptySet()
+        selectedVaultIds.value = emptySet()
+    }
+
+    fun shareVideos(videos: List<VideoItem>) {
+        if (videos.isEmpty()) return
+        _events.tryEmit(LibraryOneShotEvent.ShareVideos(videos.map { it.uri }))
+        clearSelection()
+    }
+
+    fun shareSelectedVideos() {
+        val selected = resolveSelectedPublicVideos()
+        shareVideos(selected)
+    }
+
+    fun requestDeleteVideos(videos: List<VideoItem>) {
+        if (videos.isEmpty()) return
+        _events.tryEmit(LibraryOneShotEvent.RequestOsDelete(videos.map { it.uri }, reasonAfterVault = false))
+    }
+
+    fun requestDeleteSelectedVideos() {
+        val selected = resolveSelectedPublicVideos()
+        requestDeleteVideos(selected)
+    }
+
+    fun onOsDeleteCompleted(deletedUris: List<Uri>, wasAfterVault: Boolean) {
+        clearSelection()
+        viewModelScope.launch(Dispatchers.IO) {
+            deletedUris.forEach { uri ->
+                runCatching { dao.deleteState(uri.toString()) }
+            }
+        }
+        refreshLibrary(silent = true)
+        if (wasAfterVault) {
+            showBanner("Encrypted & hidden in Vault")
+        } else if (deletedUris.isNotEmpty()) {
+            showBanner(if (deletedUris.size == 1) "Deleted 1 video" else "Deleted ${deletedUris.size} videos")
+        }
+    }
+
+    // ---- Encrypted Vault (Gallery Vault) ----
+
+    fun requestEncryptVideos(videos: List<VideoItem>) {
+        if (videos.isEmpty()) return
+        if (!uiState.value.settings.isVaultPinConfigured) {
+            pendingVideosToEncryptAfterPin = videos
+            showPinSetupModal.value = true
+            return
+        }
+        runEncryptVideos(videos)
+    }
+
+    fun requestEncryptSelectedVideos() {
+        val selected = resolveSelectedPublicVideos()
+        requestEncryptVideos(selected)
+    }
+
+    fun dismissPinSetupModal() {
+        pendingVideosToEncryptAfterPin = null
+        showPinSetupModal.value = false
+    }
+
+    fun setupVaultPin(pin: String, onDone: (Boolean) -> Unit) {
+        viewModelScope.launch {
+            val ok = vaultRepo.setupNewPin(pin)
+            isVaultUnlocked.value = ok
+            showPinSetupModal.value = false
+            onDone(ok)
+            if (ok) {
+                val pending = pendingVideosToEncryptAfterPin
+                pendingVideosToEncryptAfterPin = null
+                if (!pending.isNullOrEmpty()) {
+                    runEncryptVideos(pending)
+                } else {
+                    showBanner("Vault PIN set & unlocked")
+                }
+            }
+        }
+    }
+
+    fun unlockVault(pin: String, onResult: (Boolean) -> Unit) {
+        viewModelScope.launch {
+            val ok = vaultRepo.verifyAndUnlock(pin)
+            isVaultUnlocked.value = ok
+            onResult(ok)
+        }
+    }
+
+    fun changeVaultPin(currentPin: String, newPin: String, onResult: (Boolean) -> Unit) {
+        viewModelScope.launch {
+            val ok = vaultRepo.changePin(currentPin, newPin)
+            if (ok) showBanner("Vault PIN updated")
+            onResult(ok)
+        }
+    }
+
+    fun lockVault() {
+        vaultRepo.lock()
+        isVaultUnlocked.value = false
+        selectedVaultIds.value = emptySet()
+    }
+
+    private fun runEncryptVideos(videos: List<VideoItem>) {
+        viewModelScope.launch {
+            vaultBusyMessage.value = "Encrypting 1 of ${videos.size}..."
+            val encryptedOriginalUris = vaultRepo.encryptVideosToVault(videos) { idx, total, name ->
+                vaultBusyMessage.value = "Encrypting $idx/$total: $name"
+            }
+            vaultBusyMessage.value = null
+            clearSelection()
+
+            if (encryptedOriginalUris.isNotEmpty()) {
+                // Prompt OS to delete plaintext originals from public storage so they are hidden!
+                _events.tryEmit(
+                    LibraryOneShotEvent.RequestOsDelete(encryptedOriginalUris, reasonAfterVault = true)
+                )
+            } else {
+                showBanner("Could not encrypt selected video(s)")
+            }
+        }
+    }
+
+    fun toggleVaultSelection(id: String) {
+        val current = selectedVaultIds.value
+        selectedVaultIds.value = if (id in current) current - id else current + id
+    }
+
+    fun selectAllVaultVideos() {
+        val all = uiState.value.vaultVideos.map { it.id }.toSet()
+        selectedVaultIds.value = if (selectedVaultIds.value.size == all.size && all.isNotEmpty()) emptySet() else all
+    }
+
+    fun playVaultVideo(item: VaultVideoEntity) {
+        val url = vaultRepo.getPlayableStreamUrl(item)
+        if (url != null) {
+            _events.tryEmit(LibraryOneShotEvent.PlayVaultVideo(url, item.displayName))
+        } else {
+            showBanner("Unlock Vault to play encrypted videos")
+        }
+    }
+
+    fun restoreVaultVideos(items: List<VaultVideoEntity>) {
+        if (items.isEmpty()) return
+        viewModelScope.launch {
+            vaultBusyMessage.value = "Restoring 1 of ${items.size}..."
+            val count = vaultRepo.restoreVideosToGallery(items) { idx, total, name ->
+                vaultBusyMessage.value = "Decrypting $idx/$total: $name"
+            }
+            vaultBusyMessage.value = null
+            selectedVaultIds.value = emptySet()
+            refreshLibrary(silent = true)
+            showBanner(if (count == 1) "Restored 1 video to Movies/Velo Restored" else "Restored $count videos to Gallery")
+        }
+    }
+
+    fun restoreSelectedVaultVideos() {
+        val ids = selectedVaultIds.value
+        val items = uiState.value.vaultVideos.filter { it.id in ids }
+        restoreVaultVideos(items)
+    }
+
+    fun deleteVaultVideos(items: List<VaultVideoEntity>) {
+        if (items.isEmpty()) return
+        viewModelScope.launch {
+            vaultRepo.deleteVaultVideosPermanently(items)
+            selectedVaultIds.value = emptySet()
+            showBanner(if (items.size == 1) "Permanently deleted 1 video" else "Permanently deleted ${items.size} videos")
+        }
+    }
+
+    fun deleteSelectedVaultVideos() {
+        val ids = selectedVaultIds.value
+        val items = uiState.value.vaultVideos.filter { it.id in ids }
+        deleteVaultVideos(items)
+    }
+
+    suspend fun loadVaultThumb(item: VaultVideoEntity): Bitmap? = vaultRepo.loadDecryptedThumbnail(item)
+
+    fun removeHistoryItem(uriString: String) {
+        viewModelScope.launch { dao.deleteState(uriString) }
     }
 
     fun saveStream(url: String, title: String) {
@@ -278,6 +519,11 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             prefs.setAutoSyncOnDownload(autoSync)
             prefs.setHardwareAcceleration(hwAccel)
         }
+    }
+
+    private fun resolveSelectedPublicVideos(): List<VideoItem> {
+        val ids = selectedVideoIds.value
+        return rawVideos.value.filter { it.id in ids }
     }
 
     private fun sortVideos(list: List<VideoItem>, order: SortOrder): List<VideoItem> = when (order) {

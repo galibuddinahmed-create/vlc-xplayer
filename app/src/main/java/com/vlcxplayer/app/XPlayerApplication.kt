@@ -8,6 +8,7 @@ import coil.memory.MemoryCache
 import com.vlcxplayer.app.data.local.AppDatabase
 import com.vlcxplayer.app.data.local.UserPreferences
 import com.vlcxplayer.app.data.media.FastVideoThumbFetcher
+import com.vlcxplayer.app.data.vault.VaultRepository
 
 class XPlayerApplication : Application(), ImageLoaderFactory {
 
@@ -17,10 +18,14 @@ class XPlayerApplication : Application(), ImageLoaderFactory {
     lateinit var preferences: UserPreferences
         private set
 
+    lateinit var vaultRepository: VaultRepository
+        private set
+
     override fun onCreate() {
         super.onCreate()
         database = AppDatabase.getInstance(this)
         preferences = UserPreferences(this)
+        vaultRepository = VaultRepository(this, database.vaultDao(), preferences)
     }
 
     override fun newImageLoader(): ImageLoader {

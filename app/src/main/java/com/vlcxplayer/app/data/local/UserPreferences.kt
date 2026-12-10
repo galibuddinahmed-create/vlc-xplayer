@@ -22,6 +22,7 @@ enum class SortOrder(val label: String) {
 enum class LibraryTab {
     FOLDERS,
     ALL_VIDEOS,
+    VAULT,
     STREAMS
 }
 
@@ -35,8 +36,14 @@ data class AppSettings(
     val autoSyncOnDownload: Boolean = true,
     val hardwareAcceleration: Boolean = true,
     val isGridView: Boolean = false,
-    val sortOrder: SortOrder = SortOrder.DATE_DESC
-)
+    val sortOrder: SortOrder = SortOrder.DATE_DESC,
+    val vaultPinSalt: String = "",
+    val vaultPinHash: String = "",
+    val vaultWrappedMasterKey: String = ""
+) {
+    val isVaultPinConfigured: Boolean
+        get() = vaultPinSalt.isNotBlank() && vaultPinHash.isNotBlank() && vaultWrappedMasterKey.isNotBlank()
+}
 
 class UserPreferences(private val context: Context) {
     private object Keys {
@@ -50,6 +57,9 @@ class UserPreferences(private val context: Context) {
         val HW_ACCEL = booleanPreferencesKey("hw_accel")
         val GRID_VIEW = booleanPreferencesKey("grid_view")
         val SORT_ORDER = stringPreferencesKey("sort_order")
+        val VAULT_PIN_SALT = stringPreferencesKey("vault_pin_salt")
+        val VAULT_PIN_HASH = stringPreferencesKey("vault_pin_hash")
+        val VAULT_WRAPPED_KEY = stringPreferencesKey("vault_wrapped_master_key")
     }
 
     val settings: Flow<AppSettings> = context.dataStore.data.map { prefs ->
@@ -65,8 +75,26 @@ class UserPreferences(private val context: Context) {
             isGridView = prefs[Keys.GRID_VIEW] ?: false,
             sortOrder = runCatching {
                 SortOrder.valueOf(prefs[Keys.SORT_ORDER] ?: SortOrder.DATE_DESC.name)
-            }.getOrDefault(SortOrder.DATE_DESC)
+            }.getOrDefault(SortOrder.DATE_DESC),
+            vaultPinSalt = prefs[Keys.VAULT_PIN_SALT] ?: "",
+            vaultPinHash = prefs[Keys.VAULT_PIN_HASH] ?: "",
+            vaultWrappedMasterKey = prefs[Keys.VAULT_WRAPPED_KEY] ?: ""
         )
+    }
+
+    suspend fun setVaultCredentials(salt: String, pinHash: String, wrappedMasterKey: String) {
+        context.dataStore.edit {
+            it[Keys.VAULT_PIN_SALT] = salt
+            it[Keys.VAULT_PIN_HASH] = pinHash
+            it[Keys.VAULT_WRAPPED_KEY] = wrappedMasterKey
+        }
+    }
+
+    suspend fun updateVaultPinHash(salt: String, pinHash: String) {
+        context.dataStore.edit {
+            it[Keys.VAULT_PIN_SALT] = salt
+            it[Keys.VAULT_PIN_HASH] = pinHash
+        }
     }
 
     suspend fun setOledDarkMode(enabled: Boolean) {
