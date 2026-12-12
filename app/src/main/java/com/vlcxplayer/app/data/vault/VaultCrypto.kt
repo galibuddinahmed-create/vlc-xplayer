@@ -94,6 +94,7 @@ object VaultCrypto {
         return cipher.doFinal(ciphertext)
     }
 
+    @Synchronized
     private fun getOrCreateKeystoreKey(): SecretKey {
         val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
         val existing = ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey
@@ -120,6 +121,7 @@ object VaultCrypto {
         input: InputStream,
         destFile: File,
         masterKey: ByteArray,
+        expectedBytes: Long = 0L,
         onBytesProcessed: (Long) -> Unit = {}
     ): Long {
         destFile.parentFile?.mkdirs()
@@ -151,6 +153,10 @@ object VaultCrypto {
                 out.write(fin)
             }
         }
+        require(totalBytes > 0 && (expectedBytes <= 0 || expectedBytes == totalBytes)) {
+            "Incomplete vault import"
+        }
+        check(destFile.length() - HEADER_SIZE == totalBytes)
         return totalBytes
     }
 
@@ -170,7 +176,7 @@ object VaultCrypto {
     fun decryptBytes(encryptedFile: File, masterKey: ByteArray): ByteArray? {
         if (!encryptedFile.exists() || encryptedFile.length() <= HEADER_SIZE) return null
         val all = encryptedFile.readBytes()
-        if (all.size <= HEADER_SIZE) return null
+        if (all.size <= HEADER_SIZE || !all.copyOfRange(0, 4).contentEquals(MAGIC_HEADER)) return null
         val iv = all.copyOfRange(8, 24)
         val cipher = Cipher.getInstance("AES/CTR/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(masterKey, "AES"), IvParameterSpec(iv))
@@ -187,7 +193,7 @@ object VaultCrypto {
         onBytesProcessed: (Long) -> Unit = {}
     ): Long {
         val plainLength = (encryptedFile.length() - HEADER_SIZE).coerceAtLeast(0L)
-        if (plainLength == 0L) return 0L
+        require(plainLength > 0L) { "Empty vault file" }
         streamDecryptedRange(
             encryptedFile = encryptedFile,
             masterKey = masterKey,
@@ -212,10 +218,12 @@ object VaultCrypto {
         output: OutputStream,
         onBytesProcessed: (Long) -> Unit = {}
     ) {
-        if (length <= 0L) return
+        require(startOffset >= 0 && length >= 0)
         RandomAccessFile(encryptedFile, "r").use { raf ->
             val header = ByteArray(HEADER_SIZE)
+            require(startOffset <= raf.length() - HEADER_SIZE - length) { "Incomplete vault range" }
             raf.readFully(header)
+            require(header.copyOfRange(0, 4).contentEquals(MAGIC_HEADER)) { "Invalid vault header" }
             val baseIv = header.copyOfRange(8, 24)
 
             val blockIndex = startOffset / AES_BLOCK_SIZE
@@ -230,27 +238,30 @@ object VaultCrypto {
             raf.seek(alignedFilePos)
 
             val buffer = ByteArray(64 * 1024)
-            var remaining = length
+            var remaining = length + intraBlockSkip
             var skip = intraBlockSkip
             var streamed = 0L
 
-            while (remaining > 0L) {
-                val toRead = minOf(buffer.size.toLong(), remaining + skip).toInt()
-                val read = raf.read(buffer, 0, toRead)
-                if (read <= 0) break
-
-                val decrypted = cipher.update(buffer, 0, read)
-                if (decrypted != null && decrypted.size > skip) {
-                    val writeLen = minOf((decrypted.size - skip).toLong(), remaining).toInt()
-                    output.write(decrypted, skip, writeLen)
-                    remaining -= writeLen
-                    streamed += writeLen
-                    skip = 0
+            fun emit(bytes: ByteArray?) {
+                if (bytes == null) return
+                val discard = minOf(skip, bytes.size)
+                skip -= discard
+                val count = bytes.size - discard
+                if (count > 0) {
+                    output.write(bytes, discard, count)
+                    streamed += count
                     onBytesProcessed(streamed)
-                } else if (decrypted != null) {
-                    skip -= decrypted.size
                 }
             }
+
+            while (remaining > 0L) {
+                val count = minOf(buffer.size.toLong(), remaining).toInt()
+                raf.readFully(buffer, 0, count)
+                remaining -= count
+                emit(cipher.update(buffer, 0, count))
+            }
+            emit(cipher.doFinal())
+            check(streamed == length)
             output.flush()
         }
     }

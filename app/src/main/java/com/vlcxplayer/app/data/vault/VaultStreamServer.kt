@@ -26,7 +26,7 @@ object VaultStreamServer {
     )
 
     private val running = AtomicBoolean(false)
-    private val sessionToken = UUID.randomUUID().toString().replace("-", "")
+    @Volatile private var sessionToken = UUID.randomUUID().toString().replace("-", "")
     private val entries = ConcurrentHashMap<String, RegisteredEntry>()
     private var serverSocket: ServerSocket? = null
     private var acceptExecutor: ExecutorService? = null
@@ -60,17 +60,33 @@ object VaultStreamServer {
         return port
     }
 
+    @Synchronized
     fun registerAndGetStreamUrl(id: String, encryptedFile: File, mimeType: String, masterKey: ByteArray): String {
         val listenPort = ensureStarted()
         entries[id] = RegisteredEntry(encryptedFile, mimeType.ifBlank { "video/mp4" }, masterKey.copyOf())
         return "http://127.0.0.1:$listenPort/$sessionToken/$id"
     }
 
+    private val activeClients = mutableSetOf<Socket>()
+
+    @Synchronized
     fun clearRegistrations() {
+        sessionToken = UUID.randomUUID().toString().replace("-", "")
+        activeClients.forEach { runCatching { it.close() } }
+        activeClients.clear()
+        entries.values.forEach { it.masterKey.fill(0) }
         entries.clear()
     }
 
     private fun handleClient(socket: Socket) {
+        try {
+            serve(socket)
+        } finally {
+            synchronized(this) { activeClients.remove(socket) }
+        }
+    }
+
+    private fun serve(socket: Socket) {
         socket.use { s ->
             runCatching {
                 s.soTimeout = 15_000
@@ -96,7 +112,11 @@ object VaultStreamServer {
                     return
                 }
 
-                val entry = entries[pathSegments[1]]
+                val entry = synchronized(this) {
+                    if (pathSegments[0] != sessionToken) return
+                    activeClients.add(s)
+                    entries[pathSegments[1]]
+                }
                 if (entry == null || !entry.file.exists()) {
                     writeSimpleResponse(s, "404 Not Found")
                     return
@@ -108,29 +128,14 @@ object VaultStreamServer {
                     return
                 }
 
-                var start = 0L
-                var end = totalLen - 1L
-                var isPartial = false
-
-                if (rangeHeader != null && rangeHeader.startsWith("bytes=", ignoreCase = true)) {
-                    val spec = rangeHeader.substring(6).substringBefore(',').trim()
-                    val dash = spec.indexOf('-')
-                    if (dash >= 0) {
-                        val startStr = spec.substring(0, dash).trim()
-                        val endStr = spec.substring(dash + 1).trim()
-                        if (startStr.isNotEmpty()) {
-                            start = startStr.toLongOrNull()?.coerceIn(0L, totalLen - 1L) ?: 0L
-                            end = endStr.toLongOrNull()?.coerceIn(start, totalLen - 1L) ?: (totalLen - 1L)
-                            isPartial = true
-                        } else if (endStr.isNotEmpty()) {
-                            val suffix = endStr.toLongOrNull()?.coerceIn(1L, totalLen) ?: totalLen
-                            start = (totalLen - suffix).coerceAtLeast(0L)
-                            end = totalLen - 1L
-                            isPartial = true
-                        }
-                    }
+                val isPartial = rangeHeader?.startsWith("bytes=", ignoreCase = true) == true
+                val range = if (isPartial) parseRange(rangeHeader!!.substring(6), totalLen) else 0L until totalLen
+                if (range == null) {
+                    writeSimpleResponse(s, "416 Range Not Satisfiable\r\nContent-Range: bytes */$totalLen")
+                    return
                 }
-
+                val start = range.first
+                val end = range.last
                 val contentLength = (end - start + 1L).coerceAtLeast(0L)
                 val out = s.getOutputStream()
                 val headers = buildString {
@@ -159,6 +164,21 @@ object VaultStreamServer {
                 }
             }
         }
+    }
+
+    internal fun parseRange(spec: String, size: Long): LongRange? {
+        if (size <= 0) return null
+        val match = Regex("""(\d*)-(\d*)""").matchEntire(spec.substringBefore(',').trim()) ?: return null
+        val (left, right) = match.destructured
+        if (left.isEmpty()) {
+            val suffix = right.toLongOrNull() ?: return null
+            if (suffix == 0L) return null
+            return (size - suffix).coerceAtLeast(0L) until size
+        }
+        val start = left.toLongOrNull() ?: return null
+        val end = if (right.isEmpty()) size - 1 else right.toLongOrNull() ?: return null
+        if (start >= size || end < start) return null
+        return start..minOf(end, size - 1)
     }
 
     private fun writeSimpleResponse(socket: Socket, status: String) {
