@@ -37,10 +37,12 @@ class VlcPlayerController(
     private var attachedLayout: VLCVideoLayout? = null
     private var pendingPlayRequest: PlayRequest? = null
 
+    @Volatile private var generation = 0L
+    private var pendingTrack: Int? = null
     private var pendingSeekMs: Long = 0L
     private var pendingSubPath: String? = null
-    private var pendingSubDelayMs: Long = 0L
-    private var pendingAudioDelayMs: Long = 0L
+    private var pendingSubDelayMs: Long? = null
+    private var pendingAudioDelayMs: Long? = null
     private var pendingSpeed: Float = 1.0f
 
     private var trackRefreshRunnable: Runnable? = null
@@ -85,13 +87,14 @@ class VlcPlayerController(
 
         mediaPlayer.setEventListener { event ->
             if (released.get()) return@setEventListener
+            val revision = generation
             val type = event.type
             val bufferingVal = event.buffering
             val timeVal = event.timeChanged
             val lenVal = event.lengthChanged
 
             mainHandler.post {
-                if (released.get()) return@post
+                if (released.get() || revision != generation) return@post
                 handleEventOnMain(type, bufferingVal, timeVal, lenVal)
             }
         }
@@ -119,15 +122,15 @@ class VlcPlayerController(
                     if (pendingSeekMs > 2_000L && durationMs > 0L && pendingSeekMs < durationMs - 3_000L) {
                         mediaPlayer.time = pendingSeekMs
                         positionMs = pendingSeekMs
-                        pendingSeekMs = 0L
                     }
+                    pendingSeekMs = 0L
                     if (pendingSpeed != 1.0f) {
                         mediaPlayer.rate = pendingSpeed
                         pendingSpeed = 1.0f
                     }
-                    if (pendingAudioDelayMs != 0L) {
-                        mediaPlayer.audioDelay = pendingAudioDelayMs * 1000L
-                        pendingAudioDelayMs = 0L
+                    pendingAudioDelayMs?.let {
+                        mediaPlayer.audioDelay = it * 1000L
+                        pendingAudioDelayMs = null
                     }
                     pendingSubPath?.let { path ->
                         val f = File(path)
@@ -136,9 +139,13 @@ class VlcPlayerController(
                         }
                         pendingSubPath = null
                     }
-                    if (pendingSubDelayMs != 0L) {
-                        mediaPlayer.spuDelay = pendingSubDelayMs * 1000L
-                        pendingSubDelayMs = 0L
+                    pendingTrack?.let {
+                        mediaPlayer.spuTrack = it
+                        pendingTrack = null
+                    }
+                    pendingSubDelayMs?.let {
+                        mediaPlayer.spuDelay = it * 1000L
+                        pendingSubDelayMs = null
                     }
                 }
                 onPlaybackStateChanged(true, false)
@@ -258,11 +265,13 @@ class VlcPlayerController(
         }
         closeCurrentPfd()
 
+        generation++
         positionMs = req.resumePositionMs.coerceAtLeast(0L)
         durationMs = 0L
         isBuffering = true
         pendingSeekMs = req.resumePositionMs
-        pendingSubPath = req.externalSubtitlePath
+        pendingTrack = req.externalSubtitlePath?.removePrefix("track:")?.toIntOrNull()
+        pendingSubPath = req.externalSubtitlePath?.takeUnless { it.startsWith("track:") }
         pendingSubDelayMs = req.subtitleDelayMs
         pendingAudioDelayMs = req.audioDelayMs
         pendingSpeed = req.playbackSpeed
@@ -393,6 +402,8 @@ class VlcPlayerController(
 
     fun setSubtitleTrack(id: Int) {
         if (released.get()) return
+        pendingSubPath = null
+        pendingTrack = null
         runCatching { mediaPlayer.spuTrack = id }
     }
 

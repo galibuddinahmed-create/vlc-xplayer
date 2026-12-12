@@ -231,6 +231,7 @@ fun SettingsDialog(
 
                 OutlinedTextField(
                     value = osApiKey,
+                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
                     onValueChange = { osApiKey = it },
                     label = { Text("OpenSubtitles.com API Key", fontSize = 12.sp) },
                     singleLine = true,
@@ -250,6 +251,7 @@ fun SettingsDialog(
 
                 OutlinedTextField(
                     value = subDlKey,
+                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
                     onValueChange = { subDlKey = it },
                     label = { Text("SubDL API Key", fontSize = 12.sp) },
                     singleLine = true,

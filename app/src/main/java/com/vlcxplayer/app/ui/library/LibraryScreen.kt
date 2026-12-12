@@ -455,10 +455,10 @@ fun LibraryScreen(
         AlertDialog(
             onDismissRequest = { confirmBulkVaultDelete = false },
             containerColor = colors.surface,
-            title = { Text("Delete ${state.selectedVaultIds.size} Encrypted Item(s)?", color = XTextPrimary, fontWeight = FontWeight.Bold) },
+            title = { Text("Move ${state.selectedVaultIds.size} items to trash?", color = XTextPrimary, fontWeight = FontWeight.Bold) },
             text = {
                 Text(
-                    "These encrypted videos will be permanently erased from Velo Vault and cannot be recovered.",
+                    "Items stay encrypted in Vault trash until you restore or erase them. Backups are kept.",
                     color = XTextSecondary,
                     fontSize = 13.sp
                 )
@@ -471,7 +471,7 @@ fun LibraryScreen(
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = XRedDanger)
                 ) {
-                    Text("Delete Permanently", color = Color.White, fontWeight = FontWeight.SemiBold)
+                    Text("Move to trash", color = Color.White, fontWeight = FontWeight.SemiBold)
                 }
             },
             dismissButton = {

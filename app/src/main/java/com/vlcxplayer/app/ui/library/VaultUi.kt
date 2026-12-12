@@ -162,7 +162,7 @@ fun VaultPinPadScreen(
                 onUnlockPin(next) { ok ->
                     busy = false
                     if (!ok) {
-                        errorMsg = "Incorrect PIN"
+                        errorMsg = "Unlock failed. After 5 attempts, wait 60 seconds."
                         entered = ""
                     }
                 }
@@ -362,6 +362,8 @@ fun VaultUnlockedGallery(
             }
         }
 
+        VaultRecoveryPanel(items)
+
         // All / Photos / Videos Filter Pills
         if (items.isNotEmpty()) {
             Row(
@@ -517,7 +519,7 @@ fun VaultUnlockedGallery(
                                             }
                                         )
                                         DropdownMenuItem(
-                                            text = { Text("Delete Permanently", color = XRedDanger) },
+                                            text = { Text("Move to trash", color = XRedDanger) },
                                             leadingIcon = { Icon(Icons.Default.DeleteForever, null, tint = XRedDanger) },
                                             onClick = {
                                                 menuOpen = false
@@ -563,7 +565,7 @@ fun VaultUnlockedGallery(
             text = {
                 val dest = if (target.isImage) "Pictures/Velo Restored/" else "Movies/Velo Restored/"
                 Text(
-                    "\"${target.displayName}\" will be decrypted back to your normal phone gallery ($dest) and removed from the encrypted Vault.",
+                    "\"${target.displayName}\" will be decrypted back to your normal phone gallery ($dest) and the encrypted copy will move to Vault trash.",
                     color = XTextSecondary,
                     fontSize = 13.sp
                 )
@@ -591,10 +593,10 @@ fun VaultUnlockedGallery(
         AlertDialog(
             onDismissRequest = { confirmDeleteItem = null },
             containerColor = colors.surface,
-            title = { Text("Delete Permanently?", color = XTextPrimary, fontWeight = FontWeight.Bold) },
+            title = { Text("Move to trash?", color = XTextPrimary, fontWeight = FontWeight.Bold) },
             text = {
                 Text(
-                    "\"${target.displayName}\" will be permanently erased from your encrypted Vault and cannot be recovered.",
+                    "\"${target.displayName}\" will stay encrypted in Vault trash until you restore or erase it. Backups are kept.",
                     color = XTextSecondary,
                     fontSize = 13.sp
                 )
@@ -607,7 +609,7 @@ fun VaultUnlockedGallery(
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = XRedDanger)
                 ) {
-                    Text("Delete", color = Color.White, fontWeight = FontWeight.SemiBold)
+                    Text("Move to trash", color = Color.White, fontWeight = FontWeight.SemiBold)
                 }
             },
             dismissButton = {

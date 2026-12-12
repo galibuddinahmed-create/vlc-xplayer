@@ -59,7 +59,7 @@ object LocalSubtitleMatcher {
             runCatching {
                 val treeUri = Uri.parse(safFolderTreeUri)
                 val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
-                collectFromSafTree(context, treeUri, rootDocId, "", depth = 0, out = rawDiscovered)
+                collectFromSafTree(context, treeUri, rootDocId, rootDocId.substringAfter(':', ""), depth = 0, out = rawDiscovered)
             }
         }
 
@@ -95,7 +95,7 @@ object LocalSubtitleMatcher {
     suspend fun materializeToLocalCache(
         context: Context,
         candidate: LocalSubtitleCandidate,
-        videoKey: String
+        language: String = "eng"
     ): File? = withContext(Dispatchers.IO) {
         runCatching {
             val bytes = context.contentResolver.openInputStream(candidate.uri)?.use { SrtParser.readSubtitle(it) }
@@ -104,11 +104,10 @@ object LocalSubtitleMatcher {
 
             val ext = candidate.fileName.substringAfterLast('.', "srt").lowercase()
             val dir = File(context.filesDir, "subtitles").apply { mkdirs() }
-            val safeBase = "${videoKey.hashCode().toUInt()}_local_${candidate.fileName.hashCode().toUInt()}"
-            val outFile = File(dir, "$safeBase.$ext")
+            val outFile = File.createTempFile("local_", ".$ext", dir)
 
             if (ext == "srt" || ext == "vtt") {
-                val utf8 = SrtParser.decodeBytesToUtf8(bytes)
+                val utf8 = SrtParser.decodeBytesToUtf8(bytes, language)
                 if (SrtParser.parseText(utf8).isEmpty()) return@runCatching null
                 outFile.writeText(utf8, StandardCharsets.UTF_8)
             } else {
@@ -161,6 +160,9 @@ object LocalSubtitleMatcher {
         val vParsed = MediaFilenameParser.parse(videoFilename)
         val sParsed = MediaFilenameParser.parse("$subStemStripped.$ext")
 
+        val vNumbers = tokenize(vParsed.cleanTitle).filter { it.all(Char::isDigit) }
+        val sNumbers = tokenize(sParsed.cleanTitle).filter { it.all(Char::isDigit) }
+        if (vNumbers != sNumbers && vNumbers.isNotEmpty() && sNumbers.isNotEmpty()) return 0 to ""
         if (sParsed.isSeries && !vParsed.isSeries) return 0 to ""
         if (vParsed.isSeries) {
             if (sParsed.isSeries) {
@@ -211,6 +213,12 @@ object LocalSubtitleMatcher {
         if (matchesLanguageTag(subFilename, preferredLanguageIso3)) {
             score += 20
             reasons.add(preferredLanguageIso3.uppercase())
+        }
+
+        if (!matchesLanguageTag(subFilename, preferredLanguageIso3) &&
+            listOf("eng", "ara", "spa", "ger", "fre", "rus", "ita", "por", "jpn", "chi", "kor", "tur")
+                .any { matchesLanguageTag(subFilename, it) }) {
+            score = minOf(score, AUTO_ATTACH_THRESHOLD - 1)
         }
 
         // Require at least a semantic or filename match (same folder alone isn't enough if unrelated)
@@ -355,8 +363,12 @@ object LocalSubtitleMatcher {
         ).trim()
     }
 
-    private fun matchesLanguageTag(fileName: String, iso3: String): Boolean {
-        val lower = fileName.lowercase()
+    internal fun matchesLanguageTag(fileName: String, iso3: String): Boolean {
+        val lower = "." + fileName.substringBeforeLast('.').lowercase()
+            .split('.', '_', '-').takeLastWhile { tag ->
+                tag in setOf("forced", "default", "cc", "sdh") || tag.length in 2..3 ||
+                    tag in setOf("english", "arabic", "spanish", "french", "german", "russian", "hindi", "japanese", "portuguese", "italian", "korean", "chinese", "turkish")
+            }.joinToString(".") + "."
         val aliases = when (iso3.lowercase()) {
             "eng" -> listOf(".en.", ".eng.", "english", "_en.", "-en.")
             "spa" -> listOf(".es.", ".spa.", "spanish", "espanol")
@@ -389,9 +401,9 @@ object LocalSubtitleMatcher {
         s.lowercase()
             .replace(Regex("[^\\p{L}\\p{N}\\s]"), " ")
             .split(Regex("\\s+"))
-            .filter { it.length >= 2 && it !in setOf("the", "and", "of", "in", "to", "for") }
+            .filter { (it.length >= 2 || it.all(Char::isDigit)) && it !in setOf("the", "and", "of", "in", "to", "for") }
             .toSet()
 
     private fun normalizePath(path: String): String =
-        path.replace('\\', '/').trim('/').lowercase()
+        path.replace('\\', '/').trim('/').lowercase().removePrefix("storage/emulated/0/").removePrefix("sdcard/")
 }

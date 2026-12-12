@@ -17,6 +17,7 @@ import com.vlcxplayer.app.data.local.VaultDao
 import com.vlcxplayer.app.data.local.VaultVideoEntity
 import com.vlcxplayer.app.data.media.VideoItem
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
@@ -24,10 +25,13 @@ import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.UUID
+import java.security.DigestInputStream
+import java.security.MessageDigest
 
 data class SharedEncryptOutcome(
     val encryptedCount: Int,
-    val deletableMediaStoreUris: List<Uri>
+    val deletableMediaStoreUris: List<Uri>,
+    val unprotected: Int
 )
 
 class VaultRepository(
@@ -35,6 +39,17 @@ class VaultRepository(
     private val vaultDao: VaultDao,
     private val prefs: UserPreferences
 ) {
+    internal val backups = VaultBackups(context, vaultDao)
+
+    suspend fun manageBackups(folder: Uri?, code: String?, recover: Boolean) {
+        val local = synchronized(this) { unlockedMasterKey?.copyOf() } ?: return
+        try {
+            backups.run(local, folder, code, recover)
+        } finally {
+            local.fill(0)
+        }
+    }
+
     private val vaultDir: File
         get() = File(context.filesDir, "vault").apply { if (!exists()) mkdirs() }
 
@@ -76,7 +91,22 @@ class VaultRepository(
         }.getOrDefault(false)
     }
 
-    suspend fun verifyAndUnlock(pin: String): Boolean = withContext(Dispatchers.Default) {
+    private val attempts = context.getSharedPreferences("vault_attempts", Context.MODE_PRIVATE)
+    private val pinMutex = kotlinx.coroutines.sync.Mutex()
+
+    suspend fun verifyAndUnlock(pin: String): Boolean = pinMutex.withLock {
+        val now = System.currentTimeMillis()
+        if (attempts.getLong("until", 0) - now in 1L..60000L) return@withLock false
+        val ok = verifyPinAndOpen(pin)
+        if (ok) attempts.edit().clear().apply() else {
+            val count = attempts.getInt("count", 0) + 1
+            attempts.edit().putInt("count", count)
+                .putLong("until", if (count >= 5) now + 60000 else 0).apply()
+        }
+        ok
+    }
+
+    private suspend fun verifyPinAndOpen(pin: String): Boolean = withContext(Dispatchers.Default) {
         val generation = lockGeneration
         val settings = prefs.settings.first()
         if (!settings.isVaultPinConfigured) return@withContext false
@@ -110,14 +140,8 @@ class VaultRepository(
         VaultStreamServer.clearRegistrations()
     }
 
-    private suspend fun resolveMasterKey(): ByteArray? {
-        synchronized(this) { unlockedMasterKey?.let { return it.copyOf() } }
-        val settings = prefs.settings.first()
-        if (settings.vaultWrappedMasterKey.isBlank()) return null
-        return runCatching {
-            VaultCrypto.unwrapMasterKeyWithKeystore(settings.vaultWrappedMasterKey)
-        }.getOrNull()
-    }
+    @Synchronized
+    private fun resolveMasterKey(): ByteArray? = unlockedMasterKey?.copyOf()
 
     /**
      * Encrypts library videos into private app storage (AES-256-CTR).
@@ -125,8 +149,9 @@ class VaultRepository(
     suspend fun encryptVideosToVault(
         videos: List<VideoItem>,
         onProgress: (index: Int, total: Int, name: String) -> Unit
-    ): List<Uri> = withContext(Dispatchers.IO) {
-        val masterKey = resolveMasterKey() ?: return@withContext emptyList()
+    ): SharedEncryptOutcome = withContext(Dispatchers.IO) {
+        val masterKey = resolveMasterKey() ?: return@withContext SharedEncryptOutcome(0, emptyList(), 0)
+        var count = 0
         val succeededOriginalUris = mutableListOf<Uri>()
 
         videos.forEachIndexed { idx, video ->
@@ -135,10 +160,11 @@ class VaultRepository(
             val encVideoFile = File(vaultDir, "$id.vlt")
             val encThumbFile = File(vaultDir, "$id.tmb")
 
+            val digest = MessageDigest.getInstance("SHA-256")
             val encryptedOk = runCatching {
                 val input = context.contentResolver.openInputStream(video.uri) ?: return@runCatching false
                 val bytesWritten = input.use { stream ->
-                    VaultCrypto.encryptStreamToFile(stream, encVideoFile, masterKey, video.sizeBytes)
+                    VaultCrypto.encryptStreamToFile(DigestInputStream(stream, digest), encVideoFile, masterKey, video.sizeBytes)
                 }
 
                 val thumbPath = runCatching {
@@ -171,14 +197,16 @@ class VaultRepository(
             }.getOrDefault(false)
 
             if (encryptedOk) {
-                succeededOriginalUris.add(video.uri)
+                count++
+                if (backups.enabled.value) onProgress(idx + 1, videos.size, "Verifying backup")
+                if (backups.onImport(id, masterKey, digest.digest()) && video.sizeBytes > 0) succeededOriginalUris.add(video.uri)
             } else {
                 runCatching { encVideoFile.delete() }
                 runCatching { encThumbFile.delete() }
             }
         }
         masterKey.fill(0)
-        succeededOriginalUris
+        SharedEncryptOutcome(count, succeededOriginalUris, count - succeededOriginalUris.size)
     }
 
     /**
@@ -191,8 +219,9 @@ class VaultRepository(
         hintMimeType: String? = null,
         onProgress: (index: Int, total: Int, name: String) -> Unit
     ): SharedEncryptOutcome = withContext(Dispatchers.IO) {
-        val masterKey = resolveMasterKey() ?: return@withContext SharedEncryptOutcome(0, emptyList())
+        val masterKey = resolveMasterKey() ?: return@withContext SharedEncryptOutcome(0, emptyList(), 0)
         var count = 0
+        var unprotected = 0
         val deletableMediaStore = mutableListOf<Uri>()
 
         uris.forEachIndexed { idx, uri ->
@@ -202,10 +231,11 @@ class VaultRepository(
             val encFile = File(vaultDir, "$id.vlt")
             val encThumbFile = File(vaultDir, "$id.tmb")
 
+            val digest = MessageDigest.getInstance("SHA-256")
             val ok = runCatching {
                 val input = context.contentResolver.openInputStream(uri) ?: return@runCatching false
                 val bytesWritten = input.use { stream ->
-                    VaultCrypto.encryptStreamToFile(stream, encFile, masterKey, meta.sizeBytes)
+                    VaultCrypto.encryptStreamToFile(DigestInputStream(stream, digest), encFile, masterKey, meta.sizeBytes)
                 }
                 if (bytesWritten <= 0L) return@runCatching false
 
@@ -264,7 +294,10 @@ class VaultRepository(
 
             if (ok) {
                 count++
-                if (uri.authority == MediaStore.AUTHORITY) {
+                if (backups.enabled.value) onProgress(idx + 1, uris.size, "Verifying backup")
+                if (!backups.onImport(id, masterKey, digest.digest()) || meta.sizeBytes <= 0) {
+                    unprotected++
+                } else if (uri.authority == MediaStore.AUTHORITY) {
                     deletableMediaStore.add(uri)
                 }
             } else {
@@ -273,7 +306,7 @@ class VaultRepository(
             }
         }
         masterKey.fill(0)
-        SharedEncryptOutcome(count, deletableMediaStore)
+        SharedEncryptOutcome(count, deletableMediaStore, unprotected)
     }
 
     /**
@@ -281,14 +314,13 @@ class VaultRepository(
      * files again:
      * - Photos -> Pictures/Velo Restored/
      * - Videos -> Movies/Velo Restored/
-     * Deletes the encrypted copies once safely restored.
+     * Returns successful IDs for reversible removal to encrypted trash.
      */
     suspend fun restoreItemsToGallery(
         items: List<VaultVideoEntity>,
         onProgress: (index: Int, total: Int, name: String) -> Unit
-    ): Int = withContext(Dispatchers.IO) {
-        val session = unlockedMasterKey ?: return@withContext 0
-        var restored = 0
+    ): List<String> = withContext(Dispatchers.IO) {
+        val session = unlockedMasterKey ?: return@withContext emptyList()
         val restoredIds = mutableListOf<String>()
 
         items.forEachIndexed { idx, item ->
@@ -352,18 +384,10 @@ class VaultRepository(
             }.getOrDefault(false)
 
             if (ok) {
-                restored++
                 restoredIds.add(item.id)
-                runCatching { srcFile.delete() }
-                item.encryptedThumbPath?.let { runCatching { File(it).delete() } }
-                decryptedThumbCache.remove(item.id)
             }
         }
-
-        if (restoredIds.isNotEmpty()) {
-            vaultDao.deleteByIds(restoredIds)
-        }
-        restored
+        restoredIds
     }
 
     suspend fun deleteVaultItemsPermanently(items: List<VaultVideoEntity>) = withContext(Dispatchers.IO) {
@@ -406,17 +430,15 @@ class VaultRepository(
         val masterKey = unlockedMasterKey ?: return@withContext null
         val file = File(item.encryptedFilePath)
         if (!file.exists()) return@withContext null
-        val plainBytes = runCatching { VaultCrypto.decryptBytes(file, masterKey) }.getOrNull() ?: return@withContext null
-
-        // Decode safely bounded to max 2048px to avoid GPU texture limits / OOM on 50MP camera photos
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(plainBytes, 0, plainBytes.size, bounds)
-        var sample = 1
-        while (bounds.outWidth / sample > 2048 || bounds.outHeight / sample > 2048) {
-            sample *= 2
-        }
-        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
-        runCatching { BitmapFactory.decodeByteArray(plainBytes, 0, plainBytes.size, decodeOpts) }.getOrNull()?.takeIf { unlockedMasterKey === masterKey }
+        runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            VaultCrypto.withDecryptedStream(file, masterKey) { BitmapFactory.decodeStream(it, null, bounds) }
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0 || unlockedMasterKey !== masterKey) return@withContext null
+            var sample = 1
+            while (bounds.outWidth / sample > 2048 || bounds.outHeight / sample > 2048) sample *= 2
+            val options = BitmapFactory.Options().apply { inSampleSize = sample }
+            VaultCrypto.withDecryptedStream(file, masterKey) { BitmapFactory.decodeStream(it, null, options) }
+        }.getOrNull()?.takeIf { unlockedMasterKey === masterKey }
     }
 
     private data class UriMeta(val displayName: String, val sizeBytes: Long, val mimeType: String)

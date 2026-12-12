@@ -15,8 +15,8 @@ data class ParsedMediaQuery(
 object MediaFilenameParser {
 
     private val seasonEpisodeRegexes = listOf(
-        Regex("""(?i)\bS(\d{1,2})[\s._-]*E(\d{1,3})\b"""),
-        Regex("""(?i)\b(\d{1,2})x(\d{1,3})\b"""),
+        Regex("""(?i)\bS(\d{1,2})[\s._-]*E(\d{1,4})(?=E\d|\b)"""),
+        Regex("""(?i)\b(?!16x9\b)(\d{1,2})x(\d{1,4})\b"""),
         Regex("""(?i)\bSeason[\s._-]*(\d{1,2})[\s._-]*Episode[\s._-]*(\d{1,3})\b""")
     )
 
@@ -31,7 +31,7 @@ object MediaFilenameParser {
     private val resolutionRegex = Regex("""(?i)\b(2160p|1080p|720p|480p|4k|uhd)\b""")
     private val sourceRegex = Regex("""(?i)\b(remux|blu-?ray|bdrip|brrip|web-?dl|webrip|hdtv|dvdrip|cam|ts|hdcam|amzn|nf|dsnp|atvp)\b""")
     private val junkTokensRegex = Regex(
-        """(?i)\b(2160p|1080p|720p|480p|4k|uhd|hdr10\+?|hdr|dv|dolby|atmos|remux|blu-?ray|bdrip|brrip|web-?dl|webrip|web|hdtv|dvdrip|cam|hdcam|x264|x265|h\.?264|h\.?265|hevc|av1|xvid|divx|10bit|8bit|aac|ac3|eac3|ddp5\.?1|dd5\.?1|dts(?:-hd)?|truehd|flac|mp3|dual[\s._-]?audio|multi|proper|repack|extended|unrated|directors[\s._-]?cut|amzn|nf|dsnp|hmax|atvp|yify|yts|rarbg|evo|sparks|flux|ntb|galaxyrg|pahe|psa|subsplease)\b.*"""
+        """(?i)(?<=\s)(2160p|1080p|720p|480p|4k|uhd|hdr10\+?|hdr|dv|dolby|atmos|remux|blu-?ray|bdrip|brrip|web-?dl|webrip|web|hdtv|dvdrip|cam|hdcam|x264|x265|h\.?264|h\.?265|hevc|av1|xvid|divx|10bit|8bit|aac|ac3|eac3|ddp5\.?1|dd5\.?1|dts(?:-hd)?|truehd|flac|mp3|dual[\s._-]?audio|multi|proper|repack|extended|unrated|directors[\s._-]?cut|amzn|nf|dsnp|hmax|atvp|yify|yts|rarbg|evo|sparks|flux|ntb|galaxyrg|pahe|psa|subsplease)\b.*"""
     )
 
     fun parse(filename: String): ParsedMediaQuery {

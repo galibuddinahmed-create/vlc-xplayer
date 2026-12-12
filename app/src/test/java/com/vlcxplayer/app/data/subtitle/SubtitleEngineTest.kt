@@ -178,4 +178,76 @@ class SubtitleEngineTest {
             assertEquals(start + 1, cue.endMs)
         }
     }
+
+    @Test fun rejectsNoiseSilenceAndAmbiguousPeaks() {
+        val rng = kotlin.random.Random(73)
+        val sub = FloatArray(1800) { if (it % 30 < 14) 1f else 0f }
+        assertEquals(0 to 0, SubtitleAutoCalibrator.findBestLag(FloatArray(1800), sub))
+        assertEquals(0 to 0, SubtitleAutoCalibrator.findBestLag(sub, sub))
+        repeat(30) {
+            assertEquals(0 to 0, SubtitleAutoCalibrator.findBestLag(FloatArray(1800) { rng.nextFloat() }, sub))
+        }
+    }
+
+    @Test fun detectsSignedLagAndFractionalRateDrift() {
+        val rng = kotlin.random.Random(318)
+        val sub = FloatArray(1800) { rng.nextInt(2).toFloat() }
+        for (lag in listOf(-123, 0, 92)) {
+            val audio = FloatArray(1800) { sub.getOrElse(it - lag) { 0f } }
+            val match = SubtitleAutoCalibrator.findBestLag(audio, sub)
+            assertEquals(lag, match.first)
+            assertTrue(match.second >= 99)
+        }
+        assertTrue(SubtitleAutoCalibrator.needsScaling(23.976, 24.0))
+        assertTrue(SubtitleAutoCalibrator.needsScaling(29.97, 30.0))
+        assertFalse(SubtitleAutoCalibrator.needsScaling(23.976, 23.97602))
+    }
+
+    @Test fun sequelsAndLanguageTagsAreDistinct() {
+        assertEquals(0, LocalSubtitleMatcher.scoreLocalSubtitle("Iron Man 2.mkv", "Movies", "Iron Man 3.en.srt", "Movies").first)
+        assertFalse(LocalSubtitleMatcher.matchesLanguageTag("The English Patient.srt", "eng"))
+        assertTrue(LocalSubtitleMatcher.matchesLanguageTag("Movie.en.forced.sdh.srt", "eng"))
+        assertTrue(LocalSubtitleMatcher.scoreLocalSubtitle("Up.mkv", "/storage/emulated/0/Movies/Up", "English.srt", "Movies/Up/Subs").first >= 80)
+    }
+
+    @Test fun filenameEdgeCases() {
+        assertEquals(1000, MediaFilenameParser.parse("Show.S01E1000.mkv").episode)
+        assertEquals(1, MediaFilenameParser.parse("Show.S01E01E02.mkv").episode)
+        assertFalse(MediaFilenameParser.parse("Movie.16x9.2024.mkv").isSeries)
+        assertEquals("Web of Lies", MediaFilenameParser.parse("Web.of.Lies.2024.mkv").cleanTitle)
+    }
+
+    @Test fun languageHintsAndUnmarkedUtf16() {
+        for ((name, iso, text) in listOf(
+            Triple("windows-1256", "ara", "\u0645\u0631\u062d\u0628\u0627"),
+            Triple("windows-1251", "rus", "\u041f\u0440\u0438\u0432\u0435\u0442"),
+            Triple("Shift_JIS", "jpn", "\u3053\u3093\u306b\u3061\u306f")
+        )) assertEquals(text, SrtParser.decodeBytesToUtf8(text.toByteArray(charset(name)), iso))
+        val sample = "00:01.000 --> 00:02.000\n5 < 10 and 10 > 5"
+        for (encoding in listOf(Charsets.UTF_16BE, Charsets.UTF_16LE)) {
+            val raw = SrtParser.decodeBytesToUtf8(sample.toByteArray(encoding))
+            assertEquals(sample, raw)
+            assertEquals("5 < 10 and 10 > 5", SrtParser.parseText(raw).single().text)
+        }
+    }
+
+    @Test fun seasonPacksRespectEpisodeLanguageAndCountLimit() {
+        fun pack(names: List<String>): ByteArray {
+            val out = java.io.ByteArrayOutputStream()
+            java.util.zip.ZipOutputStream(out).use { zip ->
+                for (name in names) {
+                    zip.putNextEntry(java.util.zip.ZipEntry(name))
+                    zip.write(name.toByteArray())
+                    zip.closeEntry()
+                }
+            }
+            return out.toByteArray()
+        }
+        val target = "Show.S02E03.en.srt"
+        val data = pack(listOf("Show.S02E01.en.srt", "Show.S02E03.fr.srt", target))
+        assertEquals(target, SubtitlePack.extract(data, "Show.S02E03.mkv", "eng").decodeToString())
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+            SubtitlePack.extract(pack(List(129) { "$it.srt" }), "Movie.mkv", "eng")
+        }
+    }
 }

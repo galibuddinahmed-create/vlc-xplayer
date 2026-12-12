@@ -42,15 +42,13 @@ class MainActivity : ComponentActivity() {
     private var pendingDeleteWasAfterVault: Boolean = false
     private var openingVaultPlayer: Boolean = false
 
-    private val storagePermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        hasStoragePermission.value = granted
-        if (granted) {
-            viewModel.startAutoRefreshObserver()
-            viewModel.refreshLibrary(silent = true)
-        }
+    internal fun pickingVaultFolder() {
+        openingVaultPlayer = true
     }
+
+    private val storagePermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { checkAndRefreshPermission() }
 
     private val openDocumentLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -337,6 +335,9 @@ class MainActivity : ComponentActivity() {
             this,
             requiredVideoPermission()
         ) == PackageManager.PERMISSION_GRANTED
+            || (Build.VERSION.SDK_INT >= 34 && ContextCompat.checkSelfPermission(
+                this, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+            ) == PackageManager.PERMISSION_GRANTED)
         hasStoragePermission.value = granted
         if (granted) {
             viewModel.startAutoRefreshObserver()
@@ -345,7 +346,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestVideoPermission() {
-        storagePermissionLauncher.launch(requiredVideoPermission())
+        storagePermissionLauncher.launch(if (Build.VERSION.SDK_INT >= 34)
+            arrayOf(requiredVideoPermission(), Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+        else arrayOf(requiredVideoPermission()))
     }
 
     private fun launchPlayer(
@@ -359,8 +362,10 @@ class MainActivity : ComponentActivity() {
         val intent = Intent(this, PlayerActivity::class.java).apply {
             data = uri
             putExtra(PlayerActivity.EXTRA_TITLE, title)
-            putStringArrayListExtra(PlayerActivity.EXTRA_PLAYLIST_URIS, ArrayList(playlistUris))
-            putStringArrayListExtra(PlayerActivity.EXTRA_PLAYLIST_TITLES, ArrayList(playlistTitles))
+            if (playlistUris.size > 1) {
+                val token = (application as XPlayerApplication).storePlaylist(playlistUris, playlistTitles)
+                putExtra("velo.playlist", token)
+            }
             putExtra(PlayerActivity.EXTRA_START_INDEX, startIndex)
             putExtra(PlayerActivity.EXTRA_IS_VAULT_VIDEO, isVaultVideo)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)

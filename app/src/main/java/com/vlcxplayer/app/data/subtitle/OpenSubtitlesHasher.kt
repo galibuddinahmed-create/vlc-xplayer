@@ -28,17 +28,17 @@ object OpenSubtitlesHasher {
         runCatching {
             context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
                 val size = afd.length
-                if (size < HASH_CHUNK_SIZE) return@use null
+                if (size < 2L * HASH_CHUNK_SIZE) return@use null
 
                 FileInputStream(afd.fileDescriptor).channel.use { channel ->
                     val head = ByteBuffer.allocate(HASH_CHUNK_SIZE).order(ByteOrder.LITTLE_ENDIAN)
                     val tail = ByteBuffer.allocate(HASH_CHUNK_SIZE).order(ByteOrder.LITTLE_ENDIAN)
 
-                    channel.position(0)
+                    channel.position(afd.startOffset)
                     readFully(channel, head)
                     head.flip()
 
-                    channel.position(size - HASH_CHUNK_SIZE)
+                    channel.position(afd.startOffset + size - HASH_CHUNK_SIZE)
                     readFully(channel, tail)
                     tail.flip()
 
@@ -62,7 +62,7 @@ object OpenSubtitlesHasher {
     private fun readFully(channel: java.nio.channels.FileChannel, buffer: ByteBuffer) {
         while (buffer.hasRemaining()) {
             val read = channel.read(buffer)
-            if (read <= 0) break
+            check(read > 0) { "Incomplete hash chunk" }
         }
     }
 }

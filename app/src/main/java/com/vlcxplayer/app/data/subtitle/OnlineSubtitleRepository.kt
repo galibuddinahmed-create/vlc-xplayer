@@ -53,10 +53,10 @@ class OnlineSubtitleRepository(private val context: Context) {
         forcedTitleMatch: TitleMatch? = null
     ): SubtitleSearchBundle = withContext(Dispatchers.IO) {
         val parsedBase = MediaFilenameParser.parse(rawFilename)
-        val effectiveQuery = manualQuery?.trim()?.takeIf { it.isNotBlank() } ?: parsedBase.cleanTitle
-        val effectiveSeason = seasonOverride ?: parsedBase.season
-        val effectiveEpisode = episodeOverride ?: parsedBase.episode
-        val isSeries = effectiveSeason != null && effectiveEpisode != null
+        val effectiveQuery = forcedTitleMatch?.title ?: manualQuery?.trim()?.takeIf { it.isNotBlank() } ?: parsedBase.cleanTitle
+        val effectiveSeason = if (forcedTitleMatch?.isSeries == false) null else seasonOverride ?: parsedBase.season
+        val effectiveEpisode = if (forcedTitleMatch?.isSeries == false) null else episodeOverride ?: parsedBase.episode
+        val isSeries = forcedTitleMatch?.isSeries ?: (effectiveSeason != null && effectiveEpisode != null)
 
         val parsed = parsedBase.copy(
             cleanTitle = effectiveQuery,
@@ -111,7 +111,7 @@ class OnlineSubtitleRepository(private val context: Context) {
         }
 
         val scored = allResults
-            .distinctBy { "${it.provider}:${it.downloadUrl}:${it.fileName}" }
+            .distinctBy { "${it.provider}:${it.id}:${it.fileName}" }
             .map { scoreCandidate(it, parsed, languageIso3, videoFps) }
             .sortedByDescending { it.matchScore }
 
@@ -133,7 +133,7 @@ class OnlineSubtitleRepository(private val context: Context) {
 
     suspend fun downloadSubtitle(
         candidate: OnlineSubtitleCandidate,
-        videoKey: String,
+        videoTitle: String,
         settings: AppSettings
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
@@ -155,17 +155,17 @@ class OnlineSubtitleRepository(private val context: Context) {
                 response.body?.byteStream()?.use { SrtParser.readSubtitle(it) } ?: error("Empty subtitle response")
             }
 
-            val rawSrtBytes = extractSrtBytesIfArchived(bytes, candidate.isZipArchive || finalUrl.endsWith(".zip", true))
-            val utf8Text = SrtParser.decodeBytesToUtf8(rawSrtBytes)
-            val parsedCues = SrtParser.parseText(utf8Text)
-            if (parsedCues.isEmpty()) {
+            val rawSrtBytes = SubtitlePack.extract(bytes, videoTitle, candidate.language)
+            val utf8Text = SrtParser.decodeBytesToUtf8(rawSrtBytes, candidate.language)
+            val ass = utf8Text.lineSequence().any { it.startsWith("Dialogue:", true) } &&
+                utf8Text.contains("[Events]", true)
+            if (!ass && SrtParser.parseText(utf8Text).isEmpty()) {
                 error("Downloaded file did not contain readable SRT subtitle cues.")
             }
 
             val dir = File(context.filesDir, "subtitles").apply { mkdirs() }
-            val cleanId = candidate.id.take(16).replace(safeIdRegex, "")
-            val safeName = "${videoKey.hashCode().toUInt()}_${candidate.language}_$cleanId.srt"
-            val outFile = File(dir, safeName)
+            val ext = if (ass) ".ass" else if (utf8Text.trimStart().startsWith("WEBVTT")) ".vtt" else ".srt"
+            val outFile = File.createTempFile("online_", ext, dir)
             outFile.writeText(utf8Text, StandardCharsets.UTF_8)
             outFile
         }
@@ -202,7 +202,7 @@ class OnlineSubtitleRepository(private val context: Context) {
         if (matches.isEmpty()) {
             runCatching {
                 val type = if (preferSeries) "series" else "movie"
-                val encoded = URLEncoder.encode(query, "UTF-8")
+                val encoded = URLEncoder.encode(query, "UTF-8").replace("+", "%20")
                 val url = "https://v3-cinemeta.strem.io/catalog/$type/top/search=$encoded.json"
                 val req = Request.Builder().url(url).header("User-Agent", userAgent).build()
                 client.newCall(req).execute().use { resp ->
@@ -228,7 +228,7 @@ class OnlineSubtitleRepository(private val context: Context) {
             var score = 0
             if (m.isSeries == preferSeries) score += 30
             if (yearHint != null && m.year == yearHint) score += 40
-            if (m.title.equals(query, ignoreCase = true)) score += 25
+            if (m.title.equals(query, ignoreCase = true)) score += 100
             score
         }.take(6)
     }
@@ -385,27 +385,29 @@ class OnlineSubtitleRepository(private val context: Context) {
                     val item = el.asJsonObject
                     val attrs = item.safeObj("attributes") ?: continue
                     val files = attrs.safeArray("files") ?: continue
-                    if (files.size() == 0 || !files[0].isJsonObject) continue
-                    val firstFile = files[0].asJsonObject
-                    val fileId = firstFile.safeLong("file_id") ?: continue
-                    val fileName = firstFile.safeString("file_name") ?: "${parsed.cleanTitle}.srt"
-                    val release = attrs.safeString("release") ?: fileName
-                    val fps = attrs.safeDouble("fps")?.takeIf { it > 0 }
-                    val hashMatch = attrs.safeBoolean("moviehash_match") ?: false
-
-                    list.add(
-                        OnlineSubtitleCandidate(
-                            id = "osapi_$fileId",
-                            provider = "OpenSubtitles API",
-                            fileName = fileName,
-                            releaseName = release,
-                            language = languageIso3,
-                            downloadUrl = "https://api.opensubtitles.com/api/v1/download",
-                            isHashMatch = hashMatch,
-                            fps = fps,
-                            openSubtitlesFileId = fileId
+                    for (file in files) {
+                        if (!file.isJsonObject) continue
+                        val firstFile = file.asJsonObject
+                        val fileId = firstFile.safeLong("file_id") ?: continue
+                        val fileName = firstFile.safeString("file_name") ?: "${parsed.cleanTitle}.srt"
+                        val release = attrs.safeString("release") ?: fileName
+                        val fps = attrs.safeDouble("fps")?.takeIf { it > 0 }
+                        val hashMatch = attrs.safeBoolean("moviehash_match") ?: false
+    
+                        list.add(
+                            OnlineSubtitleCandidate(
+                                id = "osapi_$fileId",
+                                provider = "OpenSubtitles API",
+                                fileName = fileName,
+                                releaseName = release,
+                                language = languageIso3,
+                                downloadUrl = "https://api.opensubtitles.com/api/v1/download",
+                                isHashMatch = hashMatch,
+                                fps = fps,
+                                openSubtitlesFileId = fileId
+                            )
                         )
-                    )
+                    }
                 }
             }
         }
@@ -480,39 +482,6 @@ class OnlineSubtitleRepository(private val context: Context) {
             }
         }
         return list
-    }
-
-    private fun extractSrtBytesIfArchived(bytes: ByteArray, hintZip: Boolean): ByteArray {
-        val isZip = hintZip || (bytes.size >= 4 && bytes[0] == 0x50.toByte() && bytes[1] == 0x4B.toByte())
-        if (isZip) {
-            runCatching {
-                ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
-                    var bestEntryBytes: ByteArray? = null
-                    var entry = zis.nextEntry
-                    while (entry != null) {
-                        if (!entry.isDirectory) {
-                            val name = entry.name.lowercase()
-                            if (name.endsWith(".srt") || name.endsWith(".vtt") || name.endsWith(".ass")) {
-                                val content = SrtParser.readSubtitle(zis)
-                                if (bestEntryBytes == null || name.endsWith(".srt")) {
-                                    bestEntryBytes = content
-                                    if (name.endsWith(".srt")) break
-                                }
-                            }
-                        }
-                        entry = zis.nextEntry
-                    }
-                    if (bestEntryBytes != null) return bestEntryBytes
-                }
-            }
-        }
-
-        if (bytes.size >= 2 && bytes[0] == 0x1F.toByte() && bytes[1] == 0x8B.toByte()) {
-            return runCatching {
-                GZIPInputStream(ByteArrayInputStream(bytes)).use { SrtParser.readSubtitle(it) }
-            }.getOrDefault(bytes)
-        }
-        return bytes
     }
 
     private fun scoreCandidate(
