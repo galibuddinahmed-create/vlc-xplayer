@@ -82,12 +82,12 @@ import com.vlcxplayer.app.data.subtitle.TitleMatch
 import com.vlcxplayer.app.player.ActiveSheet
 import com.vlcxplayer.app.player.AspectMode
 import com.vlcxplayer.app.player.PlayerUiState
-import com.vlcxplayer.app.ui.theme.XCyanAccent
+import com.vlcxplayer.app.ui.theme.SecondaryAccent
 import com.vlcxplayer.app.ui.theme.XGlassBorder
 import com.vlcxplayer.app.ui.theme.XGlassPill
 import com.vlcxplayer.app.ui.theme.XHudScrim
-import com.vlcxplayer.app.ui.theme.XOrange
-import com.vlcxplayer.app.ui.theme.XOrangeBright
+import com.vlcxplayer.app.ui.theme.AccentFill
+import com.vlcxplayer.app.ui.theme.AccentText
 import com.vlcxplayer.app.ui.theme.XTextPrimary
 import com.vlcxplayer.app.ui.theme.XTextSecondary
 import kotlinx.coroutines.delay
@@ -271,7 +271,7 @@ fun PlayerScreen(
         // 3. Buffering Spinner
         if (state.isBuffering && state.errorMessage == null && !state.isInPipMode) {
             CircularProgressIndicator(
-                color = XOrange,
+                color = AccentText,
                 strokeWidth = 3.dp,
                 modifier = Modifier.align(Alignment.Center)
             )
@@ -283,9 +283,9 @@ fun PlayerScreen(
                 modifier = Modifier
                     .align(Alignment.Center)
                     .padding(horizontal = 28.dp)
-                    .clip(RoundedCornerShape(20.dp))
+                    .clip(RoundedCornerShape(10.dp))
                     .background(XHudScrim)
-                    .border(0.75.dp, XGlassBorder, RoundedCornerShape(20.dp))
+                    .border(0.75.dp, XGlassBorder, RoundedCornerShape(10.dp))
                     .padding(20.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -295,8 +295,8 @@ fun PlayerScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Button(
                         onClick = onRetry,
-                        colors = ButtonDefaults.buttonColors(containerColor = XOrange),
-                        shape = RoundedCornerShape(10.dp)
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentFill),
+                        shape = RoundedCornerShape(5.dp)
                     ) {
                         Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
@@ -304,14 +304,14 @@ fun PlayerScreen(
                     }
                     OutlinedButton(
                         onClick = { onToggleHwDecoding(!state.hwDecodingEnabled) },
-                        shape = RoundedCornerShape(10.dp)
+                        shape = RoundedCornerShape(5.dp)
                     ) {
                         Text(
                             if (state.hwDecodingEnabled) "Try SW Decode" else "Try HW Decode",
                             color = XTextPrimary
                         )
                     }
-                    OutlinedButton(onClick = onBack, shape = RoundedCornerShape(10.dp)) {
+                    OutlinedButton(onClick = onBack, shape = RoundedCornerShape(5.dp)) {
                         Text("Back", color = XTextSecondary)
                     }
                 }
@@ -322,7 +322,7 @@ fun PlayerScreen(
         if (gestureMode == GestureMode.BRIGHTNESS) {
             CenterHudPill(
                 modifier = Modifier.align(Alignment.Center),
-                icon = { Icon(Icons.Default.BrightnessHigh, contentDescription = null, tint = XOrangeBright) },
+                icon = { Icon(Icons.Default.BrightnessHigh, contentDescription = null, tint = AccentText) },
                 text = "Brightness ${(brightnessHudValue * 100).toInt()}%",
                 fraction = brightnessHudValue
             )
@@ -333,7 +333,7 @@ fun PlayerScreen(
                     Icon(
                         Icons.AutoMirrored.Filled.VolumeUp,
                         contentDescription = null,
-                        tint = if (volumeHudValue > 100) XCyanAccent else XTextPrimary
+                        tint = if (volumeHudValue > 100) SecondaryAccent else XTextPrimary
                     )
                 },
                 text = if (volumeHudValue > 100) "Boost ${volumeHudValue}%" else "Volume ${volumeHudValue}%",
@@ -345,9 +345,9 @@ fun PlayerScreen(
             Box(
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .clip(RoundedCornerShape(16.dp))
+                    .clip(RoundedCornerShape(8.dp))
                     .background(XGlassPill)
-                    .border(0.75.dp, XGlassBorder, RoundedCornerShape(16.dp))
+                    .border(0.75.dp, XGlassBorder, RoundedCornerShape(8.dp))
                     .padding(horizontal = 22.dp, vertical = 14.dp)
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -359,7 +359,7 @@ fun PlayerScreen(
                     )
                     Text(
                         text = "$sign${Formatters.formatDuration(abs(seekDeltaMs))}",
-                        color = XOrangeBright,
+                        color = AccentText,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -372,9 +372,9 @@ fun PlayerScreen(
                 modifier = Modifier
                     .align(if (label.startsWith("−")) Alignment.CenterStart else Alignment.CenterEnd)
                     .padding(horizontal = 44.dp)
-                    .clip(RoundedCornerShape(24.dp))
+                    .clip(RoundedCornerShape(10.dp))
                     .background(XGlassPill)
-                    .border(0.75.dp, XGlassBorder, RoundedCornerShape(24.dp))
+                    .border(0.75.dp, XGlassBorder, RoundedCornerShape(10.dp))
                     .padding(horizontal = 18.dp, vertical = 10.dp)
             ) {
                 Text(label, color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
@@ -387,9 +387,9 @@ fun PlayerScreen(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .padding(top = 68.dp)
-                    .clip(RoundedCornerShape(20.dp))
+                    .clip(RoundedCornerShape(10.dp))
                     .background(XGlassPill)
-                    .border(0.75.dp, XGlassBorder, RoundedCornerShape(20.dp))
+                    .border(0.75.dp, XGlassBorder, RoundedCornerShape(10.dp))
                     .padding(horizontal = 16.dp, vertical = 8.dp)
             ) {
                 Text(msg, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
@@ -406,9 +406,9 @@ fun PlayerScreen(
                     .size(50.dp)
                     .clip(CircleShape)
                     .background(XGlassPill)
-                    .border(0.75.dp, XOrange.copy(alpha = 0.6f), CircleShape)
+                    .border(0.75.dp, AccentFill.copy(alpha = 0.6f), CircleShape)
             ) {
-                Icon(Icons.Default.Lock, contentDescription = "Unlock Screen", tint = XOrangeBright)
+                Icon(Icons.Default.Lock, contentDescription = "Unlock Screen", tint = AccentText)
             }
         }
 
@@ -447,7 +447,7 @@ fun PlayerScreen(
                         Icon(
                             imageVector = Icons.Default.ClosedCaption,
                             contentDescription = "Subtitles",
-                            tint = if (subActive) XCyanAccent else Color.White,
+                            tint = if (subActive) SecondaryAccent else Color.White,
                             modifier = Modifier.size(20.dp)
                         )
                     }
@@ -456,14 +456,14 @@ fun PlayerScreen(
                     }
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(20.dp))
+                            .clip(RoundedCornerShape(10.dp))
                             .background(XGlassPill)
-                            .border(0.75.dp, XGlassBorder, RoundedCornerShape(20.dp))
+                            .border(0.75.dp, XGlassBorder, RoundedCornerShape(10.dp))
                             .clickable { onOpenSheet(ActiveSheet.SPEED) }
                             .padding(horizontal = 11.dp, vertical = 8.dp)
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.Speed, contentDescription = null, tint = XOrangeBright, modifier = Modifier.size(14.dp))
+                            Icon(Icons.Default.Speed, contentDescription = null, tint = AccentText, modifier = Modifier.size(14.dp))
                             Spacer(Modifier.width(4.dp))
                             Text("${state.playbackSpeed}x", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                         }
@@ -487,7 +487,7 @@ fun PlayerScreen(
                             modifier = Modifier
                                 .size(66.dp)
                                 .clip(CircleShape)
-                                .background(XOrange)
+                                .background(AccentFill)
                                 .border(1.dp, Color(0x44FFFFFF), CircleShape)
                                 .clickable(onClick = onTogglePlayPause),
                             contentAlignment = Alignment.Center
@@ -541,8 +541,8 @@ fun PlayerScreen(
                                 .weight(1f)
                                 .padding(horizontal = 10.dp),
                             colors = SliderDefaults.colors(
-                                thumbColor = XOrangeBright,
-                                activeTrackColor = XOrange,
+                                thumbColor = AccentText,
+                                activeTrackColor = AccentFill,
                                 inactiveTrackColor = Color(0x40FFFFFF)
                             )
                         )
@@ -684,9 +684,9 @@ private fun CenterHudPill(
 ) {
     Column(
         modifier = modifier
-            .clip(RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(8.dp))
             .background(XGlassPill)
-            .border(0.75.dp, XGlassBorder, RoundedCornerShape(16.dp))
+            .border(0.75.dp, XGlassBorder, RoundedCornerShape(8.dp))
             .padding(horizontal = 22.dp, vertical = 14.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -704,7 +704,7 @@ private fun CenterHudPill(
                 modifier = Modifier
                     .fillMaxWidth(fraction.coerceIn(0f, 1f))
                     .height(4.dp)
-                    .background(XOrange)
+                    .background(AccentFill)
             )
         }
     }

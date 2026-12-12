@@ -54,6 +54,7 @@ data class PlayerUiState(
     val title: String = "",
     val uriString: String = "",
     val oledDarkMode: Boolean = true,
+    val paletteId: String = "IRIS",
     val isPlaying: Boolean = false,
     val isBuffering: Boolean = true,
     val positionMs: Long = 0L,

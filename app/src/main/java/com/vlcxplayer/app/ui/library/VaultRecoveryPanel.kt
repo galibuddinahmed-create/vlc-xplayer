@@ -1,5 +1,6 @@
 package com.vlcxplayer.app.ui.library
 
+import com.vlcxplayer.app.ui.theme.AccentText
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -47,7 +48,7 @@ internal fun VaultRecoveryPanel(items: List<VaultVideoEntity>, vm: LibraryViewMo
     val trash by vm.trash.collectAsState(initial = emptyList())
     val all = items + trash
     val verified = all.count { it.id in ids }
-    val accent = if (enabled && verified == all.size) XCyanAccent else XOrangeBright
+    val accent = if (enabled && verified == all.size) SecondaryAccent else AccentText
     val status = when {
         !enabled -> "Backup off - originals kept"
         all.isEmpty() -> "Automatic backup on"
@@ -81,7 +82,7 @@ internal fun VaultRecoveryPanel(items: List<VaultVideoEntity>, vm: LibraryViewMo
         pending = null
     }
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
-        .background(accent.copy(alpha = 0.09f), RoundedCornerShape(16.dp)),
+        .background(accent.copy(alpha = 0.09f), RoundedCornerShape(8.dp)),
         verticalAlignment = Alignment.CenterVertically) {
         Row(Modifier.weight(1f).clickable { page = RecoveryPage.HOME }.padding(12.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -104,7 +105,7 @@ internal fun VaultRecoveryPanel(items: List<VaultVideoEntity>, vm: LibraryViewMo
             properties = secure, containerColor = surface,
             title = { Text("Vault backup", color = XTextPrimary) },
             text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                if (progress != null) LinearProgressIndicator(Modifier.fillMaxWidth(), color = XCyanAccent)
+                if (progress != null) LinearProgressIndicator(Modifier.fillMaxWidth(), color = SecondaryAccent)
                 Text(progress ?: message.orEmpty(), color = XTextSecondary)
             } },
             confirmButton = {
@@ -130,7 +131,7 @@ internal fun VaultRecoveryPanel(items: List<VaultVideoEntity>, vm: LibraryViewMo
                     items(trash, key = { it.id }) { item ->
                         Text(item.displayName, color = XTextPrimary, maxLines = 2)
                         Row {
-                            TextButton(onClick = { vm.undoRemoval(item) }) { Text("Restore to vault", color = XCyanAccent) }
+                            TextButton(onClick = { vm.undoRemoval(item) }) { Text("Restore to vault", color = SecondaryAccent) }
                             TextButton(onClick = { pending = item; page = RecoveryPage.ERASE }) { Text("Erase", color = XRedDanger) }
                         }
                     }
@@ -154,7 +155,7 @@ internal fun VaultRecoveryPanel(items: List<VaultVideoEntity>, vm: LibraryViewMo
                     RecoveryPage.SETUP, RecoveryPage.RECOVER -> {
                         if (current == RecoveryPage.SETUP) {
                             Text("Save this code in a password manager. Anyone with the code and backup can open your files. Your PIN cannot replace it.", color = XTextSecondary)
-                            SelectionContainer { Text(code, color = XCyanAccent, fontFamily = FontFamily.Monospace, fontSize = 17.sp) }
+                            SelectionContainer { Text(code, color = SecondaryAccent, fontFamily = FontFamily.Monospace, fontSize = 17.sp) }
                             Text("Enter the saved code below to confirm. It will not be shown again.", color = XTextPrimary)
                         } else {
                             Text("Enter the recovery code for this folder. Files are added to the current vault. Existing items are kept. Set up automatic backup separately on a new phone.", color = XTextSecondary)
@@ -162,7 +163,7 @@ internal fun VaultRecoveryPanel(items: List<VaultVideoEntity>, vm: LibraryViewMo
                         OutlinedTextField(value = input, onValueChange = { input = it.take(80) },
                             label = { Text("Recovery code") }, singleLine = true,
                             visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
-                        if (!ready && input.count { it.isLetterOrDigit() } >= 36) Text("Check your code", color = XOrangeBright)
+                        if (!ready && input.count { it.isLetterOrDigit() } >= 36) Text("Check your code", color = AccentText)
                     }
                     RecoveryPage.ERASE -> Text("Erase ${pending?.displayName} from this phone permanently? Only a separate backup can bring it back.", color = XTextSecondary)
                     else -> Unit

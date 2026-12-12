@@ -68,11 +68,11 @@ import com.vlcxplayer.app.data.subtitle.TitleMatch
 import com.vlcxplayer.app.player.PlayerUiState
 import com.vlcxplayer.app.ui.library.SUPPORTED_SUBTITLE_LANGUAGES
 import com.vlcxplayer.app.ui.theme.LocalXColors
-import com.vlcxplayer.app.ui.theme.XCyanAccent
+import com.vlcxplayer.app.ui.theme.SecondaryAccent
 import com.vlcxplayer.app.ui.theme.XGreenSuccess
-import com.vlcxplayer.app.ui.theme.XOrange
-import com.vlcxplayer.app.ui.theme.XOrangeBright
-import com.vlcxplayer.app.ui.theme.XOrangeGlow
+import com.vlcxplayer.app.ui.theme.AccentFill
+import com.vlcxplayer.app.ui.theme.AccentText
+import com.vlcxplayer.app.ui.theme.AccentTint
 import com.vlcxplayer.app.ui.theme.XRedDanger
 import com.vlcxplayer.app.ui.theme.XTextMuted
 import com.vlcxplayer.app.ui.theme.XTextPrimary
@@ -105,9 +105,9 @@ fun SubtitleSearchAndSyncSheet(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(max = 540.dp)
-            .border(0.75.dp, colors.border, RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)),
+            .border(0.75.dp, colors.border, RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp)),
         color = colors.surface,
-        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
+        shape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp)
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             Row(
@@ -126,11 +126,11 @@ fun SubtitleSearchAndSyncSheet(
             TabRow(
                 selectedTabIndex = activeTab,
                 containerColor = colors.surface,
-                contentColor = XOrange,
+                contentColor = AccentText,
                 indicator = { tabPositions ->
                     TabRowDefaults.SecondaryIndicator(
                         modifier = Modifier.tabIndicatorOffset(tabPositions[activeTab]),
-                        color = XOrange
+                        color = AccentText
                     )
                 },
                 divider = { HorizontalDivider(thickness = 0.5.dp, color = colors.border) }
@@ -140,21 +140,21 @@ fun SubtitleSearchAndSyncSheet(
                     selected = activeTab == 0,
                     onClick = { activeTab = 0 },
                     text = { Text("On Device (${state.subtitleTracks.size + localCount})", fontSize = 12.sp) },
-                    selectedContentColor = XOrange,
+                    selectedContentColor = AccentText,
                     unselectedContentColor = XTextSecondary
                 )
                 Tab(
                     selected = activeTab == 1,
                     onClick = { activeTab = 1 },
                     text = { Text("Online Search", fontSize = 12.sp) },
-                    selectedContentColor = XOrange,
+                    selectedContentColor = AccentText,
                     unselectedContentColor = XTextSecondary
                 )
                 Tab(
                     selected = activeTab == 2,
                     onClick = { activeTab = 2 },
                     text = { Text("Auto-Calibrate", fontSize = 12.sp) },
-                    selectedContentColor = XOrange,
+                    selectedContentColor = AccentText,
                     unselectedContentColor = XTextSecondary
                 )
             }
@@ -207,9 +207,9 @@ private fun TracksAndLocalTab(
             OutlinedButton(
                 onClick = onPickLocalFile,
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(10.dp)
+                shape = RoundedCornerShape(5.dp)
             ) {
-                Icon(Icons.Default.FolderOpen, contentDescription = null, tint = XOrange)
+                Icon(Icons.Default.FolderOpen, contentDescription = null, tint = AccentText)
                 Spacer(Modifier.width(8.dp))
                 Text("Browse .SRT / .ASS / .VTT File", color = XTextPrimary, fontSize = 13.sp)
             }
@@ -231,9 +231,9 @@ private fun TracksAndLocalTab(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(if (isActive) XOrangeGlow else colors.surfaceElevated)
-                        .border(0.75.dp, if (isActive) XOrange else colors.border, RoundedCornerShape(10.dp))
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(if (isActive) AccentTint else colors.surfaceElevated)
+                        .border(0.75.dp, if (isActive) AccentFill else colors.border, RoundedCornerShape(5.dp))
                         .clickable { onSelectLocalSubtitle(local) }
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -241,14 +241,14 @@ private fun TracksAndLocalTab(
                     Icon(
                         imageVector = Icons.Default.Subtitles,
                         contentDescription = null,
-                        tint = if (isActive) XOrangeBright else XGreenSuccess,
+                        tint = if (isActive) AccentText else XGreenSuccess,
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(Modifier.width(10.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = local.fileName,
-                            color = if (isActive) XOrangeBright else XTextPrimary,
+                            color = if (isActive) AccentText else XTextPrimary,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Medium,
                             maxLines = 1,
@@ -263,7 +263,7 @@ private fun TracksAndLocalTab(
                         )
                     }
                     if (isActive) {
-                        Icon(Icons.Default.Check, contentDescription = "Active", tint = XOrange, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Default.Check, contentDescription = "Active", tint = AccentText, modifier = Modifier.size(18.dp))
                     }
                 }
             }
@@ -348,13 +348,13 @@ private fun OnlineSearchTab(
             Box {
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(RoundedCornerShape(5.dp))
                         .background(colors.surfaceElevated)
-                        .border(0.75.dp, colors.border, RoundedCornerShape(10.dp))
+                        .border(0.75.dp, colors.border, RoundedCornerShape(5.dp))
                         .clickable { langExpanded = true }
                         .padding(horizontal = 10.dp, vertical = 14.dp)
                 ) {
-                    Text(subState.languageIso3.uppercase(), color = XOrangeBright, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Text(subState.languageIso3.uppercase(), color = AccentText, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 }
                 DropdownMenu(
                     expanded = langExpanded,
@@ -374,9 +374,9 @@ private fun OnlineSearchTab(
             }
             Button(
                 onClick = { onSearch(null) },
-                colors = ButtonDefaults.buttonColors(containerColor = XOrange),
+                colors = ButtonDefaults.buttonColors(containerColor = AccentFill),
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
-                shape = RoundedCornerShape(10.dp)
+                shape = RoundedCornerShape(5.dp)
             ) {
                 Icon(Icons.Default.Search, contentDescription = "Search", modifier = Modifier.size(18.dp))
             }
@@ -388,19 +388,19 @@ private fun OnlineSearchTab(
                     val isSelected = match.imdbId == subState.selectedTitle?.imdbId
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (isSelected) XOrangeGlow else colors.surfaceElevated)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(if (isSelected) AccentTint else colors.surfaceElevated)
                             .border(
                                 width = 0.75.dp,
-                                color = if (isSelected) XOrange else colors.border,
-                                shape = RoundedCornerShape(8.dp)
+                                color = if (isSelected) AccentFill else colors.border,
+                                shape = RoundedCornerShape(4.dp)
                             )
                             .clickable { onSearch(match) }
                             .padding(horizontal = 10.dp, vertical = 5.dp)
                     ) {
                         Text(
                             text = "${match.title}${match.year?.let { " ($it)" } ?: ""}",
-                            color = if (isSelected) XOrangeBright else XTextSecondary,
+                            color = if (isSelected) AccentText else XTextSecondary,
                             fontSize = 11.sp,
                             fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
                         )
@@ -411,8 +411,8 @@ private fun OnlineSearchTab(
 
         if (subState.isSearching || subState.isDownloading || subState.isCalibrating) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                CircularProgressIndicator(color = XOrange, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
-                Text(text = subState.statusMessage ?: "Working...", color = XCyanAccent, fontSize = 12.sp)
+                CircularProgressIndicator(color = AccentText, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                Text(text = subState.statusMessage ?: "Working...", color = SecondaryAccent, fontSize = 12.sp)
             }
         } else if (subState.errorMessage != null) {
             Text(subState.errorMessage, color = XRedDanger, fontSize = 12.sp)
@@ -432,9 +432,9 @@ private fun OnlineSearchTab(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(RoundedCornerShape(6.dp))
                         .background(colors.surfaceElevated)
-                        .border(0.75.dp, colors.border, RoundedCornerShape(12.dp))
+                        .border(0.75.dp, colors.border, RoundedCornerShape(6.dp))
                         .clickable { onDownloadAndAttach(candidate) }
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -453,7 +453,7 @@ private fun OnlineSearchTab(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            BadgePill(text = candidate.provider, bg = colors.bg, fg = XCyanAccent)
+                            BadgePill(text = candidate.provider, bg = colors.bg, fg = SecondaryAccent)
                             if (candidate.isHashMatch) {
                                 BadgePill(text = "EXACT HASH", bg = Color(0x3334D399), fg = XGreenSuccess)
                             }
@@ -463,7 +463,7 @@ private fun OnlineSearchTab(
                             if (candidate.matchReason.isNotBlank() && candidate.matchReason != candidate.provider) {
                                 Text(
                                     text = candidate.matchReason,
-                                    color = XOrangeBright,
+                                    color = AccentText,
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
@@ -476,7 +476,7 @@ private fun OnlineSearchTab(
                     Icon(
                         imageVector = Icons.Default.CloudDownload,
                         contentDescription = "Download & Apply",
-                        tint = XOrange,
+                        tint = AccentText,
                         modifier = Modifier.size(22.dp)
                     )
                 }
@@ -506,9 +506,9 @@ private fun AutoCalibrateTab(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
+                .clip(RoundedCornerShape(6.dp))
                 .background(colors.surfaceElevated)
-                .border(0.75.dp, colors.border, RoundedCornerShape(12.dp))
+                .border(0.75.dp, colors.border, RoundedCornerShape(6.dp))
                 .padding(12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
@@ -534,9 +534,9 @@ private fun AutoCalibrateTab(
             Button(
                 onClick = onRunAutoCalibration,
                 enabled = subState.activeExternalSrtPath != null && !subState.isCalibrating,
-                colors = ButtonDefaults.buttonColors(containerColor = XOrange),
+                colors = ButtonDefaults.buttonColors(containerColor = AccentFill),
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                shape = RoundedCornerShape(10.dp)
+                shape = RoundedCornerShape(5.dp)
             ) {
                 if (subState.isCalibrating) {
                     CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
@@ -552,7 +552,7 @@ private fun AutoCalibrateTab(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
+                    .clip(RoundedCornerShape(4.dp))
                     .background(Color(0x2234D399))
                     .padding(horizontal = 10.dp, vertical = 7.dp)
             ) {
@@ -566,7 +566,7 @@ private fun AutoCalibrateTab(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.Tune, contentDescription = null, tint = XOrange, modifier = Modifier.size(16.dp))
+                Icon(Icons.Default.Tune, contentDescription = null, tint = AccentText, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
                 val sign = if (state.subtitleDelayMs >= 0) "+" else ""
                 Text(
@@ -596,11 +596,11 @@ private fun AutoCalibrateTab(
         HorizontalDivider(color = colors.border)
 
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.Default.Hearing, contentDescription = null, tint = XCyanAccent, modifier = Modifier.size(16.dp))
+            Icon(Icons.Default.Hearing, contentDescription = null, tint = SecondaryAccent, modifier = Modifier.size(16.dp))
             Spacer(Modifier.width(6.dp))
             Text(
                 text = "1-Tap Hear & Sync: tap the line you JUST heard",
-                color = XCyanAccent,
+                color = SecondaryAccent,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold
             )
@@ -630,16 +630,16 @@ private fun AutoCalibrateTab(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(RoundedCornerShape(4.dp))
                             .background(colors.bg)
-                            .border(0.5.dp, colors.border, RoundedCornerShape(8.dp))
+                            .border(0.5.dp, colors.border, RoundedCornerShape(4.dp))
                             .clickable { onHearAndSyncCue(cue) }
                             .padding(horizontal = 10.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
                             text = SrtParser.formatSrtTime(cue.startMs).substringBefore(','),
-                            color = XOrangeBright,
+                            color = AccentText,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold
                         )
@@ -665,9 +665,9 @@ private fun TrackRow(label: String, selected: Boolean, onClick: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .background(if (selected) XOrangeGlow else colors.surfaceElevated)
-            .border(0.75.dp, if (selected) XOrange else colors.border, RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(5.dp))
+            .background(if (selected) AccentTint else colors.surfaceElevated)
+            .border(0.75.dp, if (selected) AccentFill else colors.border, RoundedCornerShape(5.dp))
             .clickable(onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 12.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -675,12 +675,12 @@ private fun TrackRow(label: String, selected: Boolean, onClick: () -> Unit) {
     ) {
         Text(
             text = label,
-            color = if (selected) XOrangeBright else XTextPrimary,
+            color = if (selected) AccentText else XTextPrimary,
             fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
             fontSize = 14.sp
         )
         if (selected) {
-            Icon(Icons.Default.Check, contentDescription = "Selected", tint = XOrange, modifier = Modifier.size(18.dp))
+            Icon(Icons.Default.Check, contentDescription = "Selected", tint = AccentText, modifier = Modifier.size(18.dp))
         }
     }
 }
@@ -689,7 +689,7 @@ private fun TrackRow(label: String, selected: Boolean, onClick: () -> Unit) {
 private fun BadgePill(text: String, bg: Color, fg: Color) {
     Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(5.dp))
+            .clip(RoundedCornerShape(3.dp))
             .background(bg)
             .padding(horizontal = 6.dp, vertical = 2.dp)
     ) {
@@ -702,8 +702,8 @@ private fun SmallChipButton(label: String, onClick: () -> Unit, highlight: Boole
     val colors = LocalXColors.current
     Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(7.dp))
-            .background(if (highlight) XOrange else colors.surfaceElevated)
+            .clip(RoundedCornerShape(4.dp))
+            .background(if (highlight) AccentFill else colors.surfaceElevated)
             .clickable(onClick = onClick)
             .padding(horizontal = 9.dp, vertical = 5.dp)
     ) {
@@ -716,9 +716,9 @@ private fun DelayStepButton(label: String, modifier: Modifier = Modifier, onClic
     val colors = LocalXColors.current
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(8.dp))
+            .clip(RoundedCornerShape(4.dp))
             .background(colors.surfaceElevated)
-            .border(0.75.dp, colors.border, RoundedCornerShape(8.dp))
+            .border(0.75.dp, colors.border, RoundedCornerShape(4.dp))
             .clickable(onClick = onClick)
             .padding(vertical = 9.dp),
         contentAlignment = Alignment.Center
@@ -731,11 +731,11 @@ private fun DelayStepButton(label: String, modifier: Modifier = Modifier, onClic
 private fun compactFieldColors(): androidx.compose.material3.TextFieldColors {
     val colors = LocalXColors.current
     return OutlinedTextFieldDefaults.colors(
-        focusedBorderColor = XOrange,
+        focusedBorderColor = AccentFill,
         unfocusedBorderColor = colors.border,
         focusedTextColor = XTextPrimary,
         unfocusedTextColor = XTextPrimary,
-        cursorColor = XOrange,
+        cursorColor = AccentText,
         focusedContainerColor = colors.bg,
         unfocusedContainerColor = colors.bg
     )

@@ -595,6 +595,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
 
     fun updateSettings(
         oledDarkMode: Boolean,
+        paletteId: String,
         autoMatchLocalSubs: Boolean,
         language: String,
         openSubtitlesKey: String,
@@ -603,7 +604,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         hwAccel: Boolean
     ) {
         viewModelScope.launch {
-            prefs.setOledDarkMode(oledDarkMode)
+            prefs.setAppearance(oledDarkMode, paletteId)
             prefs.setAutoMatchLocalSubtitles(autoMatchLocalSubs)
             prefs.setSubtitleLanguage(language)
             prefs.setOpenSubtitlesApiKey(openSubtitlesKey)

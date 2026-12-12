@@ -144,7 +144,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            VlcXPlayerTheme(oledDarkMode = state.settings.oledDarkMode) {
+            VlcXPlayerTheme(oledDarkMode = state.settings.oledDarkMode, paletteId = state.settings.paletteId) {
                 LibraryScreen(
                     state = state,
                     hasStoragePermission = hasStoragePermission.value,

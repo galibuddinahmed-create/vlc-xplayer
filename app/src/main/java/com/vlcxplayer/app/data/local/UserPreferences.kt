@@ -28,6 +28,7 @@ enum class LibraryTab {
 
 data class AppSettings(
     val oledDarkMode: Boolean = true,
+    val paletteId: String = "IRIS",
     val autoMatchLocalSubtitles: Boolean = true,
     val localSubtitleFolderUri: String = "",
     val subtitleLanguage: String = "eng",
@@ -47,6 +48,7 @@ data class AppSettings(
 
 class UserPreferences(private val context: Context) {
     private object Keys {
+        val PALETTE = stringPreferencesKey("color_palette")
         val OLED_DARK_MODE = booleanPreferencesKey("oled_dark_mode")
         val AUTO_MATCH_LOCAL_SUBS = booleanPreferencesKey("auto_match_local_subs")
         val LOCAL_SUB_FOLDER_URI = stringPreferencesKey("local_sub_folder_uri")
@@ -64,6 +66,7 @@ class UserPreferences(private val context: Context) {
 
     val settings: Flow<AppSettings> = context.dataStore.data.map { prefs ->
         AppSettings(
+            paletteId = prefs[Keys.PALETTE] ?: "IRIS",
             oledDarkMode = prefs[Keys.OLED_DARK_MODE] ?: true,
             autoMatchLocalSubtitles = prefs[Keys.AUTO_MATCH_LOCAL_SUBS] ?: true,
             localSubtitleFolderUri = prefs[Keys.LOCAL_SUB_FOLDER_URI] ?: "",
@@ -98,8 +101,11 @@ class UserPreferences(private val context: Context) {
         }
     }
 
-    suspend fun setOledDarkMode(enabled: Boolean) {
-        context.dataStore.edit { it[Keys.OLED_DARK_MODE] = enabled }
+    suspend fun setAppearance(enabled: Boolean, paletteId: String) {
+        context.dataStore.edit {
+            it[Keys.OLED_DARK_MODE] = enabled
+            it[Keys.PALETTE] = paletteId
+        }
     }
 
     suspend fun setAutoMatchLocalSubtitles(enabled: Boolean) {

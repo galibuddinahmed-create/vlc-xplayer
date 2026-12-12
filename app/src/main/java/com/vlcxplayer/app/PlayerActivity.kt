@@ -177,6 +177,7 @@ class PlayerActivity : ComponentActivity() {
             uiState.update {
                 it.copy(
                     oledDarkMode = appSettings.oledDarkMode,
+                    paletteId = appSettings.paletteId,
                     hwDecodingEnabled = appSettings.hardwareAcceleration,
                     subtitleTool = it.subtitleTool.copy(languageIso3 = appSettings.subtitleLanguage)
                 )
@@ -188,7 +189,7 @@ class PlayerActivity : ComponentActivity() {
 
         setContent {
             val state by uiState.collectAsState()
-            VlcXPlayerTheme(oledDarkMode = state.oledDarkMode) {
+            VlcXPlayerTheme(oledDarkMode = state.oledDarkMode, paletteId = state.paletteId) {
                 PlayerScreen(
                     state = state,
                     onAttachVlcLayout = { layout -> vlcController.attachVideoLayout(layout) },
