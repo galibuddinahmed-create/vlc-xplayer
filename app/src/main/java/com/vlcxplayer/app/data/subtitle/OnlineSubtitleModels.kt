@@ -21,7 +21,11 @@ data class OnlineSubtitleCandidate(
     val releaseGroup: String? = null,
     val matchScore: Int = 0,
     val matchReason: String = "",
-    val openSubtitlesFileId: Long? = null
+    val openSubtitlesFileId: Long? = null,
+    val hearingImpaired: Boolean = false,
+    val forced: Boolean = false,
+    val aiTranslated: Boolean = false,
+    val nameInferred: Boolean = false
 )
 
 data class SubtitleSearchBundle(

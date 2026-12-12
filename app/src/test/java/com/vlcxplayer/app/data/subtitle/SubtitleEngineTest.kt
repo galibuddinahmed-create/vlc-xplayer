@@ -151,8 +151,8 @@ class SubtitleEngineTest {
 
     @Test fun matchesStackedTagsAndUnderscoreEpisodes() {
         assertEquals(12, MediaFilenameParser.parse("A_Show_S02E12_HD.mkv").episode)
-        assertTrue(LocalSubtitleMatcher.scoreLocalSubtitle(
-            "Up.mkv", "", "Up.en.forced.sdh.srt", "").first >= 150)
+        val forced = LocalSubtitleMatcher.scoreLocalSubtitle("Up.mkv", "", "Up.en.forced.sdh.srt", "").first
+        assertTrue("Forced/SDH tracks remain available manually", forced in 1 until 80)
     }
 
     @Test fun webVttCrossesHourAndHandlesWhitespaceSeparators() {
@@ -234,8 +234,8 @@ class SubtitleEngineTest {
             assertEquals(lag, match.first)
             assertTrue(match.second >= 99)
         }
-        assertTrue(SubtitleAutoCalibrator.needsScaling(23.976, 24.0))
-        assertTrue(SubtitleAutoCalibrator.needsScaling(29.97, 30.0))
+        assertFalse(SubtitleAutoCalibrator.needsScaling(23.976, 24.0))
+        assertFalse(SubtitleAutoCalibrator.needsScaling(29.97, 30.0))
         assertFalse(SubtitleAutoCalibrator.needsScaling(23.976, 23.97602))
     }
 

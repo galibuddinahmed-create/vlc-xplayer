@@ -127,7 +127,7 @@ fun PlayerScreen(
     onRunAutoCalibration: () -> Unit,
     onAdjustSubDelayBy: (Long) -> Unit,
     onResetSubDelay: () -> Unit,
-    onHearAndSyncCue: (SubtitleCue) -> Unit,
+    onHearAndSyncCue: (SubtitleCue, Long) -> Unit,
     onBakeDelayIntoSrt: () -> Unit,
     onSelectAudioTrack: (Int) -> Unit,
     onAdjustAudioDelayBy: (Long) -> Unit,

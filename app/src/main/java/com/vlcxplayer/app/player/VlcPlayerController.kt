@@ -26,6 +26,7 @@ class VlcPlayerController(
     private val onPlaybackStateChanged: (playing: Boolean, buffering: Boolean) -> Unit,
     private val onTracksOrMetadataChanged: () -> Unit,
     private val onPlaybackEnded: () -> Unit,
+    private val onQueuedSubtitleFailed: (String) -> Unit,
     private val onError: (String) -> Unit
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -36,8 +37,13 @@ class VlcPlayerController(
     private var currentPfd: ParcelFileDescriptor? = null
     private var pendingPlayRequest: PlayRequest? = null
 
-    @Volatile private var generation = 0L
+    private val mediaEvents = PlaybackEventFence()
+    private var playbackReady = false
     private var pendingTrack: Int? = null
+    // addSlave exposes ephemeral track IDs. Only IDs present before the first
+    // app-managed sidecar are safe to offer as reusable embedded selections.
+    private var embeddedSubtitleIds: Set<Int>? = null
+    private var externalSubtitleActive = false
     private var pendingSeekMs: Long = 0L
     private var pendingSubPath: String? = null
     private var pendingSubDelayMs: Long? = null
@@ -85,17 +91,18 @@ class VlcPlayerController(
         )
         libVlc = LibVLC(context.applicationContext, options)
         mediaPlayer = MediaPlayer(libVlc)
+    }
 
+    private fun listenForMedia(revision: Long) {
         mediaPlayer.setEventListener { event ->
-            if (released.get()) return@setEventListener
-            val revision = generation
+            if (released.get() || !mediaEvents.accepts(revision)) return@setEventListener
             val type = event.type
             val bufferingVal = event.buffering
             val timeVal = event.timeChanged
             val lenVal = event.lengthChanged
 
             mainHandler.post {
-                if (released.get() || revision != generation) return@post
+                if (released.get() || !mediaEvents.accepts(revision)) return@post
                 handleEventOnMain(type, bufferingVal, timeVal, lenVal)
             }
         }
@@ -117,6 +124,7 @@ class VlcPlayerController(
             MediaPlayer.Event.Playing -> {
                 isPlaying = true
                 isBuffering = false
+                playbackReady = true
                 runCatching {
                     val len = mediaPlayer.length
                     if (len > 0L) durationMs = len
@@ -130,22 +138,20 @@ class VlcPlayerController(
                         pendingSpeed = 1.0f
                     }
                     pendingAudioDelayMs?.let {
-                        mediaPlayer.audioDelay = it * 1000L
+                        mediaPlayer.setAudioDelay(it * 1000L)
                         pendingAudioDelayMs = null
                     }
                     pendingSubPath?.let { path ->
                         pendingSubPath = null
                         val f = File(path)
-                        if (f.exists()) {
-                            mediaPlayer.addSlave(IMedia.Slave.Type.Subtitle, Uri.fromFile(f), true)
-                        }
+                        if (!f.isFile || !addExternalSubtitle(f)) onQueuedSubtitleFailed(path)
                     }
                     pendingTrack?.let {
-                        mediaPlayer.spuTrack = it
+                        mediaPlayer.setSpuTrack(it)
                         pendingTrack = null
                     }
                     pendingSubDelayMs?.let {
-                        mediaPlayer.spuDelay = it * 1000L
+                        mediaPlayer.setSpuDelay(it * 1000L)
                         pendingSubDelayMs = null
                     }
                 }
@@ -199,8 +205,9 @@ class VlcPlayerController(
 
     private fun scheduleTrackMetadataRefresh() {
         trackRefreshRunnable?.let { mainHandler.removeCallbacks(it) }
+        val revision = mediaEvents.current()
         val r = Runnable {
-            if (!released.get()) {
+            if (!released.get() && mediaEvents.accepts(revision)) {
                 onTracksOrMetadataChanged()
             }
         }
@@ -278,22 +285,30 @@ class VlcPlayerController(
             audioDelayMs = audioDelayMs,
             playbackSpeed = playbackSpeed
         )
+        // Disarm the previous input immediately, including when the output is
+        // unavailable and the next input has not started yet.
+        mediaEvents.advance()
+        mediaPlayer.setEventListener(null)
+        trackRefreshRunnable?.let { mainHandler.removeCallbacks(it) }
+        playbackReady = false
+        isPlaying = false
         if (!output.ensureAttached()) {
+            runCatching { mediaPlayer.stop() }
             pendingPlayRequest = req
             return
         }
+        pendingPlayRequest = null
         executePlayRequest(req)
     }
 
     private fun executePlayRequest(req: PlayRequest) {
         if (released.get()) return
-        runCatching {
-            mediaPlayer.stop()
-            mediaPlayer.media = null
-        }
+        runCatching { mediaPlayer.stop() }
+        runCatching { mediaPlayer.media = null }
         closeCurrentPfd()
 
-        generation++
+        embeddedSubtitleIds = null
+        externalSubtitleActive = false
         positionMs = req.resumePositionMs.coerceAtLeast(0L)
         durationMs = 0L
         isBuffering = true
@@ -318,13 +333,14 @@ class VlcPlayerController(
                 Media(libVlc, req.uri)
             }
 
-            media.setHWDecoderEnabled(req.hwAccel, false)
-            if (!req.hwAccel) {
-                media.addOption(":codec=avcodec,all")
+            try {
+                media.setHWDecoderEnabled(req.hwAccel, false)
+                if (!req.hwAccel) media.addOption(":codec=avcodec,all")
+                mediaPlayer.media = media
+            } finally {
+                media.release()
             }
-
-            mediaPlayer.media = media
-            media.release()
+            listenForMedia(mediaEvents.current())
             mediaPlayer.play()
         } catch (t: Throwable) {
             isBuffering = false
@@ -414,27 +430,48 @@ class VlcPlayerController(
 
     fun setAudioTrack(id: Int) {
         if (released.get()) return
-        runCatching { mediaPlayer.audioTrack = id }
+        runCatching { mediaPlayer.setAudioTrack(id) }
     }
 
-    fun getSubtitleTracks(): List<TrackOption> {
+    private fun rawSubtitleTracks(): List<TrackOption> {
         if (released.get()) return emptyList()
         return runCatching {
             mediaPlayer.spuTracks?.map { TrackOption(it.id, it.name ?: "Subtitle ${it.id}") } ?: emptyList()
         }.getOrDefault(emptyList())
     }
 
+    fun getSubtitleTracks(): List<TrackOption> {
+        val tracks = rawSubtitleTracks()
+        val embedded = embeddedSubtitleIds ?: return tracks
+        val current = if (externalSubtitleActive) getCurrentSubtitleTrackId() else -1
+        return tracks.filter { it.id < 0 || it.id in embedded || it.id == current }
+    }
+
+    fun canPersistSubtitleTrack(id: Int): Boolean =
+        id == -1 || (id >= 0 && (embeddedSubtitleIds?.contains(id)
+            ?: rawSubtitleTracks().any { it.id == id }))
+
+    fun hasStartedPlayback(): Boolean = playbackReady
+
     fun getCurrentSubtitleTrackId(): Int {
         if (released.get()) return -1
         return runCatching { mediaPlayer.spuTrack }.getOrDefault(-1)
     }
 
-    fun setSubtitleTrack(id: Int) {
-        if (released.get()) return
-        pendingPlayRequest = pendingPlayRequest?.copy(externalSubtitlePath = "track:$id")
+    fun setSubtitleTrack(id: Int): Boolean {
+        if (released.get()) return false
+        pendingPlayRequest?.let {
+            pendingPlayRequest = it.copy(externalSubtitlePath = "track:$id")
+            return true
+        }
+        if (playbackReady && !runCatching { mediaPlayer.setSpuTrack(id) }.getOrDefault(false) &&
+            getCurrentSubtitleTrackId() != id
+        ) return false
         pendingSubPath = null
-        pendingTrack = null
-        runCatching { mediaPlayer.spuTrack = id }
+        externalSubtitleActive = false
+        pendingTrack = if (playbackReady) null else id
+        scheduleTrackMetadataRefresh()
+        return true
     }
 
     fun attachExternalSubtitle(file: File): Boolean {
@@ -443,26 +480,42 @@ class VlcPlayerController(
             pendingPlayRequest = it.copy(externalSubtitlePath = file.absolutePath, subtitleDelayMs = 0L)
             return true
         }
-        return runCatching {
-            val ok = mediaPlayer.addSlave(IMedia.Slave.Type.Subtitle, Uri.fromFile(file), true)
-            if (ok) {
-                pendingSubPath = null
-                pendingTrack = null
-                pendingSubDelayMs = null
-            }
-            scheduleTrackMetadataRefresh()
-            ok
-        }.getOrDefault(false)
+        if (!playbackReady) {
+            pendingSubPath = file.absolutePath
+            pendingTrack = null
+            return true
+        }
+        return addExternalSubtitle(file)
     }
+
+    private fun addExternalSubtitle(file: File): Boolean = runCatching {
+        val baseline = embeddedSubtitleIds ?: rawSubtitleTracks().map { it.id }.toSet()
+        val ok = mediaPlayer.addSlave(IMedia.Slave.Type.Subtitle, Uri.fromFile(file), true)
+        if (ok) {
+            embeddedSubtitleIds = baseline
+            externalSubtitleActive = true
+        }
+        scheduleTrackMetadataRefresh()
+        ok
+    }.getOrDefault(false)
 
     fun setSubtitleDelayMs(delayMs: Long) {
         if (released.get()) return
-        runCatching { mediaPlayer.spuDelay = delayMs * 1000L }
+        pendingPlayRequest?.let {
+            pendingPlayRequest = it.copy(subtitleDelayMs = delayMs)
+            return
+        }
+        if (!playbackReady) {
+            pendingSubDelayMs = delayMs
+        } else {
+            pendingSubDelayMs = null
+            runCatching { mediaPlayer.setSpuDelay(delayMs * 1000L) }
+        }
     }
 
     fun setAudioDelayMs(delayMs: Long) {
         if (released.get()) return
-        runCatching { mediaPlayer.audioDelay = delayMs * 1000L }
+        runCatching { mediaPlayer.setAudioDelay(delayMs * 1000L) }
     }
 
     fun getVideoMetadata(): Triple<Int, Int, Double?> {

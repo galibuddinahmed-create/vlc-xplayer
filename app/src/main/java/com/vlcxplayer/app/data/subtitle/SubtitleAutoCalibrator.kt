@@ -5,9 +5,13 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
+import kotlin.coroutines.coroutineContext
 import kotlin.math.abs
 import kotlin.math.sqrt
 
@@ -25,13 +29,14 @@ data class CalibrationResult(
  *    and rescales cue timestamps to eliminate progressive drift.
  * 2. Audio Speech-Activity (VAD) Cross-Correlation: Decodes a lightweight 100ms RMS audio envelope
  *    directly from the video's audio track via MediaExtractor + MediaCodec and cross-correlates
- *    against the parsed SRT dialogue intervals across [-25s .. +25s] to lock in exact timing.
+ *    against parsed subtitle dialogue onsets across [-25s .. +25s] to lock in exact timing.
  * 3. Instant 1-Tap Hear-and-Sync: Aligns exact delay from any cue tapped while listening.
  */
 object SubtitleAutoCalibrator {
 
     private const val BIN_MS = 100L // 100ms time grid
     private const val ANALYSIS_WINDOW_MS = 180_000L // 3-minute analysis segment
+    private const val ONSET_MS = 600L
     private const val MAX_LAG_BINS = 250 // +/- 25.0 seconds
 
     suspend fun autoCalibrate(
@@ -42,129 +47,113 @@ object SubtitleAutoCalibrator {
         subtitleFpsHint: Double?,
         currentPositionMs: Long,
         durationMs: Long,
+        playingAudioOrdinal: Int? = null,
         onProgress: (String) -> Unit = {}
     ): CalibrationResult = withContext(Dispatchers.Default) {
         val rawCues = SrtParser.parse(srtFile)
-        if (rawCues.size < 5) {
+        val dialogue = rawCues.filter { it.text.isNotBlank() }
+        if (dialogue.size < 5) {
             return@withContext CalibrationResult(
-                offsetMs = 0L,
-                fpsScale = 1.0,
-                confidencePercent = 0,
-                summary = "Not enough subtitle cues to auto-calibrate.",
-                calibratedFile = null
+                0L, 1.0, 0, "Not enough readable dialogue cues to auto-calibrate.", null
             )
         }
 
-        // Layer 1: FPS drift detection
-        var fpsScale = 1.0
-        var fpsNote = ""
-        if (videoFps != null && subtitleFpsHint != null && videoFps in 15.0..65.0 && subtitleFpsHint in 15.0..65.0) {
-            if (needsScaling(videoFps, subtitleFpsHint)) {
-                fpsScale = subtitleFpsHint / videoFps
-                fpsNote = "FPS scaled (${String.format("%.3f", subtitleFpsHint)} -> ${String.format("%.3f", videoFps)})"
+        val requestedScale = if (videoFps != null && subtitleFpsHint != null &&
+            needsScaling(videoFps, subtitleFpsHint)) {
+            normalizedFps(subtitleFpsHint) / normalizedFps(videoFps)
+        } else 1.0
+        // Do not change source format or bake a partially readable SRT.
+        val rewriteCues = if (requestedScale != 1.0 && SrtParser.canRewriteAsSrt(srtFile)) {
+            runCatching { SrtParser.parseForRewrite(srtFile) }.getOrNull()
+        } else null
+        val fpsScale = if (rewriteCues != null) requestedScale else 1.0
+        val fpsNote = if (fpsScale != 1.0) {
+            String.format(Locale.ROOT, "FPS scaled (%.3f → %.3f)", subtitleFpsHint, videoFps)
+        } else ""
+        val skippedFps = if (requestedScale != 1.0 && rewriteCues == null)
+            " FPS adjustment skipped to preserve the original subtitle format." else ""
+
+        fun writeScaled(offsetMs: Long): File? {
+            val cues = rewriteCues ?: return null
+            val dest = runCatching { File.createTempFile("synced_", ".srt", srtFile.parentFile) }.getOrNull()
+                ?: return null
+            try {
+                return SrtParser.writeCalibratedSrt(cues, offsetMs, fpsScale, dest)
+            } catch (_: Exception) {
+                // Do not switch to an empty file. A runtime offset alone would not be valid
+                // when it was estimated on the scaled cue timeline.
+                dest.delete()
+                return null
             }
         }
 
-        val scaledCues = if (abs(fpsScale - 1.0) > 0.0005) {
-            rawCues.map {
-                it.copy(
-                    startMs = (it.startMs * fpsScale).toLong(),
-                    endMs = (it.endMs * fpsScale).toLong()
-                )
-            }
-        } else {
-            rawCues
+        fun noAudio(reason: String): CalibrationResult {
+            val out = writeScaled(0L)
+            return if (out == null) CalibrationResult(
+                0L, 1.0, 0, reason + skippedFps, null
+            ) else CalibrationResult(
+                0L, fpsScale, 0, "$fpsNote using the available rate hint. $reason", out
+            )
         }
 
-        // Pick an analysis window that actually contains subtitle dialogue
-        val firstCueMs = scaledCues.first().startMs
-        val preferredStart = when {
-            currentPositionMs > 15_000L && scaledCues.any { it.startMs in currentPositionMs..(currentPositionMs + 60_000L) } ->
-                (currentPositionMs - 20_000L).coerceAtLeast(0L)
-            else -> (firstCueMs - 10_000L).coerceAtLeast(0L)
-        }
-        val windowStartMs = if (durationMs > 0L) {
-            preferredStart.coerceAtMost((durationMs - 60_000L).coerceAtLeast(0L))
-        } else {
-            preferredStart
-        }
+        val scaledDialogue = if (fpsScale != 1.0) dialogue.map {
+            it.copy(startMs = (it.startMs * fpsScale).toLong(), endMs = (it.endMs * fpsScale).toLong())
+        } else dialogue
 
         val isNetworkStream = videoUri.scheme.equals("http", true) ||
-            videoUri.scheme.equals("https", true) ||
-            videoUri.scheme.equals("rtsp", true)
+            videoUri.scheme.equals("https", true) || videoUri.scheme.equals("rtsp", true)
+        if (isNetworkStream) return@withContext noAudio(
+            "Live audio analysis is unavailable for streams. Use Hear & Sync."
+        )
 
-        if (isNetworkStream) {
-            val outFile = if (abs(fpsScale - 1.0) > 0.0005) {
-                val dest = File(srtFile.parentFile, srtFile.nameWithoutExtension + "_fps.srt")
-                SrtParser.writeCalibratedSrt(rawCues, 0L, fpsScale, dest)
-            } else null
+        val windowStartMs = chooseWindowStart(scaledDialogue, currentPositionMs, durationMs)
+        val windowDurationMs = if (durationMs > 0L) minOf(ANALYSIS_WINDOW_MS, durationMs - windowStartMs) else ANALYSIS_WINDOW_MS
+        if (windowDurationMs < 10_000L) return@withContext noAudio(
+            "Not enough audio to estimate an offset. Use Hear & Sync."
+        )
 
-            return@withContext CalibrationResult(
-                offsetMs = 0L,
-                fpsScale = fpsScale,
-                confidencePercent = if (outFile != null) 75 else 0,
-                summary = if (outFile != null) "$fpsNote applied. Use Hear & Tap for live streams."
-                else "Audio scan works on local files; use 1-Tap Hear & Sync for network streams.",
-                calibratedFile = outFile
-            )
-        }
-
-        // Layer 2: Audio VAD extraction & cross-correlation
-        onProgress("Decoding audio speech envelope...")
-        val numBins = (ANALYSIS_WINDOW_MS / BIN_MS).toInt()
+        onProgress("Analyzing speech starts on the playing audio track…")
         val audioActivity = extractAudioSpeechEnvelope(
-            context = context,
-            uri = videoUri,
-            startMs = windowStartMs,
-            durationMs = ANALYSIS_WINDOW_MS,
-            numBins = numBins
+            context, videoUri, windowStartMs, windowDurationMs,
+            numBins = ((windowDurationMs + BIN_MS - 1) / BIN_MS).toInt(),
+            playingAudioOrdinal = playingAudioOrdinal
+        )
+        if (audioActivity == null || audioActivity.all { it == 0f }) return@withContext noAudio(
+            "Could not analyze the playing audio track. Use Hear & Sync."
         )
 
-        if (audioActivity == null || audioActivity.all { it == 0f }) {
-            val outFile = if (abs(fpsScale - 1.0) > 0.0005) {
-                val dest = File(srtFile.parentFile, srtFile.nameWithoutExtension + "_calibrated.srt")
-                SrtParser.writeCalibratedSrt(rawCues, 0L, fpsScale, dest)
-            } else null
-            return@withContext CalibrationResult(
-                offsetMs = 0L,
-                fpsScale = fpsScale,
-                confidencePercent = if (outFile != null) 65 else 0,
-                summary = if (outFile != null) "$fpsNote applied (audio codec unsupported by MediaCodec)."
-                else "Audio track uses a VLC-only codec (e.g., DTS/AC3). Use 1-Tap Hear & Sync below.",
-                calibratedFile = outFile
-            )
-        }
+        onProgress("Matching subtitle and speech starts…")
+        val subtitleActivity = buildSubtitleActivityVector(scaledDialogue, windowStartMs, audioActivity.size)
+        val (bestLagBins, confidence) = findBestLag(speechOnsets(audioActivity), subtitleActivity)
+        if (confidence == 0) return@withContext noAudio("Inconclusive audio match; no audio offset applied.")
 
-        onProgress("Cross-correlating dialogue timing...")
-        val subtitleActivity = buildSubtitleActivityVector(scaledCues, windowStartMs, numBins)
-        val (bestLagBins, confidence) = findBestLag(audioActivity, subtitleActivity)
-        if (confidence == 0) return@withContext CalibrationResult(
-            0L, 1.0, 0, "Inconclusive audio match. Current timing kept.", null
+        val offset = bestLagBins * BIN_MS
+        val file = writeScaled(offset)
+        if (rewriteCues != null && file == null) return@withContext CalibrationResult(
+            0L, 1.0, 0, "Adjusted subtitle could not be saved. Current timing kept.", null
         )
-        val bestOffsetMs = bestLagBins * BIN_MS
-
-        // Only write a baked SRT file if FPS scaling was needed; otherwise return offset for instant spuDelay or baking
-        val calibratedFile = if (abs(fpsScale - 1.0) > 0.0005 || abs(bestOffsetMs) >= 100L) {
-            val dest = File.createTempFile("synced_", ".srt", srtFile.parentFile)
-            SrtParser.writeCalibratedSrt(rawCues, bestOffsetMs, fpsScale, dest)
-        } else {
-            null
-        }
-
-        val sign = if (bestOffsetMs >= 0) "+" else ""
-        val secStr = String.format("%s%.1fs", sign, bestOffsetMs / 1000.0)
+        val seconds = String.format(Locale.ROOT, "%+.1fs", offset / 1000.0)
         val summary = buildString {
-            append("Auto-calibrated: $secStr ($confidence% match)")
+            append("Auto-calibrated: $seconds ($confidence% match)")
             if (fpsNote.isNotBlank()) append(" • $fpsNote")
+            append(skippedFps)
         }
+        CalibrationResult(offset, fpsScale, confidence, summary, file)
+    }
 
-        CalibrationResult(
-            offsetMs = bestOffsetMs,
-            fpsScale = fpsScale,
-            confidencePercent = confidence,
-            summary = summary,
-            calibratedFile = calibratedFile
-        )
+    // Prefer the scene around playback when it has enough dialogue. Otherwise favor the
+    // first reasonably dense minute rather than anchoring on an isolated opening credit.
+    internal fun chooseWindowStart(cues: List<SubtitleCue>, positionMs: Long, durationMs: Long): Long {
+        val candidate = (positionMs - 20_000L).coerceAtLeast(0L)
+        val preferred = if (cues.count { it.startMs >= candidate && it.startMs - candidate < 60_000L } >= 5) {
+            candidate
+        } else {
+            val starts = cues.map { it.startMs }.sorted()
+            val dense = (0..starts.size - 5).firstOrNull { i -> starts[i + 4] - starts[i] < 60_000L }
+            ((dense?.let { starts[it] } ?: starts.firstOrNull() ?: 0L) - 15_000L).coerceAtLeast(0L)
+        }
+        return if (durationMs > 0L) preferred.coerceAtMost((durationMs - 60_000L).coerceAtLeast(0L))
+            else preferred
     }
 
     /**
@@ -174,31 +163,59 @@ object SubtitleAutoCalibrator {
         return currentVideoPositionMs - spokenCue.startMs
     }
 
-    private fun buildSubtitleActivityVector(
-        cues: List<SubtitleCue>,
-        windowStartMs: Long,
-        numBins: Int
+    internal fun buildSubtitleActivityVector(
+        cues: List<SubtitleCue>, windowStartMs: Long, numBins: Int
     ): FloatArray {
-        val vec = FloatArray(numBins)
+        val vector = FloatArray(numBins)
+        if (numBins == 0) return vector
         val windowEndMs = windowStartMs + numBins * BIN_MS
         for (cue in cues) {
-            if (cue.endMs < windowStartMs || cue.startMs > windowEndMs) continue
-            val sBin = ((cue.startMs - windowStartMs) / BIN_MS).toInt().coerceIn(0, numBins - 1)
-            val eBin = ((cue.endMs - windowStartMs) / BIN_MS).toInt().coerceIn(0, numBins - 1)
-            for (b in sBin..eBin) {
-                vec[b] = 1f
+            if (cue.startMs !in windowStartMs until windowEndMs) continue
+            val start = ((cue.startMs - windowStartMs) / BIN_MS).toInt()
+            val end = minOf(cue.endMs, cue.startMs + ONSET_MS, windowEndMs)
+            for (bin in start..((end - 1 - windowStartMs) / BIN_MS).toInt()) {
+                // Highest weight at subtitle onset: extended on-screen time is not speech.
+                val weight = 1f - (bin - start).toFloat() / (ONSET_MS / BIN_MS + 1)
+                vector[bin] = maxOf(vector[bin], weight)
             }
         }
-        return vec
+        return vector
+    }
+
+    internal fun speechOnsets(envelope: FloatArray): FloatArray = FloatArray(envelope.size) { i ->
+        // Suppress steady speech/background sounds while keeping first audible energy.
+        val preceding = (maxOf(0, i - 2) until i).maxOfOrNull { envelope[it] } ?: 0f
+        (envelope[i] - preceding).coerceAtLeast(0f)
+    }
+
+    // Use each rate's nearest standard representation for real conversions, but don't
+    // manufacture drift from a rounded hint when the two rates are in the same NTSC family.
+    private val rateFamilies = listOf(24.0, 30.0, 60.0)
+    private const val FPS_TOLERANCE = 0.003
+    private fun normalizedFps(fps: Double): Double {
+        for (whole in rateFamilies) {
+            val fractional = whole * 1000 / 1001
+            if (abs(fps - whole) <= FPS_TOLERANCE) return whole
+            if (abs(fps - fractional) <= FPS_TOLERANCE) return fractional
+        }
+        if (abs(fps - 25.0) <= FPS_TOLERANCE) return 25.0
+        if (abs(fps - 50.0) <= FPS_TOLERANCE) return 50.0
+        return fps
+    }
+
+    internal fun needsScaling(video: Double, subtitle: Double): Boolean {
+        if (video !in 15.0..65.0 || subtitle !in 15.0..65.0) return false
+        val v = normalizedFps(video)
+        val s = normalizedFps(subtitle)
+        return rateFamilies.none { whole ->
+            val fractional = whole * 1000 / 1001
+            (v == whole || v == fractional) && (s == whole || s == fractional)
+        } && abs(s / v - 1.0) > 0.0005
     }
 
     /**
-     * Normalized cross-correlation across lags in [-MAX_LAG_BINS .. +MAX_LAG_BINS].
-     * Positive lag means subtitles need to shift LATER (+ms) to align with audio.
+     * Normalized cross-correlation across lags. Positive means subtitles should move later.
      */
-    internal fun needsScaling(video: Double, subtitle: Double): Boolean =
-        video in 15.0..65.0 && subtitle in 15.0..65.0 && abs(subtitle / video - 1.0) > 0.0005
-
     internal fun findBestLag(audio: FloatArray, sub: FloatArray): Pair<Int, Int> {
         val n = minOf(audio.size, sub.size)
         if (n < 100) return 0 to 0
@@ -242,30 +259,25 @@ object SubtitleAutoCalibrator {
      * Extracts a lightweight 100ms speech-activity envelope directly from the video's audio track
      * using Android's MediaExtractor + MediaCodec.
      */
-    private fun extractAudioSpeechEnvelope(
+    private suspend fun extractAudioSpeechEnvelope(
         context: Context,
         uri: Uri,
         startMs: Long,
         durationMs: Long,
-        numBins: Int
+        numBins: Int,
+        playingAudioOrdinal: Int?
     ): FloatArray? {
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
         return try {
             extractor.setDataSource(context, uri, null)
-            var audioTrackIndex = -1
-            var audioFormat: MediaFormat? = null
-
-            for (i in 0 until extractor.trackCount) {
-                val fmt = extractor.getTrackFormat(i)
-                val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
-                if (mime.startsWith("audio/")) {
-                    audioTrackIndex = i
-                    audioFormat = fmt
-                    break
-                }
+            val audioTracks = (0 until extractor.trackCount).mapNotNull { index ->
+                val format = extractor.getTrackFormat(index)
+                if (format.getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true) index to format else null
             }
-            if (audioTrackIndex < 0 || audioFormat == null) return null
+            val selected = if (playingAudioOrdinal != null) audioTracks.getOrNull(playingAudioOrdinal)
+                else audioTracks.singleOrNull()
+            val (audioTrackIndex, audioFormat) = selected ?: return null
 
             val mime = audioFormat.getString(MediaFormat.KEY_MIME) ?: return null
             extractor.selectTrack(audioTrackIndex)
@@ -284,6 +296,7 @@ object SubtitleAutoCalibrator {
             var iterations = 0
 
             while (!outputDone && iterations < 40_000) {
+                if (iterations % 64 == 0) coroutineContext.ensureActive()
                 iterations++
                 if (!inputDone) {
                     val inIdx = codec.dequeueInputBuffer(5_000)
@@ -307,10 +320,10 @@ object SubtitleAutoCalibrator {
                     if (outBuf != null && info.size > 0) {
                         val relMs = (info.presentationTimeUs / 1000L) - startMs
                         val bin = (relMs / BIN_MS).toInt()
-                        if (bin in 0 until numBins) {
+                        if (relMs >= 0 && bin in 0 until numBins) {
                             outBuf.position(info.offset)
                             outBuf.limit(info.offset + info.size)
-                            // 16-bit PCM RMS sample estimate (stride 4 bytes for speed)
+                            // Read every channel. A fixed stride can miss a center dialogue channel.
                             var sumSq = 0.0
                             var samples = 0
                             while (outBuf.remaining() >= 2) {
@@ -319,9 +332,6 @@ object SubtitleAutoCalibrator {
                                 val sample = ((hi shl 8) or lo).toShort().toDouble() / 32768.0
                                 sumSq += sample * sample
                                 samples++
-                                if (outBuf.remaining() >= 6) {
-                                    outBuf.position(outBuf.position() + 4)
-                                }
                             }
                             if (samples > 0) {
                                 binEnergy[bin] += sqrt(sumSq / samples)
@@ -337,24 +347,28 @@ object SubtitleAutoCalibrator {
             }
 
             // Convert raw RMS into adaptive speech-activity score (suppressing constant ambient noise)
-            val rms = FloatArray(numBins) { i ->
+            val lastBin = binCounts.indexOfLast { it > 0 }
+            if (lastBin < 99) return null
+            val rms = FloatArray(lastBin + 1) { i ->
                 if (binCounts[i] > 0) (binEnergy[i] / binCounts[i]).toFloat() else 0f
             }
-            val sortedNonZero = rms.filter { it > 0.001f }.sorted()
-            if (sortedNonZero.isEmpty()) return null
-
-            val noiseFloor = sortedNonZero[(sortedNonZero.size * 0.25).toInt()]
-            val speechPeak = sortedNonZero[(sortedNonZero.size * 0.85).toInt()].coerceAtLeast(noiseFloor + 0.01f)
+            val sortedMeasured = rms.indices.filter { binCounts[it] > 0 }.map { rms[it] }.sorted()
+            if (sortedMeasured.isEmpty() || sortedMeasured.last() <= 0.001f) return null
+            val sortedAudible = sortedMeasured.filter { it > 0.001f }
+            val noiseFloor = sortedMeasured[(sortedMeasured.size * 0.25).toInt()]
+            val speechPeak = sortedAudible[(sortedAudible.size * 0.85).toInt()].coerceAtLeast(noiseFloor + 0.01f)
             val threshold = noiseFloor + (speechPeak - noiseFloor) * 0.28f
 
-            FloatArray(numBins) { i ->
+            FloatArray(rms.size) { i ->
                 if (rms[i] > threshold) {
                     ((rms[i] - threshold) / (speechPeak - threshold)).coerceIn(0.2f, 1.0f)
                 } else {
                     0f
                 }
             }
-        } catch (_: Throwable) {
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
             null
         } finally {
             runCatching { codec?.stop() }
