@@ -86,6 +86,7 @@ class UserPreferences(private val context: Context) {
         context.dataStore.edit {
             it[Keys.VAULT_PIN_SALT] = salt
             it[Keys.VAULT_PIN_HASH] = pinHash
+            check(it[Keys.VAULT_WRAPPED_KEY].isNullOrBlank())
             it[Keys.VAULT_WRAPPED_KEY] = wrappedMasterKey
         }
     }
