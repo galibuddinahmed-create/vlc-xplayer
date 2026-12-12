@@ -98,7 +98,7 @@ object LocalSubtitleMatcher {
         videoKey: String
     ): File? = withContext(Dispatchers.IO) {
         runCatching {
-            val bytes = context.contentResolver.openInputStream(candidate.uri)?.use { it.readBytes() }
+            val bytes = context.contentResolver.openInputStream(candidate.uri)?.use { SrtParser.readSubtitle(it) }
                 ?: return@runCatching null
             if (bytes.isEmpty()) return@runCatching null
 
@@ -109,6 +109,7 @@ object LocalSubtitleMatcher {
 
             if (ext == "srt" || ext == "vtt") {
                 val utf8 = SrtParser.decodeBytesToUtf8(bytes)
+                if (SrtParser.parseText(utf8).isEmpty()) return@runCatching null
                 outFile.writeText(utf8, StandardCharsets.UTF_8)
             } else {
                 outFile.writeBytes(bytes)
@@ -158,13 +159,14 @@ object LocalSubtitleMatcher {
 
         // 3. Parsed Movie / TV Show semantic match
         val vParsed = MediaFilenameParser.parse(videoFilename)
-        val sParsed = MediaFilenameParser.parse(subFilename)
+        val sParsed = MediaFilenameParser.parse("$subStemStripped.$ext")
 
+        if (sParsed.isSeries && !vParsed.isSeries) return 0 to ""
         if (vParsed.isSeries) {
             if (sParsed.isSeries) {
                 if (vParsed.season == sParsed.season && vParsed.episode == sParsed.episode) {
                     val titleSim = tokenJaccard(vParsed.cleanTitle, sParsed.cleanTitle)
-                    if (titleSim >= 0.5 || sameOrChildFolder) {
+                    if (titleSim >= 0.5) {
                         score += 95
                         reasons.add("S${vParsed.season}E${vParsed.episode} Match")
                     }
@@ -186,9 +188,8 @@ object LocalSubtitleMatcher {
             if (vParsed.year != null && sParsed.year != null) {
                 if (vParsed.year == sParsed.year) {
                     score += 20
-                } else if (score < 120) {
-                    // Different movie year penalty
-                    score -= 40
+                } else {
+                    return 0 to ""
                 }
             }
         }
@@ -349,7 +350,7 @@ object LocalSubtitleMatcher {
 
     private fun stripTrailingLangTags(stem: String): String {
         return stem.replace(
-            Regex("""(?i)[._\-\s]+(en|eng|english|es|spa|spanish|fr|fre|fra|french|de|ger|deu|german|ar|ara|arabic|pt|por|it|ita|ru|rus|ja|jpn|ko|kor|zh|chi|hi|hin|tr|tur|nl|dut|pl|pol|id|ind|sdh|cc|forced|default)+$"""),
+            Regex("""(?i)(?:[._\-\s]+(?:en|eng|english|es|spa|spanish|fr|fre|fra|french|de|ger|deu|german|ar|ara|arabic|pt|por|it|ita|ru|rus|ja|jpn|ko|kor|zh|chi|hi|hin|tr|tur|nl|dut|pl|pol|id|ind|sdh|cc|forced|default))+$"""),
             ""
         ).trim()
     }
@@ -386,7 +387,7 @@ object LocalSubtitleMatcher {
 
     private fun tokenize(s: String): Set<String> =
         s.lowercase()
-            .replace(Regex("[^a-z0-9\\s]"), " ")
+            .replace(Regex("[^\\p{L}\\p{N}\\s]"), " ")
             .split(Regex("\\s+"))
             .filter { it.length >= 2 && it !in setOf("the", "and", "of", "in", "to", "for") }
             .toSet()

@@ -152,7 +152,7 @@ class OnlineSubtitleRepository(private val context: Context) {
                 if (!response.isSuccessful) {
                     error("Subtitle download failed (HTTP ${response.code})")
                 }
-                response.body?.bytes() ?: error("Empty subtitle response")
+                response.body?.byteStream()?.use { SrtParser.readSubtitle(it) } ?: error("Empty subtitle response")
             }
 
             val rawSrtBytes = extractSrtBytesIfArchived(bytes, candidate.isZipArchive || finalUrl.endsWith(".zip", true))
@@ -493,7 +493,7 @@ class OnlineSubtitleRepository(private val context: Context) {
                         if (!entry.isDirectory) {
                             val name = entry.name.lowercase()
                             if (name.endsWith(".srt") || name.endsWith(".vtt") || name.endsWith(".ass")) {
-                                val content = zis.readBytes()
+                                val content = SrtParser.readSubtitle(zis)
                                 if (bestEntryBytes == null || name.endsWith(".srt")) {
                                     bestEntryBytes = content
                                     if (name.endsWith(".srt")) break
@@ -509,7 +509,7 @@ class OnlineSubtitleRepository(private val context: Context) {
 
         if (bytes.size >= 2 && bytes[0] == 0x1F.toByte() && bytes[1] == 0x8B.toByte()) {
             return runCatching {
-                GZIPInputStream(ByteArrayInputStream(bytes)).use { it.readBytes() }
+                GZIPInputStream(ByteArrayInputStream(bytes)).use { SrtParser.readSubtitle(it) }
             }.getOrDefault(bytes)
         }
         return bytes

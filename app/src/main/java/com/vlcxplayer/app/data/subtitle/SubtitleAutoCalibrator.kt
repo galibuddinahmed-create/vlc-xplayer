@@ -142,7 +142,7 @@ object SubtitleAutoCalibrator {
 
         // Only write a baked SRT file if FPS scaling was needed; otherwise return offset for instant spuDelay or baking
         val calibratedFile = if (abs(fpsScale - 1.0) > 0.0005 || abs(bestOffsetMs) >= 100L) {
-            val dest = File(srtFile.parentFile, srtFile.nameWithoutExtension.removeSuffix("_synced") + "_synced.srt")
+            val dest = File.createTempFile("synced_", ".srt", srtFile.parentFile)
             SrtParser.writeCalibratedSrt(rawCues, bestOffsetMs, fpsScale, dest)
         } else {
             null

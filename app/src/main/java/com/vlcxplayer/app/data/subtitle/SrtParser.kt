@@ -15,14 +15,24 @@ object SrtParser {
 
     // All patterns precompiled & Android ICU-safe (all literal braces escaped)
     private val timeRangeRegex = Regex(
-        """(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})"""
+        """^\s*(?:(\d{1,3}):)?([0-5]\d):([0-5]\d)[,.](\d{1,3})\s*-->\s*(?:(\d{1,3}):)?([0-5]\d):([0-5]\d)[,.](\d{1,3})(?=\s|$)"""
     )
-    private val shortVttRegex = Regex(
-        """(\d{2}):(\d{2})\.(\d{1,3})\s*-->\s*(\d{2}):(\d{2})\.(\d{1,3})"""
-    )
-    private val blockSplitRegex = Regex("""\n{2,}""")
+    private val blockSplitRegex = Regex("""\n(?:[ \t]*\n)+""")
     private val htmlTagRegex = Regex("""<[^>]+>""")
     private val assOverrideTagRegex = Regex("""\{\\[^\}]+\}""")
+
+    // Bound downloads and decompressed entries before decoding into strings.
+    internal fun readSubtitle(input: java.io.InputStream, limit: Int = 8 * 1024 * 1024): ByteArray {
+        val output = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        while (true) {
+            val count = input.read(buffer)
+            if (count < 0) break
+            require(count <= limit - output.size()) { "Subtitle is too large" }
+            output.write(buffer, 0, count)
+        }
+        return output.toByteArray()
+    }
 
     fun decodeBytesToUtf8(bytes: ByteArray): String {
         if (bytes.isEmpty()) return ""
@@ -79,13 +89,6 @@ object SrtParser {
                     timeLineIndex = i
                     break
                 }
-                val mv = shortVttRegex.find(lines[i])
-                if (mv != null) {
-                    startMs = toMillis("0", mv.groupValues[1], mv.groupValues[2], mv.groupValues[3])
-                    endMs = toMillis("0", mv.groupValues[4], mv.groupValues[5], mv.groupValues[6])
-                    timeLineIndex = i
-                    break
-                }
             }
 
             if (timeLineIndex >= 0 && startMs >= 0 && endMs > startMs) {
@@ -113,11 +116,13 @@ object SrtParser {
         var outIdx = 1
         for (cue in cues) {
             val newStart = (cue.startMs * fpsScale + offsetMs).toLong().coerceAtLeast(0L)
-            val newEnd = (cue.endMs * fpsScale + offsetMs).toLong().coerceAtLeast(newStart + 250L)
+            val newEnd = (cue.endMs * fpsScale + offsetMs).toLong()
+            if (newEnd <= newStart) continue
             sb.append(outIdx++).append('\n')
             sb.append(formatSrtTime(newStart)).append(" --> ").append(formatSrtTime(newEnd)).append('\n')
             sb.append(cue.text).append("\n\n")
         }
+        require(outIdx > 1) { "No subtitles remain after timing adjustment" }
         outputFile.writeText(sb.toString(), StandardCharsets.UTF_8)
         return outputFile
     }
@@ -128,7 +133,7 @@ object SrtParser {
         val minutes = (safe % 3_600_000L) / 60_000L
         val seconds = (safe % 60_000L) / 1_000L
         val millis = safe % 1_000L
-        return String.format("%02d:%02d:%02d,%03d", hours, minutes, seconds, millis)
+        return String.format(java.util.Locale.ROOT, "%02d:%02d:%02d,%03d", hours, minutes, seconds, millis)
     }
 
     private fun toMillis(h: String, m: String, s: String, msStr: String): Long {

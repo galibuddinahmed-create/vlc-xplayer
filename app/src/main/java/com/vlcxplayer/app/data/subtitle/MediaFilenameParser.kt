@@ -35,7 +35,7 @@ object MediaFilenameParser {
     )
 
     fun parse(filename: String): ParsedMediaQuery {
-        val noExt = filename.substringBeforeLast('.')
+        val noExt = filename.substringBeforeLast('.').replace('_', ' ')
         val strippedBrackets = noExt
             .replace(leadingBracketRegex, "")
             .replace(anyBracketRegex, " ")
