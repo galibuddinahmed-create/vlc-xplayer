@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -14,8 +15,11 @@ interface PlaybackStateDao {
     @Query("SELECT * FROM playback_states WHERE uriString = :uriString LIMIT 1")
     suspend fun getState(uriString: String): PlaybackStateEntity?
 
-    @Query("SELECT * FROM playback_states ORDER BY lastPlayedAt DESC LIMIT 15")
+    @Query("SELECT * FROM playback_states WHERE completed = 1 OR hasPlayed = 1 OR positionMs > 0 ORDER BY lastPlayedAt DESC, uriString ASC LIMIT 15")
     fun observeRecentlyWatched(): Flow<List<PlaybackStateEntity>>
+
+    @Query("SELECT * FROM playback_states WHERE completed = 0 AND positionMs > 0 AND positionMs < durationMs ORDER BY lastPlayedAt DESC, uriString ASC LIMIT 15")
+    fun observeResumable(): Flow<List<PlaybackStateEntity>>
 
     @Query("DELETE FROM playback_states WHERE uriString = :uriString")
     suspend fun deleteState(uriString: String)
@@ -31,4 +35,10 @@ interface PlaybackStateDao {
 
     @Query("DELETE FROM stream_history WHERE url = :url")
     suspend fun deleteStream(url: String)
+
+    @Transaction
+    suspend fun forgetStream(url: String) {
+        deleteStream(url)
+        deleteState(url)
+    }
 }

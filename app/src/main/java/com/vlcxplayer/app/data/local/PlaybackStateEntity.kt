@@ -1,5 +1,6 @@
 package com.vlcxplayer.app.data.local
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 
@@ -14,7 +15,11 @@ data class PlaybackStateEntity(
     val subtitleDelayMs: Long = 0L,
     val audioDelayMs: Long = 0L,
     val playbackSpeed: Float = 1.0f,
-    val lastPlayedAt: Long = System.currentTimeMillis()
+    val lastPlayedAt: Long = System.currentTimeMillis(),
+    @ColumnInfo(defaultValue = "0")
+    val completed: Boolean = false,
+    @ColumnInfo(defaultValue = "0")
+    val hasPlayed: Boolean = false
 )
 
 @Entity(tableName = "stream_history")

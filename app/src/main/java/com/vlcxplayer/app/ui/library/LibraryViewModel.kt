@@ -18,10 +18,14 @@ import com.vlcxplayer.app.data.media.MediaStoreRepository
 import com.vlcxplayer.app.data.media.VideoFolder
 import com.vlcxplayer.app.data.media.VideoItem
 import com.vlcxplayer.app.data.media.VideoRowUiModel
+import com.vlcxplayer.app.data.vault.SharedEncryptOutcome
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -34,12 +38,18 @@ import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.UUID
 
 sealed interface LibraryOneShotEvent {
-    data class RequestOsDelete(val uris: List<Uri>, val reasonAfterVault: Boolean = false) : LibraryOneShotEvent
+    data class RequestOsDelete(val uris: List<Uri>) : LibraryOneShotEvent
     data class ShareVideos(val uris: List<Uri>) : LibraryOneShotEvent
     data class PlayVaultVideo(val streamUrl: String, val title: String) : LibraryOneShotEvent
 }
+
+@Immutable
+data class VaultImportNotice(val id: String, val message: String)
 
 @Immutable
 data class LibraryUiState(
@@ -52,6 +62,7 @@ data class LibraryUiState(
     val searchQuery: String = "",
     val isSearchActive: Boolean = false,
     val recentlyWatched: List<PlaybackStateEntity> = emptyList(),
+    val continueWatching: PlaybackStateEntity? = null,
     val streamHistory: List<StreamHistoryEntity> = emptyList(),
     val settings: AppSettings = AppSettings(),
     val autoRefreshBanner: String? = null,
@@ -60,7 +71,8 @@ data class LibraryUiState(
     val selectedVaultIds: Set<String> = emptySet(),
     val isVaultUnlocked: Boolean = false,
     val vaultBusyMessage: String? = null,
-    val showPinSetupModal: Boolean = false
+    val showPinSetupModal: Boolean = false,
+    val importNotice: VaultImportNotice? = null
 )
 
 @OptIn(FlowPreview::class)
@@ -84,23 +96,29 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
 
     fun manageBackups(folder: Uri?, code: String?, recover: Boolean) {
         if (!vaultRepo.isUnlocked() || backups.progress.value != null) return
-        viewModelScope.launch { vaultRepo.manageBackups(folder, code, recover) }
+        viewModelScope.launch { vaultRepo.manageBackups(folder, code, recover, trashedIds = removed.value) }
     }
 
     private fun updateTrash(ids: Set<String>) {
-        if (!vaultRepo.isUnlocked()) return
         bin.edit().putStringSet("ids", ids).apply()
         removed.value = ids
         selectedVaultIds.value = emptySet()
     }
 
-    fun undoRemoval(item: VaultVideoEntity) = updateTrash(removed.value - item.id)
+    fun undoRemoval(item: VaultVideoEntity) {
+        if (vaultRepo.isUnlocked()) updateTrash(removed.value - item.id)
+    }
 
     fun eraseRemoved(item: VaultVideoEntity) {
         if (item.id !in removed.value || !vaultRepo.isUnlocked()) return
         viewModelScope.launch {
-            vaultRepo.deleteVaultItemsPermanently(listOf(item))
-            if (vaultDao.getById(item.id) == null) undoRemoval(item)
+            val outcome = vaultRepo.deleteVaultItemsPermanently(listOf(item))
+            if (outcome.erasedIds.isNotEmpty()) updateTrash(removed.value - outcome.erasedIds.toSet())
+            backups.message.value = if (outcome.failedCount > 0) {
+                "Could not erase the local copy. Retry from Vault trash."
+            } else {
+                "Local Vault copy erased. Backups kept."
+            }
         }
     }
 
@@ -118,14 +136,26 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     private val isVaultUnlocked = vaultRepo.unlockState
     private val vaultBusyMessage = MutableStateFlow<String?>(null)
     private val showPinSetupModal = MutableStateFlow(false)
-    private var pendingVideosToEncryptAfterPin: List<VideoItem>? = null
-    private var pendingSharedUrisAfterPin: Pair<List<Uri>, String?>? = null
+    private data class VaultImportBatch(val uris: List<Uri>, val mime: String?)
+    private val imports = VaultImportQueue<VaultImportBatch>()
+    private var importJob: Job? = null
+    private val vaultOperation = Mutex()
+    private val noticePrefs = application.getSharedPreferences("vault_import_notices", 0)
+    private val importNotices = MutableStateFlow(
+        noticePrefs.getString("records", null).orEmpty().lineSequence().mapNotNull { record ->
+            val id = record.substringBefore('|')
+            val message = record.substringAfter('|', "")
+            if (id.isNotBlank() && message.isNotBlank()) VaultImportNotice(id, message) else null
+        }.toList()
+    )
 
     private val _events = MutableSharedFlow<LibraryOneShotEvent>(extraBufferCapacity = 4)
     val events: SharedFlow<LibraryOneShotEvent> = _events.asSharedFlow()
 
     private var observerStarted = false
     private var bannerJob: Job? = null
+    private var refreshJob: Job? = null
+    private var libraryAccess = true
 
     val uiState: StateFlow<LibraryUiState> = combine(
         combine(rawVideos, isInitialLoading, isRefreshing, selectedFolderId, activeTab) { vids, initLoad, refreshing, folderId, tab ->
@@ -134,13 +164,15 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         combine(searchQuery, isSearchActive, autoRefreshBanner, selectedVideoIds) { q, open, banner, selIds ->
             Quad(q, open, banner, selIds)
         },
-        combine(dao.observeAllStates(), dao.observeRecentlyWatched(), dao.observeStreams(), prefs.settings) { statesList, recent, streams, settings ->
-            Quad(statesList, recent, streams, settings)
+        combine(dao.observeAllStates(), dao.observeRecentlyWatched(), dao.observeStreams(), prefs.settings, dao.observeResumable()) {
+                statesList, recent, streams, settings, resumable ->
+            Quint(statesList, recent, streams, settings, resumable)
         },
         combine(combine(vaultDao.observeAll(), removed) { all, ids -> all.filterNot { it.id in ids } }, selectedVaultIds, isVaultUnlocked, vaultBusyMessage, showPinSetupModal) { vList, vSel, unlocked, busy, pinModal ->
             Quint(vList, vSel, unlocked, busy, pinModal)
-        }
-    ) { core, uiFlags, persisted, vaultState ->
+        },
+        importNotices
+    ) { core, uiFlags, persisted, vaultState, notices ->
         val vids = core.first
         val initLoad = core.second
         val refreshing = core.third
@@ -172,7 +204,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         val rowModels = filtered.map { video ->
             val st = statesMap[video.uri.toString()]
             val total = if (video.durationMs > 0L) video.durationMs else (st?.durationMs ?: 0L)
-            val progress = if (st != null && total > 0L) {
+            val progress = if (st?.completed == true) 1f else if (st != null && total > 0L) {
                 (st.positionMs.toFloat() / total.toFloat()).coerceIn(0f, 1f)
             } else 0f
 
@@ -184,14 +216,14 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 resolutionBadge = video.resolutionBadge,
                 progress = progress,
                 hasSubtitle = st?.externalSubtitlePath != null && st.externalSubtitlePath != "track:-1",
-                hasResume = st != null && st.positionMs > 5_000L
+                hasResume = st != null && !st.completed && st.positionMs > 5_000L
             )
         }
 
         val folders = rowModels.groupBy { it.video.bucketId }
             .map { (bucketId, rows) ->
                 val totalBytes = rows.sumOf { it.video.sizeBytes }
-                val unwatched = rows.count { !it.hasResume }
+                val unwatched = rows.count { !it.hasResume && statesMap[it.video.uri.toString()]?.completed != true }
                 VideoFolder(
                     bucketId = bucketId,
                     name = rows.firstOrNull()?.video?.folderName ?: "Folder",
@@ -216,6 +248,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             searchQuery = query,
             isSearchActive = searchOpen,
             recentlyWatched = recent,
+            continueWatching = persisted.fifth.firstOrNull(),
             streamHistory = streams,
             settings = settings,
             autoRefreshBanner = banner,
@@ -224,7 +257,8 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             selectedVaultIds = if (vaultState.third) vaultState.second else emptySet(),
             isVaultUnlocked = vaultState.third,
             vaultBusyMessage = vaultState.fourth,
-            showPinSetupModal = vaultState.fifth
+            showPinSetupModal = vaultState.fifth,
+            importNotice = notices.firstOrNull()
         )
     }
         .flowOn(Dispatchers.Default)
@@ -242,27 +276,41 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun onVideoPermissionRevoked() {
+        libraryAccess = false
+        refreshJob?.cancel()
+        rawVideos.value = emptyList()
+        selectedVideoIds.value = emptySet()
+        isInitialLoading.value = false
+        isRefreshing.value = false
+    }
+
     fun refreshLibrary(silent: Boolean = false, fromObserver: Boolean = false) {
-        viewModelScope.launch {
-            if (!silent && !isInitialLoading.value) {
-                isRefreshing.value = true
-            }
-            val oldIds = rawVideos.value.map { it.id }.toSet()
-            val updated = mediaRepo.loadAllVideos()
-            val addedCount = if (oldIds.isNotEmpty()) updated.count { it.id !in oldIds } else 0
-
-            rawVideos.value = updated
-            isInitialLoading.value = false
-            isRefreshing.value = false
-
-            // Prune stale selections if files were deleted
-            val validIds = updated.map { it.id }.toSet()
-            if (selectedVideoIds.value.isNotEmpty()) {
+        if (fromObserver && !libraryAccess) return
+        if (!fromObserver) libraryAccess = true
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch {
+            if (!silent && !isInitialLoading.value) isRefreshing.value = true
+            try {
+                val oldIds = rawVideos.value.map { it.id }.toSet()
+                val updated = mediaRepo.loadAllVideos()
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                val validIds = updated.map { it.id }.toSet()
+                rawVideos.value = updated
                 selectedVideoIds.value = selectedVideoIds.value.intersect(validIds)
-            }
-
-            if (fromObserver && addedCount > 0) {
-                showBanner(if (addedCount == 1) "1 new video found" else "$addedCount new videos found")
+                val added = if (oldIds.isEmpty()) 0 else validIds.count { it !in oldIds }
+                if (fromObserver && added > 0) {
+                    showBanner(if (added == 1) "1 new video found" else "$added new videos found")
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (!silent) showBanner("Could not refresh videos. Try again.")
+            } finally {
+                if (kotlinx.coroutines.currentCoroutineContext().isActive) {
+                    isInitialLoading.value = false
+                    isRefreshing.value = false
+                }
             }
         }
     }
@@ -348,7 +396,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
 
     fun requestDeleteVideos(videos: List<VideoItem>) {
         if (videos.isEmpty()) return
-        _events.tryEmit(LibraryOneShotEvent.RequestOsDelete(videos.map { it.uri }, reasonAfterVault = false))
+        _events.tryEmit(LibraryOneShotEvent.RequestOsDelete(videos.map { it.uri }))
     }
 
     fun requestDeleteSelectedVideos() {
@@ -356,132 +404,132 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         requestDeleteVideos(selected)
     }
 
-    fun onOsDeleteCompleted(deletedUris: List<Uri>, wasAfterVault: Boolean) {
-        clearSelection()
+    fun onOsDeleteCompleted(deletedUris: List<Uri>) {
+        val deleted = deletedUris.toSet()
+        if (deleted.isEmpty()) return
+        val deletedIds = rawVideos.value.filter { it.uri in deleted }.map { it.id }.toSet()
+        selectedVideoIds.value = selectedVideoIds.value - deletedIds
         viewModelScope.launch(Dispatchers.IO) {
-            deletedUris.forEach { uri ->
-                runCatching { dao.deleteState(uri.toString()) }
+            deleted.forEach { uri ->
+                try {
+                    dao.deleteState(uri.toString())
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // Do not claim an unconfirmed filesystem result based on history cleanup.
+                }
             }
         }
         refreshLibrary(silent = true)
-        if (wasAfterVault) {
-            showBanner("Encrypted & hidden in Vault")
-        } else if (deletedUris.isNotEmpty()) {
-            showBanner(if (deletedUris.size == 1) "Deleted 1 video" else "Deleted ${deletedUris.size} videos")
-        }
     }
 
-    // ---- Encrypted Vault (Gallery Vault) ----
+    // Media shares and library selections use one FIFO. Do not persist borrowed URI grants or replay them after process death.
+    fun requestEncryptVideos(videos: List<VideoItem>) = enqueueImport(videos.map { it.uri }, "video/*")
 
-    fun requestEncryptVideos(videos: List<VideoItem>) {
-        if (videos.isEmpty()) return
-        if (!uiState.value.settings.isVaultPinConfigured) {
-            pendingVideosToEncryptAfterPin = videos
-            showPinSetupModal.value = true
-            return
-        }
-        if (!vaultRepo.isUnlocked()) {
-            pendingVideosToEncryptAfterPin = videos
-            activeTab.value = LibraryTab.VAULT
-            clearSelection()
-            showBanner("Unlock to import selected videos")
-            return
-        }
-        runEncryptVideos(videos)
-    }
-
-    fun requestEncryptSelectedVideos() {
-        val selected = resolveSelectedPublicVideos()
-        requestEncryptVideos(selected)
-    }
+    fun requestEncryptSelectedVideos() = requestEncryptVideos(resolveSelectedPublicVideos())
 
     fun dismissPinSetupModal() {
-        pendingVideosToEncryptAfterPin = null
-        pendingSharedUrisAfterPin = null
+        if (!imports.isEmpty) {
+            imports.clear()
+            showBanner("Queued imports cancelled. Original files kept.")
+        }
         showPinSetupModal.value = false
     }
 
     fun setupVaultPin(pin: String, onDone: (Boolean) -> Unit) {
         viewModelScope.launch {
             val ok = vaultRepo.setupNewPin(pin)
-            showPinSetupModal.value = false
+            if (ok) showPinSetupModal.value = false
             onDone(ok)
             if (ok) {
-                val pendingVids = pendingVideosToEncryptAfterPin
-                val pendingShared = pendingSharedUrisAfterPin
-                pendingVideosToEncryptAfterPin = null
-                pendingSharedUrisAfterPin = null
-                when {
-                    !pendingVids.isNullOrEmpty() -> runEncryptVideos(pendingVids)
-                    pendingShared != null -> runEncryptSharedUris(pendingShared.first, pendingShared.second)
-                    else -> showBanner("Vault PIN set & unlocked")
-                }
+                if (imports.isEmpty) showBanner("Vault PIN set & unlocked")
+                drainImports()
             }
         }
     }
 
-    /**
-     * Handles pictures or videos shared from outside apps (Gallery, Google Photos, Chrome, etc.)
-     * or imported directly from the Vault "+ Import" button.
-     */
-    fun handleSharedMediaToVault(uris: List<Uri>, hintMimeType: String? = null) {
-        if (uris.isEmpty()) return
+    fun handleSharedMediaToVault(uris: List<Uri>, hintMimeType: String? = null) = enqueueImport(uris, hintMimeType)
+
+    private fun enqueueImport(uris: List<Uri>, mime: String?) {
+        val files = uris.distinct()
+        if (files.isEmpty()) return
+        if (!imports.offer(VaultImportBatch(files, mime), files.size, importNotices.value.size)) {
+            showBanner("Import not queued. Try a smaller batch or finish pending imports first. Originals kept.")
+            return
+        }
         activeTab.value = LibraryTab.VAULT
-        // Shares can arrive before the first UI settings emission.
+        clearSelection()
         viewModelScope.launch {
-            if (prefs.settings.first().isVaultPinConfigured) {
-                if (vaultRepo.isUnlocked()) runEncryptSharedUris(uris, hintMimeType)
-                else {
-                    pendingSharedUrisAfterPin = uris to hintMimeType
-                    showBanner("Unlock to import shared files")
+            val configured = try {
+                prefs.settings.first().isVaultPinConfigured
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                showBanner("Could not read Vault settings. Unlock or set up Vault to import queued files.")
+                return@launch
+            }
+            when {
+                vaultRepo.isUnlocked() -> drainImports()
+                configured -> showBanner("Unlock Vault to import queued files.")
+                else -> showPinSetupModal.value = true
+            }
+        }
+    }
+
+    private fun drainImports() {
+        if (importJob?.isActive == true || !vaultRepo.isUnlocked() || imports.isEmpty) return
+        importJob = viewModelScope.launch {
+            while (!imports.isEmpty && vaultRepo.isUnlocked()) {
+                vaultOperation.withLock {
+                    if (!vaultRepo.isUnlocked()) return@withLock
+                    val batch = imports.next() ?: return@withLock
+                    val total = batch.uris.size
+                    vaultBusyMessage.value = "Importing $total file(s)…"
+                    try {
+                        val outcome = vaultRepo.encryptSharedUrisToVault(batch.uris, batch.mime) { index, count, _ ->
+                            vaultBusyMessage.value = "Importing $index of $count…"
+                        }
+                        finishImport(outcome, total)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        addImportNotice("Import interrupted. Original files kept. Check Vault before trying again.")
+                    } finally {
+                        vaultBusyMessage.value = null
+                    }
                 }
-            } else {
-                pendingSharedUrisAfterPin = uris to hintMimeType
-                showPinSetupModal.value = true
             }
         }
     }
 
-    private fun runEncryptSharedUris(uris: List<Uri>, hintMimeType: String?) {
-        viewModelScope.launch {
-            vaultBusyMessage.value = "Encrypting 1 of ${uris.size}..."
-            val outcome = vaultRepo.encryptSharedUrisToVault(uris, hintMimeType) { idx, total, name ->
-                vaultBusyMessage.value = "Encrypting $idx/$total: $name"
-            }
-            vaultBusyMessage.value = null
-
-            finishImport(outcome, uris.size)
+    private fun finishImport(outcome: SharedEncryptOutcome, total: Int) {
+        val imported = outcome.encryptedCount
+        val detail = when {
+            imported == 0 -> "Import failed. If access expired, pick or share the files again."
+            imported < total -> "Imported $imported of $total files. If access expired, pick or share failed files again."
+            imported == 1 -> "Imported 1 file."
+            else -> "Imported $imported files."
         }
+        val backup = if (outcome.unprotected > 0) " Check Backup & recovery before removing any originals." else ""
+        addImportNotice("$detail Original files kept.$backup")
     }
 
-    private fun finishImport(outcome: com.vlcxplayer.app.data.vault.SharedEncryptOutcome, total: Int) {
-        val failed = total - outcome.encryptedCount
-        when {
-            outcome.encryptedCount == 0 -> showBanner("Import failed. Originals kept.")
-            outcome.unprotected > 0 || failed > 0 -> {
-                activeTab.value = LibraryTab.VAULT
-                backups.message.value = "Imported ${outcome.encryptedCount} of $total. Originals kept. " +
-                    "Open Backup & recovery to protect the vault before removing originals."
-                showBanner("Originals kept. Check Vault backup.")
-            }
-            outcome.deletableMediaStoreUris.isNotEmpty() ->
-                _events.tryEmit(LibraryOneShotEvent.RequestOsDelete(outcome.deletableMediaStoreUris, reasonAfterVault = true))
-            else -> showBanner("Backup verified. Original files kept.")
-        }
+    private fun addImportNotice(message: String) {
+        storeNotices(importNotices.value + VaultImportNotice(UUID.randomUUID().toString(), message))
+    }
+
+    fun acknowledgeImportResult(id: String) = storeNotices(importNotices.value.filterNot { it.id == id })
+
+    private fun storeNotices(notices: List<VaultImportNotice>) {
+        importNotices.value = notices
+        noticePrefs.edit().putString("records", notices.joinToString("\n") { "${it.id}|${it.message}" }).apply()
     }
 
     fun unlockVault(pin: String, onResult: (Boolean) -> Unit) {
         viewModelScope.launch {
             val ok = vaultRepo.verifyAndUnlock(pin)
             onResult(ok)
-            if (ok) {
-                val pending = pendingSharedUrisAfterPin
-                val videos = pendingVideosToEncryptAfterPin
-                pendingSharedUrisAfterPin = null
-                pendingVideosToEncryptAfterPin = null
-                if (pending != null) runEncryptSharedUris(pending.first, pending.second)
-                else if (videos != null) runEncryptVideos(videos)
-            }
+            if (ok) drainImports()
         }
     }
 
@@ -498,19 +546,6 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         selectedVaultIds.value = emptySet()
     }
 
-    private fun runEncryptVideos(videos: List<VideoItem>) {
-        viewModelScope.launch {
-            vaultBusyMessage.value = "Encrypting 1 of ${videos.size}..."
-            val outcome = vaultRepo.encryptVideosToVault(videos) { idx, total, name ->
-                vaultBusyMessage.value = "Encrypting $idx/$total: $name"
-            }
-            vaultBusyMessage.value = null
-            clearSelection()
-
-            finishImport(outcome, videos.size)
-        }
-    }
-
     fun toggleVaultSelection(id: String) {
         val current = selectedVaultIds.value
         selectedVaultIds.value = if (id in current) current - id else current + id
@@ -521,34 +556,49 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun playVaultVideo(item: VaultVideoEntity) {
-        val url = vaultRepo.getPlayableStreamUrl(item)
-        if (url != null) {
-            _events.tryEmit(LibraryOneShotEvent.PlayVaultVideo(url, item.displayName))
-        } else {
+        if (!vaultRepo.isUnlocked()) {
             showBanner("Unlock Vault to play encrypted videos")
+            return
         }
+        val url = vaultRepo.getPlayableStreamUrl(item)
+        if (url != null) _events.tryEmit(LibraryOneShotEvent.PlayVaultVideo(url, item.displayName))
+        else showBanner("This encrypted video is missing or unreadable on this phone.")
     }
 
     fun restoreVaultVideos(items: List<VaultVideoEntity>) {
-        if (items.isEmpty()) return
+        if (items.isEmpty() || !vaultRepo.isUnlocked() || vaultBusyMessage.value != null) return
         viewModelScope.launch {
-            vaultBusyMessage.value = "Unhiding 1 of ${items.size}..."
-            val restored = vaultRepo.restoreItemsToGallery(items) { idx, total, name ->
-                vaultBusyMessage.value = "Unhiding $idx/$total: $name"
+            vaultOperation.withLock {
+                if (!vaultRepo.isUnlocked()) return@withLock
+                val active = items.filterNot { it.id in removed.value }
+                if (active.isEmpty()) return@withLock
+                vaultBusyMessage.value = "Exporting to Gallery…"
+                try {
+                    val outcome = vaultRepo.restoreItemsToGallery(active) { index, total, _ ->
+                        vaultBusyMessage.value = "Exporting $index of $total…"
+                    }
+                    if (outcome.restoredIds.isNotEmpty()) {
+                        updateTrash(removed.value + outcome.restoredIds)
+                        refreshLibrary(silent = true)
+                    }
+                    val count = outcome.restoredIds.size
+                    val failed = outcome.failures.size
+                    val reasons = outcome.failures.values.distinct().joinToString(" ") { it.message }
+                    val message = when {
+                        count == 0 -> "No files exported. $reasons"
+                        failed > 0 -> "Exported $count. $failed failed. $reasons"
+                        else -> "Exported $count file(s) to Gallery. Encrypted copies kept in Vault trash."
+                    }
+                    addImportNotice(message.trim())
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    addImportNotice("Gallery export interrupted. Encrypted copies kept. Check Gallery before retrying.")
+                } finally {
+                    vaultBusyMessage.value = null
+                }
             }
-            val count = restored.size
-            updateTrash(removed.value + restored)
-            vaultBusyMessage.value = null
-            selectedVaultIds.value = emptySet()
-            refreshLibrary(silent = true)
-            showBanner(if (count == 1) "Restored 1 file back to your Gallery" else "Restored $count files back to your Gallery")
         }
-    }
-
-    fun restoreSelectedVaultVideos() {
-        val ids = selectedVaultIds.value
-        val items = uiState.value.vaultVideos.filter { it.id in ids }
-        restoreVaultVideos(items)
     }
 
     fun deleteVaultVideos(items: List<VaultVideoEntity>) {
@@ -571,46 +621,33 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch { dao.deleteState(uriString) }
     }
 
-    fun saveStream(url: String, title: String) {
-        val cleanUrl = url.trim()
-        if (cleanUrl.isBlank()) return
-        viewModelScope.launch {
-            dao.upsertStream(
-                StreamHistoryEntity(
-                    url = cleanUrl,
-                    title = title.trim().ifBlank { cleanUrl.substringAfterLast('/').ifBlank { cleanUrl } },
-                    addedAt = System.currentTimeMillis()
-                )
-            )
-        }
-    }
-
     fun deleteStream(url: String) {
-        viewModelScope.launch { dao.deleteStream(url) }
+        viewModelScope.launch {
+            try {
+                dao.forgetStream(url)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                showBanner("Could not forget the stream. Try again.")
+            }
+        }
     }
 
     fun setLocalSubtitleFolderUri(uri: String) {
         viewModelScope.launch { prefs.setLocalSubtitleFolderUri(uri) }
     }
 
-    fun updateSettings(
-        oledDarkMode: Boolean,
-        paletteId: String,
-        autoMatchLocalSubs: Boolean,
-        language: String,
-        openSubtitlesKey: String,
-        subDlKey: String,
-        autoSync: Boolean,
-        hwAccel: Boolean
-    ) {
+    fun updateSettings(settings: AppSettings, onResult: (Boolean) -> Unit) {
         viewModelScope.launch {
-            prefs.setAppearance(oledDarkMode, paletteId)
-            prefs.setAutoMatchLocalSubtitles(autoMatchLocalSubs)
-            prefs.setSubtitleLanguage(language)
-            prefs.setOpenSubtitlesApiKey(openSubtitlesKey)
-            prefs.setSubDlApiKey(subDlKey)
-            prefs.setAutoSyncOnDownload(autoSync)
-            prefs.setHardwareAcceleration(hwAccel)
+            val saved = try {
+                prefs.saveSettings(settings)
+                true
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                false
+            }
+            onResult(saved)
         }
     }
 

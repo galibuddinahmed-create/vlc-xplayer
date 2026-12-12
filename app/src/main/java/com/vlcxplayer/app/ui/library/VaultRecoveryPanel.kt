@@ -19,6 +19,7 @@ import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -45,6 +46,7 @@ internal fun VaultRecoveryPanel(items: List<VaultVideoEntity>, vm: LibraryViewMo
     val ids by manager.checkedIds.collectAsState()
     val progress by manager.progress.collectAsState()
     val message by manager.message.collectAsState()
+    val alreadyInTrash by manager.alreadyInTrashIds.collectAsState()
     val trash by vm.trash.collectAsState(initial = emptyList())
     val all = items + trash
     val verified = all.count { it.id in ids }
@@ -59,17 +61,25 @@ internal fun VaultRecoveryPanel(items: List<VaultVideoEntity>, vm: LibraryViewMo
     var folder by remember { mutableStateOf<Uri?>(null) }
     var input by remember { mutableStateOf("") }
     var code by remember { mutableStateOf("") }
-    var recovering by remember { mutableStateOf(false) }
+    // Keep the non-secret operation kind across recreation, never the recovery code or PIN.
+    var pickerMode by rememberSaveable { mutableStateOf<String?>(null) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        if (uri != null) {
-            folder = uri
-            input = ""
-            code = if (recovering) "" else VaultArchive.newCode()
-            page = if (recovering) RecoveryPage.RECOVER else RecoveryPage.SETUP
+        val operation = pickerMode
+        pickerMode = null
+        if (uri != null && operation != null) {
+            if (operation == "setup" && manager.configuredFolderMatches(uri)) {
+                page = null
+                vm.manageBackups(uri, null, false)
+            } else {
+                folder = uri
+                input = ""
+                code = if (operation == "recover") "" else VaultArchive.newCode()
+                page = if (operation == "recover") RecoveryPage.RECOVER else RecoveryPage.SETUP
+            }
         }
     }
     fun pick(restore: Boolean) {
-        recovering = restore
+        pickerMode = if (restore) "recover" else "setup"
         generateSequence(context) { (it as? android.content.ContextWrapper)?.baseContext }
             .filterIsInstance<MainActivity>().firstOrNull()?.pickingVaultFolder()
         picker.launch(null)
@@ -107,9 +117,24 @@ internal fun VaultRecoveryPanel(items: List<VaultVideoEntity>, vm: LibraryViewMo
             text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 if (progress != null) LinearProgressIndicator(Modifier.fillMaxWidth(), color = SecondaryAccent)
                 Text(progress ?: message.orEmpty(), color = XTextSecondary)
+                if (progress == null && trash.any { it.id in alreadyInTrash }) {
+                    Text("Matching items in Vault trash stay there until you restore them.", color = XTextSecondary)
+                }
             } },
             confirmButton = {
-                if (progress == null) TextButton(onClick = { manager.message.value = null }) { Text("Done") }
+                if (progress == null && trash.any { it.id in alreadyInTrash }) {
+                    TextButton(onClick = {
+                        manager.message.value = null
+                        page = RecoveryPage.TRASH
+                    }) { Text("Open Vault trash") }
+                } else if (progress == null) {
+                    TextButton(onClick = { manager.message.value = null }) { Text("Done") }
+                }
+            },
+            dismissButton = {
+                if (progress == null && trash.any { it.id in alreadyInTrash }) {
+                    TextButton(onClick = { manager.message.value = null }) { Text("Done") }
+                }
             })
         return
     }
@@ -130,6 +155,7 @@ internal fun VaultRecoveryPanel(items: List<VaultVideoEntity>, vm: LibraryViewMo
                     if (trash.isEmpty()) item { Text("Trash is empty", color = XTextSecondary) }
                     items(trash, key = { it.id }) { item ->
                         Text(item.displayName, color = XTextPrimary, maxLines = 2)
+                        if (item.id in alreadyInTrash) Text("Matches a recovered backup", color = SecondaryAccent, fontSize = 11.sp)
                         Row {
                             TextButton(onClick = { vm.undoRemoval(item) }) { Text("Restore to vault", color = SecondaryAccent) }
                             TextButton(onClick = { pending = item; page = RecoveryPage.ERASE }) { Text("Erase", color = XRedDanger) }

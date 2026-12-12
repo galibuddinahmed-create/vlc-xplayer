@@ -6,6 +6,9 @@ import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
+import android.provider.DocumentsContract
+import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.util.Size
 import androidx.core.graphics.drawable.toDrawable
 import coil.ImageLoader
@@ -14,11 +17,13 @@ import coil.fetch.DrawableResult
 import coil.fetch.FetchResult
 import coil.fetch.Fetcher
 import coil.request.Options
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.io.FileOutputStream
+import kotlin.coroutines.coroutineContext
 
 /**
  * Crash-safe, scroll-safe video thumbnail fetcher:
@@ -41,19 +46,15 @@ class FastVideoThumbFetcher(
 
     override suspend fun fetch(): FetchResult? = withContext(thumbDispatcher) {
         try {
-            val cacheDir = File(context.cacheDir, "video_thumbs").apply { if (!exists()) mkdirs() }
-            val key = "${uri.toString().hashCode().toUInt()}.jpg"
-            val cacheFile = File(cacheDir, key)
-
-            if (cacheFile.exists() && cacheFile.length() > 512L) {
+            val address = uri.toString()
+            val revision = lookupRevision()
+            val cache = ThumbnailDiskCache(File(context.cacheDir, "video_thumbs"))
+            val cacheFile = revision?.let { bestEffort { cache.read(address, it) } }
+            if (cacheFile != null) {
                 val decodeOpts = BitmapFactory.Options().apply {
                     inPreferredConfig = Bitmap.Config.RGB_565
                 }
-                val cachedBitmap = try {
-                    BitmapFactory.decodeFile(cacheFile.absolutePath, decodeOpts)
-                } catch (_: Throwable) {
-                    null
-                }
+                val cachedBitmap = bestEffort { BitmapFactory.decodeFile(cacheFile.absolutePath, decodeOpts) }
                 if (cachedBitmap != null && !cachedBitmap.isRecycled) {
                     return@withContext DrawableResult(
                         drawable = cachedBitmap.toDrawable(context.resources),
@@ -63,12 +64,11 @@ class FastVideoThumbFetcher(
                 }
             }
 
+            coroutineContext.ensureActive()
             var bitmap: Bitmap? = null
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && uri.scheme.equals("content", ignoreCase = true)) {
-                bitmap = try {
+                bitmap = bestEffort {
                     context.contentResolver.loadThumbnail(uri, Size(THUMB_W, THUMB_H), null)
-                } catch (_: Throwable) {
-                    null
                 }
             }
 
@@ -78,21 +78,16 @@ class FastVideoThumbFetcher(
 
             if (bitmap == null || bitmap.isRecycled) return@withContext null
 
-            val scaled = try {
-                scaleDownIfNeeded(bitmap, THUMB_W, THUMB_H)
-            } catch (_: Throwable) {
-                bitmap
-            }
+            val scaled = bestEffort { scaleDownIfNeeded(bitmap, THUMB_W, THUMB_H) } ?: bitmap
             if (scaled !== bitmap && !bitmap.isRecycled) {
                 bitmap.recycle()
             }
 
-            try {
-                FileOutputStream(cacheFile).use { fos ->
-                    scaled.compress(Bitmap.CompressFormat.JPEG, 78, fos)
+            coroutineContext.ensureActive()
+            if (revision != null) {
+                bestEffort {
+                    cache.write(address, revision) { out -> scaled.compress(Bitmap.CompressFormat.JPEG, 78, out) }
                 }
-            } catch (_: Throwable) {
-                // Ignore disk cache write errors
             }
 
             DrawableResult(
@@ -100,32 +95,63 @@ class FastVideoThumbFetcher(
                 isSampled = true,
                 dataSource = DataSource.DISK
             )
-        } catch (_: Throwable) {
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        } catch (_: OutOfMemoryError) {
             null
         }
+    }
+
+    private fun lookupRevision(): String? = bestEffort {
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            val file = uri.path?.let(::File) ?: return@bestEffort null
+            return@bestEffort thumbnailRevision(file.lastModified(), 0, file.length())
+        }
+        val mediaStore = uri.authority == MediaStore.AUTHORITY
+        val modified = if (mediaStore) MediaStore.MediaColumns.DATE_MODIFIED else DocumentsContract.Document.COLUMN_LAST_MODIFIED
+        val columns = if (mediaStore && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            arrayOf(modified, OpenableColumns.SIZE, MediaStore.MediaColumns.GENERATION_MODIFIED)
+        } else arrayOf(modified, OpenableColumns.SIZE)
+        context.contentResolver.query(uri, columns, null, null, null)?.use { c ->
+            if (!c.moveToFirst()) return@use null
+            fun value(column: String): Long = c.getColumnIndex(column).takeIf { it >= 0 }?.let(c::getLong) ?: 0L
+            val generation = if (mediaStore && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                value(MediaStore.MediaColumns.GENERATION_MODIFIED)
+            } else 0L
+            thumbnailRevision(value(modified), generation, value(OpenableColumns.SIZE))
+        }
+    }
+
+    private inline fun <T> bestEffort(action: () -> T): T? = try {
+        action()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        null
+    } catch (_: OutOfMemoryError) {
+        null
     }
 
     private fun extractKeyframeFallback(context: Context, uri: Uri): Bitmap? {
         val retriever = MediaMetadataRetriever()
         return try {
-            retriever.setDataSource(context, uri)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                retriever.getScaledFrameAtTime(
-                    0L,
-                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                    THUMB_W,
-                    THUMB_H
-                )
-            } else {
-                retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            bestEffort {
+                retriever.setDataSource(context, uri)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    retriever.getScaledFrameAtTime(
+                        0L,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                        THUMB_W,
+                        THUMB_H
+                    )
+                } else {
+                    retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                }
             }
-        } catch (_: Throwable) {
-            null
         } finally {
-            try {
-                retriever.release()
-            } catch (_: Throwable) {
-            }
+            bestEffort { retriever.release() }
         }
     }
 

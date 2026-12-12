@@ -46,7 +46,9 @@ data class AppSettings(
         get() = vaultPinSalt.isNotBlank() && vaultPinHash.isNotBlank() && vaultWrappedMasterKey.isNotBlank()
 }
 
-class UserPreferences(private val context: Context) {
+class UserPreferences internal constructor(private val store: DataStore<Preferences>) {
+    constructor(context: Context) : this(context.applicationContext.dataStore)
+
     private object Keys {
         val PALETTE = stringPreferencesKey("color_palette")
         val OLED_DARK_MODE = booleanPreferencesKey("oled_dark_mode")
@@ -64,7 +66,7 @@ class UserPreferences(private val context: Context) {
         val VAULT_WRAPPED_KEY = stringPreferencesKey("vault_wrapped_master_key")
     }
 
-    val settings: Flow<AppSettings> = context.dataStore.data.map { prefs ->
+    val settings: Flow<AppSettings> = store.data.map { prefs ->
         AppSettings(
             paletteId = prefs[Keys.PALETTE] ?: "IRIS",
             oledDarkMode = prefs[Keys.OLED_DARK_MODE] ?: true,
@@ -86,7 +88,7 @@ class UserPreferences(private val context: Context) {
     }
 
     suspend fun setVaultCredentials(salt: String, pinHash: String, wrappedMasterKey: String) {
-        context.dataStore.edit {
+        store.edit {
             it[Keys.VAULT_PIN_SALT] = salt
             it[Keys.VAULT_PIN_HASH] = pinHash
             check(it[Keys.VAULT_WRAPPED_KEY].isNullOrBlank())
@@ -95,52 +97,66 @@ class UserPreferences(private val context: Context) {
     }
 
     suspend fun updateVaultPinHash(salt: String, pinHash: String) {
-        context.dataStore.edit {
+        store.edit {
             it[Keys.VAULT_PIN_SALT] = salt
             it[Keys.VAULT_PIN_HASH] = pinHash
         }
     }
 
+    /** Saves only fields edited together by Settings; concurrent Vault, grid and sort writes are preserved. */
+    suspend fun saveSettings(settings: AppSettings) {
+        store.edit {
+            it[Keys.OLED_DARK_MODE] = settings.oledDarkMode
+            it[Keys.PALETTE] = settings.paletteId
+            it[Keys.AUTO_MATCH_LOCAL_SUBS] = settings.autoMatchLocalSubtitles
+            it[Keys.SUBTITLE_LANG] = settings.subtitleLanguage
+            it[Keys.OS_API_KEY] = settings.openSubtitlesApiKey.trim()
+            it[Keys.SUBDL_API_KEY] = settings.subDlApiKey.trim()
+            it[Keys.AUTO_SYNC] = settings.autoSyncOnDownload
+            it[Keys.HW_ACCEL] = settings.hardwareAcceleration
+        }
+    }
+
     suspend fun setAppearance(enabled: Boolean, paletteId: String) {
-        context.dataStore.edit {
+        store.edit {
             it[Keys.OLED_DARK_MODE] = enabled
             it[Keys.PALETTE] = paletteId
         }
     }
 
     suspend fun setAutoMatchLocalSubtitles(enabled: Boolean) {
-        context.dataStore.edit { it[Keys.AUTO_MATCH_LOCAL_SUBS] = enabled }
+        store.edit { it[Keys.AUTO_MATCH_LOCAL_SUBS] = enabled }
     }
 
     suspend fun setLocalSubtitleFolderUri(uri: String) {
-        context.dataStore.edit { it[Keys.LOCAL_SUB_FOLDER_URI] = uri }
+        store.edit { it[Keys.LOCAL_SUB_FOLDER_URI] = uri }
     }
 
     suspend fun setSubtitleLanguage(lang: String) {
-        context.dataStore.edit { it[Keys.SUBTITLE_LANG] = lang }
+        store.edit { it[Keys.SUBTITLE_LANG] = lang }
     }
 
     suspend fun setOpenSubtitlesApiKey(key: String) {
-        context.dataStore.edit { it[Keys.OS_API_KEY] = key.trim() }
+        store.edit { it[Keys.OS_API_KEY] = key.trim() }
     }
 
     suspend fun setSubDlApiKey(key: String) {
-        context.dataStore.edit { it[Keys.SUBDL_API_KEY] = key.trim() }
+        store.edit { it[Keys.SUBDL_API_KEY] = key.trim() }
     }
 
     suspend fun setAutoSyncOnDownload(enabled: Boolean) {
-        context.dataStore.edit { it[Keys.AUTO_SYNC] = enabled }
+        store.edit { it[Keys.AUTO_SYNC] = enabled }
     }
 
     suspend fun setHardwareAcceleration(enabled: Boolean) {
-        context.dataStore.edit { it[Keys.HW_ACCEL] = enabled }
+        store.edit { it[Keys.HW_ACCEL] = enabled }
     }
 
     suspend fun setGridView(grid: Boolean) {
-        context.dataStore.edit { it[Keys.GRID_VIEW] = grid }
+        store.edit { it[Keys.GRID_VIEW] = grid }
     }
 
     suspend fun setSortOrder(order: SortOrder) {
-        context.dataStore.edit { it[Keys.SORT_ORDER] = order.name }
+        store.edit { it[Keys.SORT_ORDER] = order.name }
     }
 }

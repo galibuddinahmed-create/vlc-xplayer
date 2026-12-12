@@ -1,8 +1,13 @@
 package com.vlcxplayer.app.ui.library
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.os.Build
 import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -80,6 +85,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -100,14 +106,20 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
+import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import coil.request.CachePolicy
+import com.vlcxplayer.app.data.local.AppSettings
 import com.vlcxplayer.app.data.local.LibraryTab
 import com.vlcxplayer.app.data.local.PlaybackStateEntity
 import com.vlcxplayer.app.data.local.SortOrder
 import com.vlcxplayer.app.data.local.StreamHistoryEntity
 import com.vlcxplayer.app.data.local.VaultVideoEntity
 import com.vlcxplayer.app.data.media.Formatters
+import com.vlcxplayer.app.data.media.StreamAddress
 import com.vlcxplayer.app.data.media.VideoFolder
 import com.vlcxplayer.app.data.media.VideoItem
 import com.vlcxplayer.app.data.media.VideoRowUiModel
@@ -166,22 +178,36 @@ fun LibraryScreen(
     onToggleVaultSelect: (String) -> Unit,
     onSelectAllVault: (Set<String>) -> Unit,
     onPlayVaultVideo: (VaultVideoEntity) -> Unit,
-    onRestoreVaultSingle: (VaultVideoEntity) -> Unit,
-    onRestoreVaultSelected: () -> Unit,
+    onRestoreVault: (List<VaultVideoEntity>) -> Unit,
+    onAcknowledgeImportResult: (String) -> Unit,
     onDeleteVaultSingle: (VaultVideoEntity) -> Unit,
     onDeleteVaultSelected: () -> Unit,
     onLoadVaultThumb: suspend (VaultVideoEntity) -> Bitmap?,
     onLoadVaultFullPhoto: suspend (VaultVideoEntity) -> Bitmap?,
     onImportToVault: () -> Unit,
-    onPlayStream: (url: String, title: String) -> Unit,
+    onPlayStream: (url: String, title: String, remember: Boolean) -> Unit,
     onDeleteStream: (String) -> Unit,
-    onSaveSettings: (Boolean, String, Boolean, String, String, String, Boolean, Boolean) -> Unit
+    onSaveSettings: (AppSettings, (Boolean) -> Unit) -> Unit
 ) {
     val colors = LocalXColors.current
     var sortMenuOpen by remember { mutableStateOf(false) }
     var settingsOpen by remember { mutableStateOf(false) }
     var historyExpanded by remember { mutableStateOf(false) }
     var confirmBulkVaultDelete by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    var confirmExport by remember(state.isVaultUnlocked) { mutableStateOf<List<VaultVideoEntity>>(emptyList()) }
+    var awaitingExportPermission by remember(state.isVaultUnlocked) { mutableStateOf<List<VaultVideoEntity>>(emptyList()) }
+    var exportPermissionError by remember { mutableStateOf<String?>(null) }
+    val exportPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val approved = awaitingExportPermission
+        awaitingExportPermission = emptyList()
+        if (granted && state.isVaultUnlocked && approved.isNotEmpty()) onRestoreVault(approved)
+        else exportPermissionError = if (granted) {
+            "Nothing was exported. Unlock Vault and confirm the export again."
+        } else {
+            "Nothing was exported. Gallery write permission is required on this Android version."
+        }
+    }
 
     val inPublicSelection = state.selectedVideoIds.isNotEmpty()
     var vaultFilter by remember(state.isVaultUnlocked) { mutableStateOf(VaultFilter.ALL) }
@@ -262,7 +288,7 @@ fun LibraryScreen(
                                 selectedIds = state.selectedVaultIds,
                                 onToggleSelect = onToggleVaultSelect,
                                 onPlayVaultVideo = onPlayVaultVideo,
-                                onRestoreSingle = onRestoreVaultSingle,
+                                onRestoreSingle = { confirmExport = listOf(it) },
                                 onDeleteSingle = onDeleteVaultSingle,
                                 onLoadThumb = onLoadVaultThumb,
                                 onLoadFullPhoto = onLoadVaultFullPhoto,
@@ -314,13 +340,16 @@ fun LibraryScreen(
                                     )
                                 }
                                 state.activeTab == LibraryTab.FOLDERS -> {
-                                    if (state.folders.isEmpty()) {
+                                    if (state.folders.isEmpty() && state.recentlyWatched.isEmpty() &&
+                                        state.continueWatching == null
+                                    ) {
                                         EmptyLibraryView(onRefresh = onRefresh, onPickSingleVideo = onPickSingleVideo)
                                     } else {
                                         FolderCollectionView(
                                             folders = state.folders,
                                             isGrid = state.settings.isGridView,
                                             recentlyWatched = state.recentlyWatched,
+                                            continueWatching = state.continueWatching,
                                             historyExpanded = historyExpanded,
                                             onToggleHistoryExpanded = { historyExpanded = !historyExpanded },
                                             onResumeWatched = onResumeWatched,
@@ -405,7 +434,9 @@ fun LibraryScreen(
                         .navigationBarsPadding()
                         .padding(bottom = 16.dp),
                     actions = listOf(
-                        BulkActionSpec(Icons.Default.LockOpen, "Unhide", XGreenSuccess, onRestoreVaultSelected),
+                        BulkActionSpec(Icons.Default.LockOpen, "Unhide", XGreenSuccess, {
+                            confirmExport = state.vaultVideos.filter { it.id in state.selectedVaultIds }
+                        }),
                         BulkActionSpec(Icons.Default.DeleteForever, "Delete", XRedDanger) { confirmBulkVaultDelete = true }
                     )
                 )
@@ -421,6 +452,61 @@ fun LibraryScreen(
                 )
             }
         }
+    }
+
+    if (state.isVaultUnlocked && confirmExport.isNotEmpty()) {
+        val approved = confirmExport
+        val destinations = if (Build.VERSION.SDK_INT < 29) {
+            "your phone’s Gallery"
+        } else {
+            listOfNotNull("Pictures/Velo Restored".takeIf { approved.any { it.isImage } },
+                "Movies/Velo Restored".takeIf { approved.any { !it.isImage } }).joinToString(" and ")
+        }
+        AlertDialog(
+            onDismissRequest = { confirmExport = emptyList() },
+            properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+            containerColor = colors.surface,
+            title = { Text("Export to Gallery?", color = XTextPrimary) },
+            text = {
+                Text("Export ${approved.size} private file(s) to $destinations? They will be visible outside Vault. " +
+                    "Encrypted copies move to Vault trash only after export is verified.", color = XTextSecondary)
+            },
+            confirmButton = {
+                Button(onClick = {
+                    confirmExport = emptyList()
+                    if (Build.VERSION.SDK_INT < 29 && ContextCompat.checkSelfPermission(
+                            context, Manifest.permission.WRITE_EXTERNAL_STORAGE
+                        ) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        awaitingExportPermission = approved
+                        exportPermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                    } else {
+                        onRestoreVault(approved)
+                    }
+                }) { Text("Export to Gallery") }
+            },
+            dismissButton = { TextButton(onClick = { confirmExport = emptyList() }) { Text("Cancel") } }
+        )
+    }
+    exportPermissionError?.let { error ->
+        AlertDialog(
+            onDismissRequest = { exportPermissionError = null },
+            title = { Text("Gallery export not started") },
+            text = { Text(error) },
+            confirmButton = { TextButton(onClick = { exportPermissionError = null }) { Text("Done") } }
+        )
+    }
+    state.importNotice?.takeIf {
+        state.vaultBusyMessage == null && !state.showPinSetupModal && exportPermissionError == null && !settingsOpen
+    }?.let { notice ->
+        AlertDialog(
+            onDismissRequest = { onAcknowledgeImportResult(notice.id) },
+            properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+            containerColor = colors.surface,
+            title = { Text("Vault file operation", color = XTextPrimary) },
+            text = { Text(notice.message, color = XTextSecondary) },
+            confirmButton = { TextButton(onClick = { onAcknowledgeImportResult(notice.id) }) { Text("Done") } }
+        )
     }
 
     // Encryption / Decryption Progress Modal
@@ -487,10 +573,7 @@ fun LibraryScreen(
             settings = state.settings,
             onPickSubtitleFolder = onPickSubtitleFolder,
             onDismiss = { settingsOpen = false },
-            onSave = { oled, palette, autoLocal, lang, osKey, subDlKey, autoSync, hwAccel ->
-                onSaveSettings(oled, palette, autoLocal, lang, osKey, subDlKey, autoSync, hwAccel)
-                settingsOpen = false
-            }
+            onSave = onSaveSettings
         )
     }
 }
@@ -808,6 +891,7 @@ private fun FolderCollectionView(
     folders: List<VideoFolder>,
     isGrid: Boolean,
     recentlyWatched: List<PlaybackStateEntity>,
+    continueWatching: PlaybackStateEntity?,
     historyExpanded: Boolean,
     onToggleHistoryExpanded: () -> Unit,
     onResumeWatched: (PlaybackStateEntity) -> Unit,
@@ -823,10 +907,11 @@ private fun FolderCollectionView(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 96.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            if (recentlyWatched.isNotEmpty()) {
+            if (continueWatching != null || recentlyWatched.isNotEmpty()) {
                 item(key = "continue_watching_section", contentType = "continue") {
                     ExpandableContinueWatchingSection(
                         recentlyWatched = recentlyWatched,
+                        latest = continueWatching,
                         expanded = historyExpanded,
                         onToggleExpanded = onToggleHistoryExpanded,
                         onResumeWatched = onResumeWatched,
@@ -867,7 +952,7 @@ private fun FolderCollectionView(
                             contentAlignment = Alignment.Center
                         ) {
                             if (folder.coverUri != null) {
-                                FastThumbImage(uri = folder.coverUri, contentDescription = folder.name)
+                                FastThumbImage(uri = folder.coverUri, contentDescription = folder.name, revision = folder.coverRevision)
                             }
                             Box(
                                 modifier = Modifier
@@ -939,10 +1024,11 @@ private fun FolderCollectionView(
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        if (recentlyWatched.isNotEmpty()) {
+        if (continueWatching != null || recentlyWatched.isNotEmpty()) {
             item(key = "continue_watching_section", span = { GridItemSpan(2) }, contentType = "continue") {
                 ExpandableContinueWatchingSection(
                     recentlyWatched = recentlyWatched,
+                    latest = continueWatching,
                     expanded = historyExpanded,
                     onToggleExpanded = onToggleHistoryExpanded,
                     onResumeWatched = onResumeWatched,
@@ -976,7 +1062,7 @@ private fun FolderCollectionView(
                         .aspectRatio(1.38f)
                 ) {
                     if (folder.coverUri != null) {
-                        FastThumbImage(uri = folder.coverUri, contentDescription = folder.name)
+                        FastThumbImage(uri = folder.coverUri, contentDescription = folder.name, revision = folder.coverRevision)
                     }
                     Box(
                         modifier = Modifier
@@ -1041,14 +1127,14 @@ private fun FolderCollectionView(
 @Composable
 private fun ExpandableContinueWatchingSection(
     recentlyWatched: List<PlaybackStateEntity>,
+    latest: PlaybackStateEntity?,
     expanded: Boolean,
     onToggleExpanded: () -> Unit,
     onResumeWatched: (PlaybackStateEntity) -> Unit,
     onRemoveHistoryItem: (String) -> Unit
 ) {
     val colors = LocalXColors.current
-    val latest = recentlyWatched.first()
-    val previousItems = recentlyWatched.drop(1)
+    val previousItems = recentlyWatched.filterNot { it.uriString == latest?.uriString }
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(
@@ -1057,7 +1143,7 @@ private fun ExpandableContinueWatchingSection(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "CONTINUE WATCHING",
+                text = if (latest != null) "CONTINUE WATCHING" else "WATCH HISTORY",
                 color = XTextMuted,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
@@ -1096,92 +1182,105 @@ private fun ExpandableContinueWatchingSection(
             }
         }
 
-        val heroProgress = if (latest.durationMs > 0) {
-            (latest.positionMs.toFloat() / latest.durationMs.toFloat()).coerceIn(0f, 1f)
-        } else 0f
-        val heroUri = remember(latest.uriString) { Uri.parse(latest.uriString) }
+        if (latest != null) {
+            val heroProgress = if (latest.durationMs > 0) {
+                (latest.positionMs.toFloat() / latest.durationMs.toFloat()).coerceIn(0f, 1f)
+            } else 0f
+            val heroUri = remember(latest.uriString) { Uri.parse(latest.uriString) }
+            val heroTitle = historyTitle(latest)
 
-        Surface(
-            onClick = { onResumeWatched(latest) },
-            color = colors.surface,
-            shape = CardShape,
-            border = BorderStroke(0.75.dp, AccentFill.copy(alpha = 0.4f)),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(148.dp)
+            Surface(
+                onClick = { onResumeWatched(latest) },
+                color = colors.surface,
+                shape = CardShape,
+                border = BorderStroke(0.75.dp, AccentFill.copy(alpha = 0.4f)),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                FastThumbImage(uri = heroUri, contentDescription = latest.title)
                 Box(
                     modifier = Modifier
-                        .fillMaxSize()
-                        .background(
-                            Brush.verticalGradient(
-                                colors = listOf(Color(0x22000000), Color(0x66000000), Color(0xEE000000))
-                            )
-                        )
-                )
-
-                if (latest.externalSubtitlePath != null) {
-                    Row(
-                        modifier = Modifier
-                            .align(Alignment.TopStart)
-                            .padding(10.dp)
-                            .background(XGlassPill, ChipShape)
-                            .border(0.5.dp, XGlassBorder, ChipShape)
-                            .padding(horizontal = 8.dp, vertical = 3.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(Icons.Default.ClosedCaption, contentDescription = null, tint = SecondaryAccent, modifier = Modifier.size(13.dp))
-                        Text("SRT", color = SecondaryAccent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                    }
-                }
-
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
                         .fillMaxWidth()
-                        .padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                        .height(148.dp)
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = latest.title,
-                            color = Color.White,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Spacer(Modifier.height(2.dp))
-                        val remainingMs = (latest.durationMs - latest.positionMs).coerceAtLeast(0L)
-                        val timeMeta = if (latest.durationMs > 0L) {
-                            "${Formatters.formatDuration(latest.positionMs)}  •  ${Formatters.formatDuration(remainingMs)} left"
-                        } else {
-                            Formatters.formatDuration(latest.positionMs)
-                        }
-                        Text(text = timeMeta, color = Color(0xFFC2C9DC), fontSize = 11.sp)
+                    if (heroUri.scheme == "content" || heroUri.scheme == "file") {
+                        FastThumbImage(uri = heroUri, contentDescription = heroTitle)
                     }
-                    Spacer(Modifier.width(12.dp))
                     Box(
                         modifier = Modifier
-                            .size(42.dp)
-                            .clip(CircleShape)
-                            .background(AccentFill),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(Icons.Default.PlayArrow, contentDescription = "Resume", tint = Color.White, modifier = Modifier.size(24.dp))
-                    }
-                }
+                            .fillMaxSize()
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(Color(0x22000000), Color(0x66000000), Color(0xEE000000))
+                                )
+                            )
+                    )
 
-                LightweightProgressBar(
-                    progress = heroProgress,
-                    trackColor = Color(0x44FFFFFF),
-                    modifier = Modifier.align(Alignment.BottomCenter)
-                )
+                    if (latest.externalSubtitlePath != null) {
+                        Row(
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(10.dp)
+                                .background(XGlassPill, ChipShape)
+                                .border(0.5.dp, XGlassBorder, ChipShape)
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(Icons.Default.ClosedCaption, contentDescription = null, tint = SecondaryAccent, modifier = Modifier.size(13.dp))
+                            Text("SRT", color = SecondaryAccent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+
+                    IconButton(
+                        onClick = { onRemoveHistoryItem(latest.uriString) },
+                        modifier = Modifier.align(Alignment.TopEnd).padding(6.dp)
+                            .background(Color(0x99000000), CircleShape)
+                    ) {
+                        Icon(Icons.Default.Close, contentDescription = "Remove from history", tint = Color.White)
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .fillMaxWidth()
+                            .padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = heroTitle,
+                                color = Color.White,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            val remainingMs = (latest.durationMs - latest.positionMs).coerceAtLeast(0L)
+                            val timeMeta = if (latest.durationMs > 0L) {
+                                "${Formatters.formatDuration(latest.positionMs)}  •  ${Formatters.formatDuration(remainingMs)} left"
+                            } else {
+                                Formatters.formatDuration(latest.positionMs)
+                            }
+                            Text(text = timeMeta, color = Color(0xFFC2C9DC), fontSize = 11.sp)
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(42.dp)
+                                .clip(CircleShape)
+                                .background(AccentFill),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Default.PlayArrow, contentDescription = "Resume", tint = Color.White, modifier = Modifier.size(24.dp))
+                        }
+                    }
+
+                    LightweightProgressBar(
+                        progress = heroProgress,
+                        trackColor = Color(0x44FFFFFF),
+                        modifier = Modifier.align(Alignment.BottomCenter)
+                    )
+                }
             }
         }
 
@@ -1210,7 +1309,7 @@ private fun PreviouslyWatchedRow(
     onRemove: () -> Unit
 ) {
     val colors = LocalXColors.current
-    val progress = if (item.durationMs > 0) {
+    val progress = if (item.completed) 1f else if (item.durationMs > 0) {
         (item.positionMs.toFloat() / item.durationMs.toFloat()).coerceIn(0f, 1f)
     } else 0f
     val thumbUri = remember(item.uriString) { Uri.parse(item.uriString) }
@@ -1233,7 +1332,9 @@ private fun PreviouslyWatchedRow(
                     .clip(RoundedCornerShape(5.dp))
                     .background(colors.surfaceElevated)
             ) {
-                FastThumbImage(uri = thumbUri, contentDescription = item.title)
+                if (thumbUri.scheme == "content" || thumbUri.scheme == "file") {
+                    FastThumbImage(uri = thumbUri, contentDescription = historyTitle(item))
+                }
                 if (progress > 0.01f) {
                     LightweightProgressBar(
                         progress = progress,
@@ -1245,7 +1346,7 @@ private fun PreviouslyWatchedRow(
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = item.title,
+                    text = historyTitle(item),
                     color = XTextPrimary,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Medium,
@@ -1254,7 +1355,8 @@ private fun PreviouslyWatchedRow(
                 )
                 Spacer(Modifier.height(3.dp))
                 Text(
-                    text = "${Formatters.formatDuration(item.positionMs)} / ${Formatters.formatDuration(item.durationMs)}",
+                    text = if (item.completed) "Completed" else
+                        "${Formatters.formatDuration(item.positionMs)} / ${Formatters.formatDuration(item.durationMs)}",
                     color = XTextSecondary,
                     fontSize = 11.sp
                 )
@@ -1532,7 +1634,7 @@ private fun VideoThumbnailBox(
             .clip(ThumbShape)
             .background(colors.surfaceElevated)
     ) {
-        FastThumbImage(uri = row.video.uri, contentDescription = row.video.title)
+        FastThumbImage(uri = row.video.uri, contentDescription = row.video.title, revision = row.video.thumbnailRevision)
 
         row.resolutionBadge?.let { badge ->
             Box(
@@ -1612,12 +1714,15 @@ private fun LightweightProgressBar(
 }
 
 @Composable
-private fun FastThumbImage(uri: Uri, contentDescription: String) {
+private fun FastThumbImage(uri: Uri, contentDescription: String, revision: String? = null) {
     val context = LocalContext.current
-    val request = remember(uri) {
+    val request = remember(context, uri, revision) {
         ImageRequest.Builder(context)
             .data(uri)
-            .memoryCacheKey(uri.toString())
+            .apply {
+                if (revision == null) memoryCachePolicy(CachePolicy.DISABLED)
+                else memoryCacheKey("$uri\n$revision")
+            }
             .size(320, 192)
             .crossfade(false)
             .build()
@@ -1630,16 +1735,22 @@ private fun FastThumbImage(uri: Uri, contentDescription: String) {
     )
 }
 
+private fun historyTitle(item: PlaybackStateEntity): String =
+    if (Uri.parse(item.uriString).scheme in setOf("content", "file", null)) item.title
+    else StreamAddress.redactedLabel(item.uriString)
+
 @Composable
 private fun NetworkStreamTab(
     streams: List<StreamHistoryEntity>,
-    onPlayStream: (String, String) -> Unit,
+    onPlayStream: (String, String, Boolean) -> Unit,
     onDeleteStream: (String) -> Unit,
     onPickSingleVideo: () -> Unit
 ) {
     val colors = LocalXColors.current
     var urlInput by remember { mutableStateOf("") }
     var titleInput by remember { mutableStateOf("") }
+    var rememberStream by remember { mutableStateOf(false) }
+    var invalidInput by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -1666,7 +1777,11 @@ private fun NetworkStreamTab(
                     )
                     OutlinedTextField(
                         value = urlInput,
-                        onValueChange = { urlInput = it },
+                        onValueChange = { urlInput = it; invalidInput = false },
+                        isError = invalidInput,
+                        supportingText = if (invalidInput) {
+                            { Text("Enter a valid HTTP, HTTPS or RTSP URL with a host.") }
+                        } else null,
                         label = { Text("Stream URL") },
                         placeholder = { Text("https://example.com/video.m3u8", color = XTextMuted) },
                         singleLine = true,
@@ -1704,11 +1819,24 @@ private fun NetworkStreamTab(
                         ),
                         shape = RoundedCornerShape(6.dp)
                     )
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Remember after playback starts", color = XTextPrimary, fontSize = 13.sp)
+                            Text("Leave off for private or temporary links.", color = XTextSecondary, fontSize = 11.sp)
+                        }
+                        Switch(checked = rememberStream, onCheckedChange = { rememberStream = it })
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Button(
+                            enabled = urlInput.isNotBlank(),
                             onClick = {
-                                if (urlInput.isNotBlank()) {
-                                    onPlayStream(urlInput.trim(), titleInput.trim())
+                                val address = StreamAddress.parse(urlInput)
+                                invalidInput = address == null
+                                if (address != null) {
+                                    onPlayStream(address.url, titleInput.trim(), rememberStream)
+                                    urlInput = ""
+                                    titleInput = ""
+                                    rememberStream = false
                                 }
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = AccentFill),
@@ -1735,7 +1863,7 @@ private fun NetworkStreamTab(
             }
             items(streams, key = { it.url }) { stream ->
                 Surface(
-                    onClick = { onPlayStream(stream.url, stream.title) },
+                    onClick = { onPlayStream(stream.url, StreamAddress.redactedLabel(stream.url), true) },
                     color = colors.surface,
                     shape = RoundedCornerShape(8.dp),
                     border = BorderStroke(0.75.dp, colors.border),
@@ -1748,11 +1876,11 @@ private fun NetworkStreamTab(
                         Icon(Icons.Default.Wifi, contentDescription = null, tint = SecondaryAccent)
                         Spacer(Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(stream.title, color = XTextPrimary, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(stream.url, color = XTextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(StreamAddress.redactedLabel(stream.url), color = XTextPrimary,
+                                fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         IconButton(onClick = { onDeleteStream(stream.url) }) {
-                            Icon(Icons.Default.Delete, contentDescription = "Delete", tint = XTextMuted)
+                            Icon(Icons.Default.Delete, contentDescription = "Forget stream and playback history", tint = XTextMuted)
                         }
                     }
                 }

@@ -62,6 +62,8 @@ internal object VaultArchive {
     }
 
     fun write(item: VaultVideoEntity, local: ByteArray, secret: ByteArray, stream: OutputStream) {
+        val mime = requireNotNull(VaultMediaType.concreteType(item.mimeType)) { "Unsupported backup media type" }
+        require(UUID.fromString(item.id).toString() == item.id && item.displayName.isNotBlank())
         val file = File(item.encryptedFilePath)
         require(item.sizeBytes > 0 && file.length() - VaultCrypto.HEADER_SIZE == item.sizeBytes)
         val thumb = item.encryptedThumbPath?.let { File(it) }?.takeIf { it.length() in 25L..524288L }
@@ -70,7 +72,7 @@ internal object VaultArchive {
         DataOutputStream(meta).use {
             it.writeUTF(item.id)
             it.writeUTF(item.displayName)
-            it.writeUTF(item.mimeType)
+            it.writeUTF(mime)
             it.writeUTF(item.originalFolderName)
             it.writeLong(item.sizeBytes)
             it.writeLong(item.durationMs)
@@ -118,10 +120,12 @@ internal object VaultArchive {
         val id = meta.readUTF()
         require(UUID.fromString(id).toString() == id)
         val name = meta.readUTF()
-        val mime = meta.readUTF()
+        val mime = requireNotNull(VaultMediaType.resolve(name, meta.readUTF())) {
+            "Unsupported backup media type"
+        }
         val folder = meta.readUTF()
         val size = meta.readLong()
-        require(size > 0 && name.isNotBlank() && mime.matches(Regex("(image|video)/[a-zA-Z0-9.+_*-]+")))
+        require(size > 0 && name.isNotBlank())
         val item = VaultVideoEntity(id, name, meta.readLong(), size, meta.readInt(), meta.readInt(),
             mime, "", null, folder, meta.readLong())
         val media = object : InputStream() {
@@ -162,6 +166,20 @@ internal object VaultArchive {
         }
         VaultCrypto.streamDecryptedRange(file, local, 0, item.sizeBytes, sink)
         return hash.digest()
+    }
+
+    /** Authenticate metadata, frame order, end of stream and every byte; don't stage a file. */
+    fun authenticatedMediaDigest(input: InputStream, secret: ByteArray): Pair<VaultVideoEntity, ByteArray> {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val item = read(input, secret) { _, _, media ->
+            val bytes = ByteArray(65536)
+            while (true) {
+                val count = media.read(bytes)
+                if (count < 0) break
+                digest.update(bytes, 0, count)
+            }
+        }
+        return item to digest.digest()
     }
 
     fun verify(input: InputStream, secret: ByteArray): VaultVideoEntity = read(input, secret) { _, _, media ->

@@ -5,6 +5,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -20,6 +22,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -173,7 +176,8 @@ fun VaultPinPadScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 28.dp, vertical = 12.dp),
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 18.dp, vertical = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
@@ -213,7 +217,7 @@ fun VaultPinPadScreen(
         }
 
         Spacer(Modifier.height(14.dp))
-        Box(modifier = Modifier.height(20.dp), contentAlignment = Alignment.Center) {
+        Box(modifier = Modifier.heightIn(min = 20.dp), contentAlignment = Alignment.Center) {
             when {
                 busy -> CircularProgressIndicator(color = AccentText, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
                 errorMsg != null -> Text(errorMsg!!, color = XRedDanger, fontSize = 12.sp, fontWeight = FontWeight.Medium)
@@ -287,7 +291,6 @@ fun VaultUnlockedGallery(
     val cardBorder = remember(colors.border) { BorderStroke(0.75.dp, colors.border) }
     val inSelectionMode = selectedIds.isNotEmpty()
     var confirmDeleteItem by remember { mutableStateOf<VaultVideoEntity?>(null) }
-    var confirmUnhideItem by remember { mutableStateOf<VaultVideoEntity?>(null) }
     var showChangePinDialog by remember { mutableStateOf(false) }
     var viewingPhotoId by remember { mutableStateOf<String?>(null) }
 
@@ -475,9 +478,9 @@ fun VaultUnlockedGallery(
                                 )
                             }
                             if (!inSelectionMode) {
-                                // Direct 1-tap Unhide / Make Normal button!
+                                // LibraryScreen confirms every Gallery export.
                                 IconButton(
-                                    onClick = { confirmUnhideItem = item },
+                                    onClick = { onRestoreSingle(item) },
                                     modifier = Modifier.size(34.dp)
                                 ) {
                                     Icon(
@@ -515,7 +518,7 @@ fun VaultUnlockedGallery(
                                             leadingIcon = { Icon(Icons.Default.LockOpen, null, tint = XGreenSuccess) },
                                             onClick = {
                                                 menuOpen = false
-                                                confirmUnhideItem = item
+                                                onRestoreSingle(item)
                                             }
                                         )
                                         DropdownMenuItem(
@@ -553,39 +556,6 @@ fun VaultUnlockedGallery(
                 confirmDeleteItem = item
             },
             onDismiss = { viewingPhotoId = null }
-        )
-    }
-
-    // Confirm Unhide / Restore back to normal Gallery
-    confirmUnhideItem?.let { target ->
-        AlertDialog(
-            onDismissRequest = { confirmUnhideItem = null },
-            containerColor = colors.surface,
-            title = { Text("Unhide & Make Normal?", color = XTextPrimary, fontWeight = FontWeight.Bold) },
-            text = {
-                val dest = if (target.isImage) "Pictures/Velo Restored/" else "Movies/Velo Restored/"
-                Text(
-                    "\"${target.displayName}\" will be decrypted back to your normal phone gallery ($dest) and the encrypted copy will move to Vault trash.",
-                    color = XTextSecondary,
-                    fontSize = 13.sp
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        confirmUnhideItem = null
-                        onRestoreSingle(target)
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = XGreenSuccess)
-                ) {
-                    Text("Unhide to Gallery", color = Color.Black, fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmUnhideItem = null }) {
-                    Text("Cancel", color = XTextSecondary)
-                }
-            }
         )
     }
 

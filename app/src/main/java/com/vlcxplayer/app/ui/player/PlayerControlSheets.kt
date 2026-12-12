@@ -1,5 +1,7 @@
 package com.vlcxplayer.app.ui.player
 
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -195,6 +197,7 @@ fun MoreOptionsSheet(
     onSelectAspectMode: (AspectMode) -> Unit,
     onSetSleepTimerMinutes: (Int?) -> Unit,
     onToggleHwDecoding: (Boolean) -> Unit,
+    onResetBrightness: () -> Unit,
     onClose: () -> Unit
 ) {
     val colors = LocalXColors.current
@@ -205,7 +208,7 @@ fun MoreOptionsSheet(
         color = colors.surface,
         shape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp)
     ) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(modifier = Modifier.verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -266,6 +269,7 @@ fun MoreOptionsSheet(
                     colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = AccentFill)
                 )
             }
+            OptionChip("Use system brightness", false, Modifier.fillMaxWidth(), onResetBrightness)
             Spacer(Modifier.height(6.dp))
         }
     }

@@ -85,16 +85,7 @@ fun SettingsDialog(
     settings: AppSettings,
     onPickSubtitleFolder: () -> Unit,
     onDismiss: () -> Unit,
-    onSave: (
-        oledDarkMode: Boolean,
-        paletteId: String,
-        autoMatchLocalSubs: Boolean,
-        lang: String,
-        osKey: String,
-        subDlKey: String,
-        autoSync: Boolean,
-        hwAccel: Boolean
-    ) -> Unit
+    onSave: (AppSettings, (Boolean) -> Unit) -> Unit
 ) {
     var paletteId by rememberSaveable { mutableStateOf(settings.paletteId) }
     var oledDarkMode by rememberSaveable { mutableStateOf(settings.oledDarkMode) }
@@ -105,13 +96,15 @@ fun SettingsDialog(
     var autoSync by remember { mutableStateOf(settings.autoSyncOnDownload) }
     var hwAccel by remember { mutableStateOf(settings.hardwareAcceleration) }
     var langExpanded by remember { mutableStateOf(false) }
+    var saving by remember { mutableStateOf(false) }
+    var saveFailed by remember { mutableStateOf(false) }
 
     val selectedLangLabel = SUPPORTED_SUBTITLE_LANGUAGES.firstOrNull { it.first == selectedLang }?.second ?: "English"
 
     VlcXPlayerTheme(oledDarkMode, paletteId) {
         val colors = LocalXColors.current
         AlertDialog(
-            onDismissRequest = onDismiss,
+            onDismissRequest = { if (!saving) onDismiss() },
             containerColor = colors.surface,
             shape = RoundedCornerShape(10.dp),
             title = {
@@ -281,22 +274,41 @@ fun SettingsDialog(
                             unfocusedContainerColor = colors.bg
                         )
                     )
+                    if (saveFailed) Text("Could not save settings. Your previous settings are unchanged.",
+                        color = XTextPrimary, fontSize = 12.sp)
                     Spacer(Modifier.height(2.dp))
                 }
             },
             confirmButton = {
                 Button(
+                    enabled = !saving,
                     onClick = {
-                        onSave(oledDarkMode, paletteId, autoMatchLocal, selectedLang, osApiKey, subDlKey, autoSync, hwAccel)
+                        saving = true
+                        saveFailed = false
+                        onSave(settings.copy(
+                            oledDarkMode = oledDarkMode,
+                            paletteId = paletteId,
+                            autoMatchLocalSubtitles = autoMatchLocal,
+                            subtitleLanguage = selectedLang,
+                            openSubtitlesApiKey = osApiKey,
+                            subDlApiKey = subDlKey,
+                            autoSyncOnDownload = autoSync,
+                            hardwareAcceleration = hwAccel
+                        )) { saved ->
+                            saving = false
+                            saveFailed = !saved
+                            if (saved) onDismiss()
+                        }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = AccentFill),
                     shape = RoundedCornerShape(5.dp)
                 ) {
-                    Text("Save", color = Color.White, fontWeight = FontWeight.SemiBold)
+                    Text(if (saving) "Saving…" else if (saveFailed) "Retry save" else "Save",
+                        color = Color.White, fontWeight = FontWeight.SemiBold)
                 }
             },
             dismissButton = {
-                TextButton(onClick = onDismiss) {
+                TextButton(onClick = onDismiss, enabled = !saving) {
                     Text("Cancel", color = XTextSecondary)
                 }
             }

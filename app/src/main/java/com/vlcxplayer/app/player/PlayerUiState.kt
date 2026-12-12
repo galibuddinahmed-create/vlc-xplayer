@@ -57,6 +57,8 @@ data class PlayerUiState(
     val oledDarkMode: Boolean = true,
     val paletteId: String = "IRIS",
     val isPlaying: Boolean = false,
+    val isSeekable: Boolean = false,
+    val mediaToken: Long = 0L,
     val isBuffering: Boolean = true,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,

@@ -1,9 +1,13 @@
 package com.vlcxplayer.app.data.vault
 
+import android.Manifest
 import android.content.ContentValues
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
@@ -16,7 +20,10 @@ import com.vlcxplayer.app.data.local.UserPreferences
 import com.vlcxplayer.app.data.local.VaultDao
 import com.vlcxplayer.app.data.local.VaultVideoEntity
 import com.vlcxplayer.app.data.media.VideoItem
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -26,7 +33,9 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.UUID
 import java.security.DigestInputStream
+import java.security.DigestOutputStream
 import java.security.MessageDigest
+import kotlin.coroutines.coroutineContext
 
 data class SharedEncryptOutcome(
     val encryptedCount: Int,
@@ -34,17 +43,34 @@ data class SharedEncryptOutcome(
     val unprotected: Int
 )
 
+data class VaultEraseOutcome(val erasedIds: List<String>, val failedCount: Int)
+
+enum class VaultGalleryRestoreFailure(val message: String) {
+    LOCKED("Vault locked"),
+    SOURCE_MISSING_OR_INVALID("Encrypted source missing or unreadable"),
+    PERMISSION_REQUIRED("Gallery write permission required"),
+    WRITE_OR_VERIFY_FAILED("Gallery could not write or verify the file")
+}
+
+data class VaultGalleryRestoreOutcome(
+    val restoredIds: List<String>,
+    val failures: Map<String, VaultGalleryRestoreFailure>
+)
+
 class VaultRepository(
     private val context: Context,
     private val vaultDao: VaultDao,
     private val prefs: UserPreferences
 ) {
-    internal val backups = VaultBackups(context, vaultDao)
+    private val vaultFileOperations = Mutex()
+    internal val backups = VaultBackups(context, vaultDao) {
+        prefs.settings.first().localSubtitleFolderUri.takeIf(String::isNotBlank)?.let(Uri::parse)
+    }
 
-    suspend fun manageBackups(folder: Uri?, code: String?, recover: Boolean) {
+    suspend fun manageBackups(folder: Uri?, code: String?, recover: Boolean, trashedIds: Set<String> = emptySet()) {
         val local = synchronized(this) { unlockedMasterKey?.copyOf() } ?: return
         try {
-            backups.run(local, folder, code, recover)
+            vaultFileOperations.withLock { backups.run(local, folder, code, recover, trashedIds) }
         } finally {
             local.fill(0)
         }
@@ -160,6 +186,8 @@ class VaultRepository(
             val encVideoFile = File(vaultDir, "$id.vlt")
             val encThumbFile = File(vaultDir, "$id.tmb")
 
+            val mime = VaultMediaType.resolve(video.displayName, video.mimeType)
+                ?.takeIf { it.startsWith("video/") } ?: return@forEachIndexed
             val digest = MessageDigest.getInstance("SHA-256")
             val encryptedOk = runCatching {
                 val input = context.contentResolver.openInputStream(video.uri) ?: return@runCatching false
@@ -186,7 +214,7 @@ class VaultRepository(
                         sizeBytes = bytesWritten,
                         width = video.width,
                         height = video.height,
-                        mimeType = video.mimeType.ifBlank { "video/mp4" },
+                        mimeType = mime,
                         encryptedFilePath = encVideoFile.absolutePath,
                         encryptedThumbPath = thumbPath,
                         originalFolderName = video.folderName,
@@ -319,86 +347,142 @@ class VaultRepository(
     suspend fun restoreItemsToGallery(
         items: List<VaultVideoEntity>,
         onProgress: (index: Int, total: Int, name: String) -> Unit
-    ): List<String> = withContext(Dispatchers.IO) {
-        val session = unlockedMasterKey ?: return@withContext emptyList()
+    ): VaultGalleryRestoreOutcome = withContext(Dispatchers.IO) {
+        val uniqueItems = items.distinctBy { it.id }
+        val session = unlockedMasterKey ?: return@withContext VaultGalleryRestoreOutcome(
+            emptyList(), uniqueItems.associate { it.id to VaultGalleryRestoreFailure.LOCKED }
+        )
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
+            context.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+            return@withContext VaultGalleryRestoreOutcome(
+                emptyList(), uniqueItems.associate { it.id to VaultGalleryRestoreFailure.PERMISSION_REQUIRED }
+            )
+        }
         val restoredIds = mutableListOf<String>()
+        val failures = linkedMapOf<String, VaultGalleryRestoreFailure>()
 
-        items.forEachIndexed { idx, item ->
-            onProgress(idx + 1, items.size, item.displayName)
+        uniqueItems.forEachIndexed { idx, item ->
+            coroutineContext.ensureActive()
+            onProgress(idx + 1, uniqueItems.size, item.displayName)
             val srcFile = File(item.encryptedFilePath)
-            if (session !== unlockedMasterKey) return@forEachIndexed
-            if (item.sizeBytes <= 0 || srcFile.length() - VaultCrypto.HEADER_SIZE != item.sizeBytes) {
+            if (session !== unlockedMasterKey) {
+                failures[item.id] = VaultGalleryRestoreFailure.LOCKED
+                return@forEachIndexed
+            }
+            val mime = VaultMediaType.resolve(item.displayName, item.mimeType)
+            if (mime == null || item.sizeBytes <= 0 || srcFile.length() - VaultCrypto.HEADER_SIZE != item.sizeBytes) {
+                failures[item.id] = VaultGalleryRestoreFailure.SOURCE_MISSING_OR_INVALID
                 return@forEachIndexed
             }
 
-            val ok = runCatching {
-                val isImage = item.isImage
-                val mime = item.mimeType.ifBlank { if (isImage) "image/jpeg" else "video/mp4" }
+            try {
+                val isImage = mime.startsWith("image/")
                 val values = ContentValues().apply {
                     put(MediaStore.MediaColumns.DISPLAY_NAME, item.displayName)
                     put(MediaStore.MediaColumns.MIME_TYPE, mime)
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        val relDir = if (isImage) {
-                            "${Environment.DIRECTORY_PICTURES}/Velo Restored"
-                        } else {
-                            "${Environment.DIRECTORY_MOVIES}/Velo Restored"
-                        }
-                        put(MediaStore.MediaColumns.RELATIVE_PATH, relDir)
+                        val folder = if (isImage) Environment.DIRECTORY_PICTURES else Environment.DIRECTORY_MOVIES
+                        put(MediaStore.MediaColumns.RELATIVE_PATH, "$folder/Velo Restored")
                         put(MediaStore.MediaColumns.IS_PENDING, 1)
                     }
                 }
                 val collection = if (isImage) {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-                    } else {
-                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-                    }
+                    } else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
                 } else {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-                    } else {
-                        MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-                    }
+                    } else MediaStore.Video.Media.EXTERNAL_CONTENT_URI
                 }
-
-                val destUri = context.contentResolver.insert(collection, values) ?: return@runCatching false
+                val resolver = context.contentResolver
+                val destUri = checkNotNull(resolver.insert(collection, values))
+                val job = coroutineContext
                 var published = false
                 try {
-                    val outStream = checkNotNull(context.contentResolver.openOutputStream(destUri))
-                    outStream.use { out ->
+                    val expected = MessageDigest.getInstance("SHA-256")
+                    DigestOutputStream(checkNotNull(resolver.openOutputStream(destUri)), expected).use { out ->
                         val written = VaultCrypto.decryptFileToStream(srcFile, out, session) {
+                            job.ensureActive()
                             check(unlockedMasterKey === session) { "Vault locked" }
                         }
                         check(written == item.sizeBytes)
                     }
+                    val actual = MessageDigest.getInstance("SHA-256")
+                    var count = 0L
+                    checkNotNull(resolver.openInputStream(destUri)).use { input ->
+                        val buffer = ByteArray(64 * 1024)
+                        while (true) {
+                            job.ensureActive()
+                            check(unlockedMasterKey === session) { "Vault locked" }
+                            val n = input.read(buffer)
+                            if (n < 0) break
+                            count += n
+                            check(count <= item.sizeBytes)
+                            actual.update(buffer, 0, n)
+                        }
+                    }
+                    check(count == item.sizeBytes && MessageDigest.isEqual(expected.digest(), actual.digest()))
+                    job.ensureActive()
                     check(unlockedMasterKey === session)
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
-                        check(context.contentResolver.update(destUri, done, null, null) == 1)
+                        check(resolver.update(destUri, done, null, null) == 1)
                     }
                     published = true
-                    true
+                    restoredIds.add(item.id)
                 } finally {
-                    if (!published) runCatching { context.contentResolver.delete(destUri, null, null) }
+                    // Only remove the output just created, and never the encrypted original.
+                    if (!published) runCatching { resolver.delete(destUri, null, null) }
                 }
-            }.getOrDefault(false)
-
-            if (ok) {
-                restoredIds.add(item.id)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failures[item.id] = when {
+                    unlockedMasterKey !== session -> VaultGalleryRestoreFailure.LOCKED
+                    e is SecurityException -> VaultGalleryRestoreFailure.PERMISSION_REQUIRED
+                    else -> VaultGalleryRestoreFailure.WRITE_OR_VERIFY_FAILED
+                }
             }
         }
-        restoredIds
+        VaultGalleryRestoreOutcome(restoredIds, failures)
     }
 
-    suspend fun deleteVaultItemsPermanently(items: List<VaultVideoEntity>) = withContext(Dispatchers.IO) {
-        if (!isUnlocked()) return@withContext
-        items.forEach { item ->
-            runCatching { File(item.encryptedFilePath).delete() }
-            item.encryptedThumbPath?.let { runCatching { File(it).delete() } }
-            decryptedThumbCache.remove(item.id)
+    suspend fun deleteVaultItemsPermanently(items: List<VaultVideoEntity>): VaultEraseOutcome =
+        withContext(Dispatchers.IO) {
+            val uniqueItems = items.distinctBy { it.id }
+            val session = unlockedMasterKey ?: return@withContext VaultEraseOutcome(emptyList(), uniqueItems.size)
+            vaultFileOperations.withLock {
+                val erasedIds = mutableListOf<String>()
+                for (item in uniqueItems) {
+                    coroutineContext.ensureActive()
+                    if (unlockedMasterKey !== session) break
+                    try {
+                        val current = vaultDao.getById(item.id)
+                        if (current == null) {
+                            // Do not act on stale paths after the current record has gone.
+                            continue
+                        }
+                        if (current.encryptedFilePath != item.encryptedFilePath ||
+                            current.encryptedThumbPath != item.encryptedThumbPath) continue
+                        if (unlockedMasterKey !== session) break
+                        // Remove the preview first; if it can't be removed, don't touch the media.
+                        val thumbRemoved = current.encryptedThumbPath?.let { removePrivateVaultFile(vaultDir, File(it)) } ?: true
+                        if (!thumbRemoved || !removePrivateVaultFile(vaultDir, File(current.encryptedFilePath))) continue
+                        vaultDao.deleteByIds(listOf(current.id))
+                        if (vaultDao.getById(current.id) == null) {
+                            decryptedThumbCache.remove(current.id)
+                            erasedIds += current.id
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        // Keep the row so the user can retry a failed erase.
+                    }
+                }
+                VaultEraseOutcome(erasedIds, uniqueItems.size - erasedIds.size)
+            }
         }
-        vaultDao.deleteByIds(items.map { it.id })
-    }
 
     @Synchronized
     fun getPlayableStreamUrl(item: VaultVideoEntity): String? {
@@ -414,7 +498,11 @@ class VaultRepository(
         val thumbPath = item.encryptedThumbPath ?: return@withContext null
         val bytes = runCatching { VaultCrypto.decryptBytes(File(thumbPath), masterKey) }.getOrNull() ?: return@withContext null
         val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.RGB_565 }
-        val bmp = runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) }.getOrNull()
+        val bmp = runCatching {
+            val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+            if (item.isImage && raw != null) orientPhoto(raw, photoOrientation(File(item.encryptedFilePath), masterKey))
+            else raw
+        }.getOrNull()
         synchronized(this@VaultRepository) {
             if (unlockedMasterKey !== masterKey) return@withContext null
             if (bmp != null) decryptedThumbCache.put(item.id, bmp)
@@ -437,8 +525,39 @@ class VaultRepository(
             var sample = 1
             while (bounds.outWidth / sample > 2048 || bounds.outHeight / sample > 2048) sample *= 2
             val options = BitmapFactory.Options().apply { inSampleSize = sample }
-            VaultCrypto.withDecryptedStream(file, masterKey) { BitmapFactory.decodeStream(it, null, options) }
+            val raw = VaultCrypto.withDecryptedStream(file, masterKey) { BitmapFactory.decodeStream(it, null, options) }
+            raw?.let { orientPhoto(it, photoOrientation(file, masterKey)) }
         }.getOrNull()?.takeIf { unlockedMasterKey === masterKey }
+    }
+
+    private fun photoOrientation(file: File, key: ByteArray): Int = runCatching {
+        VaultCrypto.withDecryptedStream(file, key) { input ->
+            ExifInterface(input).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+        }
+    }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+    /** The encrypted original and exported bytes are never rewritten. */
+    private fun orientPhoto(raw: Bitmap, orientation: Int): Bitmap {
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.setScale(-1f, 1f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.setRotate(180f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.setScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.setRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.setRotate(90f)
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.setRotate(-90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.setRotate(-90f)
+            else -> return raw
+        }
+        val oriented = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true)
+        if (oriented !== raw) raw.recycle()
+        return oriented
     }
 
     private data class UriMeta(val displayName: String, val sizeBytes: Long, val mimeType: String)
@@ -456,11 +575,10 @@ class VaultRepository(
                 }
             }
         }
-        val detectedMime = context.contentResolver.getType(uri)
-            ?: hintMime?.takeIf { !it.endsWith("/*") }
-            ?: guessMimeFromName(name)
-            ?: if (hintMime?.startsWith("image/") == true) "image/jpeg" else "video/mp4"
-
+        val providerType = runCatching { context.contentResolver.getType(uri) }.getOrNull()
+        val detectedMime = VaultMediaType.resolve(name, providerType, hintMime)
+            ?: sniffMediaMime(uri)
+            ?: throw IllegalArgumentException("Unsupported vault media type")
         val finalName = name?.takeIf { it.isNotBlank() } ?: run {
             val ext = if (detectedMime.startsWith("image/")) "jpg" else "mp4"
             "Vault_${System.currentTimeMillis()}.$ext"
@@ -468,20 +586,20 @@ class VaultRepository(
         return UriMeta(finalName, size, detectedMime)
     }
 
-    private fun guessMimeFromName(name: String?): String? {
-        val ext = name?.substringAfterLast('.', "")?.lowercase() ?: return null
-        return when (ext) {
-            "jpg", "jpeg" -> "image/jpeg"
-            "png" -> "image/png"
-            "webp" -> "image/webp"
-            "gif" -> "image/gif"
-            "heic", "heif" -> "image/heic"
-            "mp4", "m4v" -> "video/mp4"
-            "mkv" -> "video/x-matroska"
-            "webm" -> "video/webm"
-            "mov" -> "video/quicktime"
-            "avi" -> "video/x-msvideo"
-            else -> null
+    private fun sniffMediaMime(uri: Uri): String? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        runCatching { context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) } }
+        VaultMediaType.concreteType(bounds.outMimeType)?.let { return it }
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(context, uri)
+            val hasVideo = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO) == "yes"
+            if (hasVideo) VaultMediaType.concreteType(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_MIMETYPE))
+            else null
+        } catch (_: Exception) {
+            null
+        } finally {
+            runCatching { retriever.release() }
         }
     }
 
