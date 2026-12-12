@@ -135,11 +135,10 @@ fun SubtitleSearchAndSyncSheet(
                 },
                 divider = { HorizontalDivider(thickness = 0.5.dp, color = colors.border) }
             ) {
-                val localCount = state.subtitleTool.localMatches.size
                 Tab(
                     selected = activeTab == 0,
                     onClick = { activeTab = 0 },
-                    text = { Text("On Device (${state.subtitleTracks.size + localCount})", fontSize = 12.sp) },
+                    text = { Text("On Device", fontSize = 12.sp) },
                     selectedContentColor = AccentText,
                     unselectedContentColor = XTextSecondary
                 )
@@ -196,7 +195,10 @@ private fun TracksAndLocalTab(
     onPickLocalFile: () -> Unit
 ) {
     val colors = LocalXColors.current
-    val localMatches = state.subtitleTool.localMatches
+    val localMatches = state.subtitleTool.localMatches.filterNot {
+        it.uri.toString() == state.subtitleTool.activeLocalUri
+    }
+    var expanded by remember(state.uriString, state.subtitleTool.activeLocalUri) { mutableStateOf(false) }
 
     LazyColumn(
         modifier = Modifier.fillMaxWidth(),
@@ -217,23 +219,22 @@ private fun TracksAndLocalTab(
 
         if (localMatches.isNotEmpty()) {
             item {
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    text = "MATCHED ON YOUR PHONE",
-                    color = XGreenSuccess,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 0.8.sp
-                )
+                OutlinedButton(
+                    onClick = { expanded = !expanded },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(5.dp)
+                ) {
+                    Text(if (expanded) "Hide suggestions" else "Other subtitle files (${localMatches.size})",
+                        color = AccentText, fontSize = 13.sp)
+                }
             }
-            items(localMatches, key = { it.uri.toString() }) { local ->
-                val isActive = state.subtitleTool.activeExternalSrtName == local.fileName
+            if (expanded) items(localMatches, key = { it.uri.toString() }) { local ->
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(5.dp))
-                        .background(if (isActive) AccentTint else colors.surfaceElevated)
-                        .border(0.75.dp, if (isActive) AccentFill else colors.border, RoundedCornerShape(5.dp))
+                        .background(colors.surfaceElevated)
+                        .border(0.75.dp, colors.border, RoundedCornerShape(5.dp))
                         .clickable { onSelectLocalSubtitle(local) }
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -241,14 +242,14 @@ private fun TracksAndLocalTab(
                     Icon(
                         imageVector = Icons.Default.Subtitles,
                         contentDescription = null,
-                        tint = if (isActive) AccentText else XGreenSuccess,
+                        tint = XTextSecondary,
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(Modifier.width(10.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = local.fileName,
-                            color = if (isActive) AccentText else XTextPrimary,
+                            color = XTextPrimary,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Medium,
                             maxLines = 1,
@@ -261,9 +262,6 @@ private fun TracksAndLocalTab(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                    }
-                    if (isActive) {
-                        Icon(Icons.Default.Check, contentDescription = "Active", tint = AccentText, modifier = Modifier.size(18.dp))
                     }
                 }
             }
@@ -282,15 +280,19 @@ private fun TracksAndLocalTab(
         item {
             TrackRow(
                 label = "Disable Subtitles",
-                selected = state.currentSubtitleTrackId == -1,
+                selected = state.currentSubtitleTrackId == -1 && state.subtitleTool.activeExternalSrtPath == null,
                 onClick = { onSelectTrack(-1) }
             )
         }
-        items(state.subtitleTracks) { track ->
+        items(state.subtitleTracks.filter { it.id >= 0 }.distinctBy { it.id }) { track ->
+            val selected = track.id == state.currentSubtitleTrackId
+            val sourceName = state.subtitleTool.activeExternalSrtName.takeIf {
+                selected && state.subtitleTool.activeLocalUri != null
+            }
             TrackRow(
-                label = track.name,
-                selected = track.id == state.currentSubtitleTrackId,
-                onClick = { onSelectTrack(track.id) }
+                label = sourceName ?: track.name,
+                selected = selected,
+                onClick = { if (!selected) onSelectTrack(track.id) }
             )
         }
     }
@@ -675,6 +677,9 @@ private fun TrackRow(label: String, selected: Boolean, onClick: () -> Unit) {
     ) {
         Text(
             text = label,
+            modifier = Modifier.weight(1f),
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
             color = if (selected) AccentText else XTextPrimary,
             fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
             fontSize = 14.sp

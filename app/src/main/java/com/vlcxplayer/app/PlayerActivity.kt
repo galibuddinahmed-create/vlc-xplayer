@@ -230,7 +230,7 @@ class PlayerActivity : ComponentActivity() {
                         vlcController.setSubtitleTrack(id)
                         trackChoice = "track:$id"
                         uiState.update { it.copy(currentSubtitleTrackId = id, subtitleTool = it.subtitleTool.copy(
-                            activeExternalSrtPath = null, activeExternalSrtName = null, activeSrtCues = emptyList(),
+                            activeLocalUri = null, activeExternalSrtPath = null, activeExternalSrtName = null, activeSrtCues = emptyList(),
                             activeSubtitleFpsHint = null
                         )) }
                         savePlaybackStateNow()
@@ -301,6 +301,17 @@ class PlayerActivity : ComponentActivity() {
         lifecycleScope.launch { loadCurrentPlaylistItem() }
     }
 
+    override fun onStart() {
+        super.onStart()
+        vlcController.startVideoOutput()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        hideSystemBars()
+        vlcController.refreshVideoOutput()
+    }
+
     override fun onPause() {
         super.onPause()
         savePlaybackStateNow()
@@ -310,6 +321,8 @@ class PlayerActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        vlcController.pause()
+        vlcController.stopVideoOutput()
         super.onStop()
         if (isVaultSession && !isChangingConfigurations && !isFinishing && !pickingSubtitle) {
             app.vaultRepository.lock()
@@ -327,6 +340,7 @@ class PlayerActivity : ComponentActivity() {
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         uiState.update { it.copy(isInPipMode = isInPictureInPictureMode) }
+        if (::vlcController.isInitialized) vlcController.refreshVideoOutput()
     }
 
     override fun onDestroy() {
@@ -459,11 +473,10 @@ class PlayerActivity : ComponentActivity() {
                 it.copy(subtitleTool = it.subtitleTool.copy(localMatches = matches))
             }
 
-            val topMatch = matches.firstOrNull()
+            val topMatch = LocalSubtitleMatcher.singleAutoMatch(matches) { it.score }
             if (initialChoice == subtitleRevision && !alreadyHasExternalSub &&
                 appSettings.autoMatchLocalSubtitles &&
-                topMatch != null &&
-                topMatch.score >= LocalSubtitleMatcher.AUTO_ATTACH_THRESHOLD
+                topMatch != null
             ) {
                 attachLocalSubtitleCandidate(topMatch, autoMatched = true)
             }
@@ -494,6 +507,7 @@ class PlayerActivity : ComponentActivity() {
                     subtitleDelayMs = 0L,
                     subtitleTool = it.subtitleTool.copy(
                         activeSubtitleFpsHint = null,
+                        activeLocalUri = candidate.uri.toString(),
                         activeExternalSrtPath = cachedFile.absolutePath,
                         activeExternalSrtName = candidate.fileName,
                         activeSrtCues = cues,
@@ -658,6 +672,7 @@ class PlayerActivity : ComponentActivity() {
                         subtitleDelayMs = 0L,
                         subtitleTool = it.subtitleTool.copy(
                             isDownloading = false,
+                            activeLocalUri = null,
                             activeExternalSrtPath = srtFile.absolutePath,
                             activeExternalSrtName = candidate.fileName,
                             activeSrtCues = cues,

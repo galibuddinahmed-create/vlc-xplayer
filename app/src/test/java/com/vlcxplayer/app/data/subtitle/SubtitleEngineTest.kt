@@ -8,6 +8,42 @@ import java.io.File
 
 class SubtitleEngineTest {
 
+    private fun choose(files: List<Pair<String, String>>): String? {
+        val ranked = files.map { (name, dir) ->
+            name to LocalSubtitleMatcher.scoreLocalSubtitle("Dune.2021.mkv", "Movies/Dune", name, dir).first
+        }.sortedByDescending { it.second }
+        return LocalSubtitleMatcher.singleAutoMatch(ranked) { it.second }?.first
+    }
+
+    @Test fun sevenSidecarsSelectOnePreferredFullSubtitle() {
+        val files = listOf("Dune.2021.ar", "Dune.2021.en.forced", "Dune.2021.en", "Dune.2021",
+            "Dune.2021.hi", "Dune.1984", "Dune.2021.es").map { "$it.srt" to "Movies/Dune" }
+        for (i in files.indices) assertEquals("Dune.2021.en.srt", choose(files.drop(i) + files.take(i)))
+    }
+
+    @Test fun equalRankedCopiesRequireManualChoice() {
+        assertEquals(null, choose((1..7).map { "Dune.2021.en.srt" to "Download/$it" }))
+    }
+
+    @Test fun sharedFoldersDoNotAutoSelectGenericSubtitles() {
+        for (folder in listOf("Movies/Dune", "Movies/Dune/Season1/Subs", "Movies/Dune/Season2")) {
+            assertEquals(null, choose(listOf("English.srt" to folder)))
+        }
+    }
+
+    @Test fun wrongLanguageOrNoSidecarsLeavesPlayerAlone() {
+        assertEquals(null, choose(emptyList()))
+        for (tag in listOf("nl", "id", "hi", "pl", "ar", "es", "ko")) {
+            assertEquals(null, choose(listOf("Dune.2021.$tag.srt" to "Movies/Dune")))
+        }
+    }
+
+    @Test fun matchingYearSourceAndGroupAreInsufficient() {
+        assertEquals(0, LocalSubtitleMatcher.scoreLocalSubtitle("Dune.2021.BluRay-GRP.mkv",
+            "Movies", "Other.2021.BluRay-GRP.en.srt", "Movies").first)
+    }
+
+
     @Test
     fun parsesMovieFilenameWithYearAndReleaseGroup() {
         val parsed = MediaFilenameParser.parse("Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.Atmos.H.265-FLUX.mkv")

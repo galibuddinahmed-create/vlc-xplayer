@@ -34,7 +34,6 @@ class VlcPlayerController(
     private val mediaPlayer: MediaPlayer
 
     private var currentPfd: ParcelFileDescriptor? = null
-    private var attachedLayout: VLCVideoLayout? = null
     private var pendingPlayRequest: PlayRequest? = null
 
     @Volatile private var generation = 0L
@@ -75,6 +74,8 @@ class VlcPlayerController(
 
     init {
         val options = arrayListOf(
+            // Velo selects sidecars. VLC's directory scan can load every sibling SRT.
+            "--no-sub-autodetect-file",
             "--rtsp-tcp",
             "--network-caching=1500",
             "--file-caching=600",
@@ -133,11 +134,11 @@ class VlcPlayerController(
                         pendingAudioDelayMs = null
                     }
                     pendingSubPath?.let { path ->
+                        pendingSubPath = null
                         val f = File(path)
                         if (f.exists()) {
                             mediaPlayer.addSlave(IMedia.Slave.Type.Subtitle, Uri.fromFile(f), true)
                         }
-                        pendingSubPath = null
                     }
                     pendingTrack?.let {
                         mediaPlayer.spuTrack = it
@@ -207,28 +208,55 @@ class VlcPlayerController(
         mainHandler.postDelayed(r, 250L)
     }
 
+    private val output by lazy {
+        VideoOutputBinding<VLCVideoLayout>(
+            connected = { mediaPlayer.getVLCVout().areViewsAttached() },
+            connect = { mediaPlayer.attachViews(it, null, true, false) },
+            disconnect = { mediaPlayer.detachViews() }
+        )
+    }
+
     fun attachVideoLayout(layout: VLCVideoLayout) {
         if (released.get()) return
-        if (attachedLayout === layout) return
-        if (attachedLayout != null) {
-            runCatching { mediaPlayer.detachViews() }
+        output.layout = layout
+        refreshVideoOutput()
+    }
+
+    fun startVideoOutput() {
+        if (released.get()) return
+        output.visible = true
+        refreshVideoOutput()
+    }
+
+    fun stopVideoOutput() {
+        if (released.get()) return
+        output.visible = false
+        output.detach()
+    }
+
+    fun refreshVideoOutput() {
+        if (released.get() || !output.visible) return
+        val layout = output.layout ?: return
+        bindOutput()
+        // Recheck after Android has restored the window or resized it for PiP.
+        layout.post {
+            if (released.get() || !output.visible || output.layout !== layout) return@post
+            if (bindOutput()) {
+                mediaPlayer.updateVideoSurfaces()
+                mediaPlayer.setVideoTrackEnabled(true)
+            } else {
+                onError("Could not reconnect the video display. Reopen this video.")
+            }
         }
-        attachedLayout = layout
-        runCatching {
-            mediaPlayer.attachViews(layout, null, true, false)
-        }
-        // Start queued playback now that the video surface is guaranteed ready!
+    }
+
+    private fun bindOutput(): Boolean {
+        if (!output.ensureAttached()) return false
         pendingPlayRequest?.let { req ->
             pendingPlayRequest = null
             executePlayRequest(req)
         }
-    }
-
-    fun detachVideoLayout() {
-        if (attachedLayout != null) {
-            runCatching { mediaPlayer.detachViews() }
-            attachedLayout = null
-        }
+        return true
     }
 
     fun playUri(
@@ -250,7 +278,7 @@ class VlcPlayerController(
             audioDelayMs = audioDelayMs,
             playbackSpeed = playbackSpeed
         )
-        if (attachedLayout == null) {
+        if (!output.ensureAttached()) {
             pendingPlayRequest = req
             return
         }
@@ -312,6 +340,7 @@ class VlcPlayerController(
             if (mediaPlayer.isPlaying) {
                 mediaPlayer.pause()
             } else {
+                if (!bindOutput()) return
                 mediaPlayer.play()
             }
         }
@@ -329,7 +358,7 @@ class VlcPlayerController(
     fun play() {
         if (released.get()) return
         runCatching {
-            if (!mediaPlayer.isPlaying) {
+            if (!mediaPlayer.isPlaying && bindOutput()) {
                 mediaPlayer.play()
             }
         }
@@ -402,6 +431,7 @@ class VlcPlayerController(
 
     fun setSubtitleTrack(id: Int) {
         if (released.get()) return
+        pendingPlayRequest = pendingPlayRequest?.copy(externalSubtitlePath = "track:$id")
         pendingSubPath = null
         pendingTrack = null
         runCatching { mediaPlayer.spuTrack = id }
@@ -409,8 +439,17 @@ class VlcPlayerController(
 
     fun attachExternalSubtitle(file: File): Boolean {
         if (released.get() || !file.exists()) return false
+        pendingPlayRequest?.let {
+            pendingPlayRequest = it.copy(externalSubtitlePath = file.absolutePath, subtitleDelayMs = 0L)
+            return true
+        }
         return runCatching {
             val ok = mediaPlayer.addSlave(IMedia.Slave.Type.Subtitle, Uri.fromFile(file), true)
+            if (ok) {
+                pendingSubPath = null
+                pendingTrack = null
+                pendingSubDelayMs = null
+            }
             scheduleTrackMetadataRefresh()
             ok
         }.getOrDefault(false)
@@ -442,7 +481,8 @@ class VlcPlayerController(
         runCatching { mediaPlayer.setEventListener(null) }
         runCatching { mediaPlayer.stop() }
         runCatching { mediaPlayer.media = null }
-        detachVideoLayout()
+        output.detach()
+        output.layout = null
         runCatching { mediaPlayer.release() }
         runCatching { libVlc.release() }
         closeCurrentPfd()

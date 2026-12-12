@@ -31,6 +31,14 @@ object LocalSubtitleMatcher {
     private val SUBTITLE_EXTS = setOf("srt", "ass", "ssa", "vtt")
     const val AUTO_ATTACH_THRESHOLD = 80
 
+    // A tie between different releases or folders needs a manual choice.
+    internal fun <T> singleAutoMatch(ranked: List<T>, score: (T) -> Int): T? {
+        val first = ranked.firstOrNull() ?: return null
+        val best = score(first)
+        if (best < AUTO_ATTACH_THRESHOLD || ranked.drop(1).any { score(it) >= best }) return null
+        return first
+    }
+
     suspend fun findMatchingSubtitles(
         context: Context,
         videoUri: Uri,
@@ -65,7 +73,11 @@ object LocalSubtitleMatcher {
 
         // Deduplicate and score
         rawDiscovered
-            .distinctBy { "${it.fileName.lowercase()}|${it.folderPath.lowercase()}" }
+            .distinctBy { it.uri }
+            .distinctBy {
+                val folder = normalizePath(it.folderPath)
+                if (folder.isBlank()) it.uri.toString() else "$folder/${it.fileName.lowercase()}"
+            }
             .mapNotNull { raw ->
                 val (score, reason) = scoreLocalSubtitle(
                     videoFilename = videoFilename,
@@ -139,9 +151,11 @@ object LocalSubtitleMatcher {
         val reasons = mutableListOf<String>()
 
         // 1. Exact filename stem match (e.g., Movie.2024.1080p.mkv <-> Movie.2024.1080p.en.srt)
-        if (videoStem.equals(subStemRaw, ignoreCase = true) ||
+        val exact = videoStem.equals(subStemRaw, ignoreCase = true) ||
             videoStem.equals(subStemStripped, ignoreCase = true)
-        ) {
+        var titleMatch = exact
+        var strongMatch = exact
+        if (exact) {
             score += 150
             reasons.add("Exact Name")
         }
@@ -152,7 +166,7 @@ object LocalSubtitleMatcher {
         val sameOrChildFolder = normVideoDir.isNotBlank() && normSubDir.isNotBlank() &&
             (normVideoDir == normSubDir || normSubDir.startsWith("$normVideoDir/"))
         if (sameOrChildFolder) {
-            score += 50
+            score += if (normVideoDir == normSubDir) 50 else 40
             reasons.add("Same Folder")
         }
 
@@ -169,6 +183,8 @@ object LocalSubtitleMatcher {
                 if (vParsed.season == sParsed.season && vParsed.episode == sParsed.episode) {
                     val titleSim = tokenJaccard(vParsed.cleanTitle, sParsed.cleanTitle)
                     if (titleSim >= 0.5) {
+                        titleMatch = true
+                        strongMatch = strongMatch || titleSim >= 0.8
                         score += 95
                         reasons.add("S${vParsed.season}E${vParsed.episode} Match")
                     }
@@ -181,9 +197,12 @@ object LocalSubtitleMatcher {
             // Movie matching
             val titleSim = tokenJaccard(vParsed.cleanTitle, sParsed.cleanTitle)
             if (titleSim >= 0.8) {
+                titleMatch = true
+                strongMatch = strongMatch || vNumbers == sNumbers
                 score += 85
                 reasons.add("Title Match")
             } else if (titleSim >= 0.55) {
+                titleMatch = true
                 score += 55
                 reasons.add("Fuzzy Match")
             }
@@ -215,24 +234,26 @@ object LocalSubtitleMatcher {
             reasons.add(preferredLanguageIso3.uppercase())
         }
 
+        // Folder, release group and year alone cannot identify a movie.
+        if (!titleMatch) {
+            val relative = normSubDir.removePrefix("$normVideoDir/")
+            val generic = subStemStripped.lowercase() in setOf("english", "eng", "en", "subtitle", "subtitles")
+            if (!sameOrChildFolder || !generic) return 0 to ""
+            val dedicated = relative in setOf("subs", "subtitles", "sub") &&
+                normVideoDir.substringAfterLast('/') !in setOf("download", "downloads", "movies", "videos")
+            val eligible = dedicated && !vParsed.isSeries && matchesLanguageTag(subFilename, preferredLanguageIso3)
+            return (if (eligible) 85 else 40) to "Folder subtitle"
+        }
+        if (!strongMatch) score = minOf(score, AUTO_ATTACH_THRESHOLD - 1)
+        if (Regex("""(?i)[._ -]forced[._ -]""").containsMatchIn(subFilename)) score -= 10
+
         if (!matchesLanguageTag(subFilename, preferredLanguageIso3) &&
-            listOf("eng", "ara", "spa", "ger", "fre", "rus", "ita", "por", "jpn", "chi", "kor", "tur")
+            listOf("eng", "ara", "spa", "ger", "fre", "rus", "ita", "por", "jpn", "chi", "kor", "tur", "hin", "dut", "pol", "ind")
                 .any { matchesLanguageTag(subFilename, it) }) {
             score = minOf(score, AUTO_ATTACH_THRESHOLD - 1)
         }
 
-        // Require at least a semantic or filename match (same folder alone isn't enough if unrelated)
-        val hasNameOrSemanticMatch = score - (if (sameOrChildFolder) 50 else 0) -
-            (if (matchesLanguageTag(subFilename, preferredLanguageIso3)) 20 else 0) >= 50
-
-        return if (hasNameOrSemanticMatch && score > 0) {
-            score to reasons.joinToString(" • ").ifBlank { "Local File" }
-        } else if (sameOrChildFolder && subStemStripped.lowercase() in setOf("english", "eng", "en", "subtitle", "subtitles")) {
-            // Common pattern: MovieFolder/Subs/English.srt
-            (85 + if (matchesLanguageTag(subFilename, preferredLanguageIso3)) 20 else 0) to "Folder Subs"
-        } else {
-            0 to ""
-        }
+        return score to reasons.joinToString(" • ").ifBlank { "Local file" }
     }
 
     private data class RawLocalSub(
@@ -383,6 +404,9 @@ object LocalSubtitleMatcher {
             "chi" -> listOf(".zh.", ".chi.", "chinese")
             "hin" -> listOf(".hi.", ".hin.", "hindi")
             "tur" -> listOf(".tr.", ".tur.", "turkish")
+            "dut" -> listOf(".nl.", ".dut.", ".nld.")
+            "pol" -> listOf(".pl.", ".pol.")
+            "ind" -> listOf(".id.", ".ind.")
             else -> listOf(".$iso3.")
         }
         return aliases.any { lower.contains(it) }
