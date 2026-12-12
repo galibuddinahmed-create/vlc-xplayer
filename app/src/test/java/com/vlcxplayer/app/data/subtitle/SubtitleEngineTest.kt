@@ -101,4 +101,81 @@ class SubtitleEngineTest {
         )
         assertEquals(0, unrelatedScore)
     }
+
+    @Test fun rejectsConflictingTitlesYearsAndMediaKinds() {
+        for ((video, sub) in listOf(
+            "Friends.S01E01" to "Lost.S01E01",
+            "Dune.1984" to "Dune.2021",
+            "Fargo.1996" to "Fargo.S01E02",
+            "Lost_S01E01" to "Lost_S01E02",
+            "Friends.S01E01" to "Friends.S01E02"
+        )) assertEquals(sub, 0, LocalSubtitleMatcher.scoreLocalSubtitle(
+            "$video.mkv", "Download", "$sub.en.srt", "Download").first)
+    }
+
+    @Test fun matchesStackedTagsAndUnderscoreEpisodes() {
+        assertEquals(12, MediaFilenameParser.parse("A_Show_S02E12_HD.mkv").episode)
+        assertTrue(LocalSubtitleMatcher.scoreLocalSubtitle(
+            "Up.mkv", "", "Up.en.forced.sdh.srt", "").first >= 150)
+    }
+
+    @Test fun webVttCrossesHourAndHandlesWhitespaceSeparators() {
+        val cues = SrtParser.parseText("WEBVTT\n\n59:59.200 --> 01:00:01.500 align:start\nA\n \t\n01:00:02.000 --> 01:00:03.000\nB")
+        assertEquals(listOf("A", "B"), cues.map { it.text })
+        assertEquals(3599200L, cues.first().startMs)
+        assertEquals(3601500L, cues.first().endMs)
+    }
+
+    @Test fun invalidTimesAreRejected() {
+        for (bad in listOf("00:60:01", "00:00:60", "00:01:90")) {
+            assertTrue(SrtParser.parseText("$bad.000 --> 02:00:00.000\nbad").isEmpty())
+        }
+    }
+
+    @Test fun negativeShiftDropsExpiredCuesAndPreservesShortOnes() {
+        val out = File.createTempFile("shift", ".srt")
+        try {
+            SrtParser.writeCalibratedSrt(listOf(
+                SubtitleCue(1, 0, 100, "expired"),
+                SubtitleCue(2, 400, 550, "partial"),
+                SubtitleCue(3, 600, 700, "short")
+            ), -500, outputFile = out)
+            assertEquals(listOf(SubtitleCue(1, 0, 50, "partial"), SubtitleCue(2, 100, 200, "short")), SrtParser.parse(out))
+        } finally { out.delete() }
+    }
+
+    @Test fun timestampsUseAsciiInEveryLocale() {
+        val previous = java.util.Locale.getDefault()
+        try {
+            java.util.Locale.setDefault(java.util.Locale.forLanguageTag("ar-EG"))
+            assertEquals("01:02:03,045", SrtParser.formatSrtTime(3723045))
+        } finally { java.util.Locale.setDefault(previous) }
+    }
+
+    @Test fun capsSubtitleReadsBeforeDecoding() {
+        val data = ByteArray(8193)
+        org.junit.Assert.assertArrayEquals(data, SrtParser.readSubtitle(data.inputStream(), data.size))
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+            SrtParser.readSubtitle(data.inputStream(), data.size - 1)
+        }
+    }
+
+    @Test fun unicodeAndBomDecodingPreserveDialogue() {
+        val text = "00:01.123 --> 00:03.000\nHello \u0633\u0644\u0627\u0645"
+        for (charset in listOf(Charsets.UTF_8, Charsets.UTF_16LE, Charsets.UTF_16BE)) {
+            val bytes = ("\uFEFF" + text).toByteArray(charset)
+            assertEquals(text, SrtParser.decodeBytesToUtf8(bytes))
+        }
+    }
+
+    @Test fun timingRoundTripsAcrossLongVideos() {
+        val random = kotlin.random.Random(721)
+        repeat(500) {
+            val start = random.nextLong(0, 360000000L)
+            val line = SrtParser.formatSrtTime(start) + " --> " + SrtParser.formatSrtTime(start + 1)
+            val cue = SrtParser.parseText(line + "\nx").single()
+            assertEquals(start, cue.startMs)
+            assertEquals(start + 1, cue.endMs)
+        }
+    }
 }
