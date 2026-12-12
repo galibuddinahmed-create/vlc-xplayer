@@ -81,13 +81,13 @@ import com.vlcxplayer.app.data.local.VaultVideoEntity
 import com.vlcxplayer.app.data.media.Formatters
 import com.vlcxplayer.app.ui.theme.LocalXColors
 import com.vlcxplayer.app.ui.theme.XBadgeBg
-import com.vlcxplayer.app.ui.theme.XCyanAccent
+import com.vlcxplayer.app.ui.theme.SecondaryAccent
 import com.vlcxplayer.app.ui.theme.XGlassBorder
 import com.vlcxplayer.app.ui.theme.XGlassPill
 import com.vlcxplayer.app.ui.theme.XGreenSuccess
-import com.vlcxplayer.app.ui.theme.XOrange
-import com.vlcxplayer.app.ui.theme.XOrangeBright
-import com.vlcxplayer.app.ui.theme.XOrangeGlow
+import com.vlcxplayer.app.ui.theme.AccentFill
+import com.vlcxplayer.app.ui.theme.AccentText
+import com.vlcxplayer.app.ui.theme.AccentTint
 import com.vlcxplayer.app.ui.theme.XRedDanger
 import com.vlcxplayer.app.ui.theme.XTextMuted
 import com.vlcxplayer.app.ui.theme.XTextPrimary
@@ -162,7 +162,7 @@ fun VaultPinPadScreen(
                 onUnlockPin(next) { ok ->
                     busy = false
                     if (!ok) {
-                        errorMsg = "Incorrect PIN"
+                        errorMsg = "Unlock failed. After 5 attempts, wait 60 seconds."
                         entered = ""
                     }
                 }
@@ -181,14 +181,14 @@ fun VaultPinPadScreen(
             modifier = Modifier
                 .size(62.dp)
                 .clip(CircleShape)
-                .background(XOrangeGlow)
-                .border(0.75.dp, XOrange.copy(alpha = 0.5f), CircleShape),
+                .background(AccentTint)
+                .border(0.75.dp, AccentFill.copy(alpha = 0.5f), CircleShape),
             contentAlignment = Alignment.Center
         ) {
             Icon(
                 imageVector = if (isSetupMode) Icons.Default.Security else Icons.Default.Lock,
                 contentDescription = null,
-                tint = XOrangeBright,
+                tint = AccentText,
                 modifier = Modifier.size(28.dp)
             )
         }
@@ -206,8 +206,8 @@ fun VaultPinPadScreen(
                     modifier = Modifier
                         .size(14.dp)
                         .clip(CircleShape)
-                        .background(if (filled) XOrange else Color.Transparent)
-                        .border(1.5.dp, if (filled) XOrangeBright else colors.border, CircleShape)
+                        .background(if (filled) AccentFill else Color.Transparent)
+                        .border(1.5.dp, if (filled) AccentText else colors.border, CircleShape)
                 )
             }
         }
@@ -215,7 +215,7 @@ fun VaultPinPadScreen(
         Spacer(Modifier.height(14.dp))
         Box(modifier = Modifier.height(20.dp), contentAlignment = Alignment.Center) {
             when {
-                busy -> CircularProgressIndicator(color = XOrange, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                busy -> CircularProgressIndicator(color = AccentText, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
                 errorMsg != null -> Text(errorMsg!!, color = XRedDanger, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                 else -> Text("AES-256-CTR • Hardware Keystore", color = XTextMuted, fontSize = 10.sp)
             }
@@ -314,7 +314,7 @@ fun VaultUnlockedGallery(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Icon(Icons.Default.Security, contentDescription = null, tint = XCyanAccent, modifier = Modifier.size(15.dp))
+                Icon(Icons.Default.Security, contentDescription = null, tint = SecondaryAccent, modifier = Modifier.size(15.dp))
                 Text(
                     text = "AES-256  •  ${items.size} hidden",
                     color = XTextSecondary,
@@ -325,22 +325,22 @@ fun VaultUnlockedGallery(
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
+                        .clip(RoundedCornerShape(6.dp))
                         .background(colors.surface)
-                        .border(0.75.dp, colors.border, RoundedCornerShape(999.dp))
+                        .border(0.75.dp, colors.border, RoundedCornerShape(6.dp))
                         .clickable(onClick = onImportPhotosOrVideos)
                         .padding(horizontal = 10.dp, vertical = 5.dp)
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Icon(Icons.Default.Add, contentDescription = "Import", tint = XCyanAccent, modifier = Modifier.size(14.dp))
-                        Text("Import", color = XCyanAccent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        Icon(Icons.Default.Add, contentDescription = "Import", tint = SecondaryAccent, modifier = Modifier.size(14.dp))
+                        Text("Import", color = SecondaryAccent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
+                        .clip(RoundedCornerShape(6.dp))
                         .background(colors.surface)
-                        .border(0.75.dp, colors.border, RoundedCornerShape(999.dp))
+                        .border(0.75.dp, colors.border, RoundedCornerShape(6.dp))
                         .clickable { showChangePinDialog = true }
                         .padding(horizontal = 9.dp, vertical = 5.dp)
                 ) {
@@ -348,19 +348,21 @@ fun VaultUnlockedGallery(
                 }
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(XOrangeGlow)
-                        .border(0.75.dp, XOrange.copy(alpha = 0.5f), RoundedCornerShape(999.dp))
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(AccentTint)
+                        .border(0.75.dp, AccentFill.copy(alpha = 0.5f), RoundedCornerShape(6.dp))
                         .clickable(onClick = onLockNow)
                         .padding(horizontal = 10.dp, vertical = 5.dp)
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Icon(Icons.Default.Lock, contentDescription = null, tint = XOrangeBright, modifier = Modifier.size(13.dp))
-                        Text("Lock", color = XOrangeBright, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        Icon(Icons.Default.Lock, contentDescription = null, tint = AccentText, modifier = Modifier.size(13.dp))
+                        Text("Lock", color = AccentText, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
         }
+
+        VaultRecoveryPanel(items)
 
         // All / Photos / Videos Filter Pills
         if (items.isNotEmpty()) {
@@ -388,10 +390,10 @@ fun VaultUnlockedGallery(
                     modifier = Modifier
                         .size(66.dp)
                         .clip(CircleShape)
-                        .background(XOrangeGlow),
+                        .background(AccentTint),
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(Icons.Default.Lock, contentDescription = null, tint = XOrangeBright, modifier = Modifier.size(30.dp))
+                    Icon(Icons.Default.Lock, contentDescription = null, tint = AccentText, modifier = Modifier.size(30.dp))
                 }
                 Spacer(Modifier.height(16.dp))
                 Text(
@@ -410,8 +412,8 @@ fun VaultUnlockedGallery(
                 Spacer(Modifier.height(20.dp))
                 Button(
                     onClick = onImportPhotosOrVideos,
-                    colors = ButtonDefaults.buttonColors(containerColor = XOrange),
-                    shape = RoundedCornerShape(12.dp)
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentFill),
+                    shape = RoundedCornerShape(6.dp)
                 ) {
                     Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
@@ -430,12 +432,12 @@ fun VaultUnlockedGallery(
                     var menuOpen by remember { mutableStateOf(false) }
 
                     Surface(
-                        color = if (isSelected) XOrangeGlow else colors.surface,
-                        shape = RoundedCornerShape(16.dp),
-                        border = if (isSelected) BorderStroke(1.2.dp, XOrange) else cardBorder,
+                        color = if (isSelected) AccentTint else colors.surface,
+                        shape = RoundedCornerShape(8.dp),
+                        border = if (isSelected) BorderStroke(1.2.dp, AccentFill) else cardBorder,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
+                            .clip(RoundedCornerShape(8.dp))
                             .combinedClickable(
                                 onClick = {
                                     if (inSelectionMode) onToggleSelect(item.id)
@@ -468,7 +470,7 @@ fun VaultUnlockedGallery(
                                 Spacer(Modifier.height(6.dp))
                                 Text(
                                     text = "${if (item.isImage) "Photo" else "Video"}  •  ${Formatters.formatFileSize(item.sizeBytes)}",
-                                    color = XCyanAccent,
+                                    color = SecondaryAccent,
                                     fontSize = 11.sp
                                 )
                             }
@@ -500,7 +502,7 @@ fun VaultUnlockedGallery(
                                                 Icon(
                                                     if (item.isImage) Icons.Default.Image else Icons.Default.PlayArrow,
                                                     null,
-                                                    tint = XOrangeBright
+                                                    tint = AccentText
                                                 )
                                             },
                                             onClick = {
@@ -517,7 +519,7 @@ fun VaultUnlockedGallery(
                                             }
                                         )
                                         DropdownMenuItem(
-                                            text = { Text("Delete Permanently", color = XRedDanger) },
+                                            text = { Text("Move to trash", color = XRedDanger) },
                                             leadingIcon = { Icon(Icons.Default.DeleteForever, null, tint = XRedDanger) },
                                             onClick = {
                                                 menuOpen = false
@@ -563,7 +565,7 @@ fun VaultUnlockedGallery(
             text = {
                 val dest = if (target.isImage) "Pictures/Velo Restored/" else "Movies/Velo Restored/"
                 Text(
-                    "\"${target.displayName}\" will be decrypted back to your normal phone gallery ($dest) and removed from the encrypted Vault.",
+                    "\"${target.displayName}\" will be decrypted back to your normal phone gallery ($dest) and the encrypted copy will move to Vault trash.",
                     color = XTextSecondary,
                     fontSize = 13.sp
                 )
@@ -591,10 +593,10 @@ fun VaultUnlockedGallery(
         AlertDialog(
             onDismissRequest = { confirmDeleteItem = null },
             containerColor = colors.surface,
-            title = { Text("Delete Permanently?", color = XTextPrimary, fontWeight = FontWeight.Bold) },
+            title = { Text("Move to trash?", color = XTextPrimary, fontWeight = FontWeight.Bold) },
             text = {
                 Text(
-                    "\"${target.displayName}\" will be permanently erased from your encrypted Vault and cannot be recovered.",
+                    "\"${target.displayName}\" will stay encrypted in Vault trash until you restore or erase it. Backups are kept.",
                     color = XTextSecondary,
                     fontSize = 13.sp
                 )
@@ -607,7 +609,7 @@ fun VaultUnlockedGallery(
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = XRedDanger)
                 ) {
-                    Text("Delete", color = Color.White, fontWeight = FontWeight.SemiBold)
+                    Text("Move to trash", color = Color.White, fontWeight = FontWeight.SemiBold)
                 }
             },
             dismissButton = {
@@ -636,9 +638,9 @@ private fun VaultFilterChip(label: String, selected: Boolean, onClick: () -> Uni
     val colors = LocalXColors.current
     Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(999.dp))
-            .background(if (selected) XOrange else colors.surface)
-            .border(0.75.dp, if (selected) XOrange else colors.border, RoundedCornerShape(999.dp))
+            .clip(RoundedCornerShape(6.dp))
+            .background(if (selected) AccentFill else colors.surface)
+            .border(0.75.dp, if (selected) AccentFill else colors.border, RoundedCornerShape(6.dp))
             .clickable(onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 6.dp)
     ) {
@@ -690,7 +692,7 @@ private fun VaultPhotoViewerDialog(
                 .statusBarsPadding()
         ) {
             if (loading) {
-                CircularProgressIndicator(color = XOrange, modifier = Modifier.align(Alignment.Center))
+                CircularProgressIndicator(color = AccentText, modifier = Modifier.align(Alignment.Center))
             } else {
                 val bmp = bitmap
                 if (bmp != null && !bmp.isRecycled) {
@@ -760,9 +762,9 @@ private fun VaultPhotoViewerDialog(
                 )
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
+                        .clip(RoundedCornerShape(6.dp))
                         .background(XGlassPill)
-                        .border(0.75.dp, XGreenSuccess.copy(alpha = 0.6f), RoundedCornerShape(999.dp))
+                        .border(0.75.dp, XGreenSuccess.copy(alpha = 0.6f), RoundedCornerShape(6.dp))
                         .clickable { onUnhide(item) }
                         .padding(horizontal = 12.dp, vertical = 8.dp)
                 ) {
@@ -852,7 +854,7 @@ private fun VaultThumbBox(
         modifier = Modifier
             .width(114.dp)
             .height(68.dp)
-            .clip(RoundedCornerShape(11.dp))
+            .clip(RoundedCornerShape(5.dp))
             .background(colors.surfaceElevated),
         contentAlignment = Alignment.Center
     ) {
@@ -877,22 +879,22 @@ private fun VaultThumbBox(
             modifier = Modifier
                 .align(Alignment.TopStart)
                 .padding(5.dp)
-                .background(XBadgeBg, RoundedCornerShape(5.dp))
+                .background(XBadgeBg, RoundedCornerShape(3.dp))
                 .padding(horizontal = 4.dp, vertical = 2.dp)
         ) {
-            Icon(Icons.Default.Lock, contentDescription = null, tint = XCyanAccent, modifier = Modifier.size(11.dp))
+            Icon(Icons.Default.Lock, contentDescription = null, tint = SecondaryAccent, modifier = Modifier.size(11.dp))
         }
 
         Box(
             modifier = Modifier
                 .align(Alignment.BottomEnd)
                 .padding(5.dp)
-                .background(XBadgeBg, RoundedCornerShape(5.dp))
+                .background(XBadgeBg, RoundedCornerShape(3.dp))
                 .padding(horizontal = 5.dp, vertical = 1.dp)
         ) {
             Text(
                 text = if (item.isImage) "PHOTO" else Formatters.formatDuration(item.durationMs),
-                color = if (item.isImage) XCyanAccent else Color.White,
+                color = if (item.isImage) SecondaryAccent else Color.White,
                 fontSize = 9.sp,
                 fontWeight = FontWeight.Bold
             )
@@ -902,7 +904,7 @@ private fun VaultThumbBox(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color(0x557C6BFF)),
+                    .background(AccentFill.copy(alpha = 0.33f)),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(Icons.Default.CheckCircle, contentDescription = "Selected", tint = Color.White, modifier = Modifier.size(28.dp))
@@ -955,11 +957,11 @@ private fun InlinePinSetupWidget(onSetupPin: (String, (Boolean) -> Unit) -> Unit
             label = { Text("4-digit PIN") },
             singleLine = true,
             colors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = XOrange,
+                focusedBorderColor = AccentFill,
                 unfocusedBorderColor = colors.border,
                 focusedTextColor = XTextPrimary,
                 unfocusedTextColor = XTextPrimary,
-                cursorColor = XOrange
+                cursorColor = AccentText
             )
         )
         androidx.compose.material3.OutlinedTextField(
@@ -968,11 +970,11 @@ private fun InlinePinSetupWidget(onSetupPin: (String, (Boolean) -> Unit) -> Unit
             label = { Text("Confirm 4-digit PIN") },
             singleLine = true,
             colors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = XOrange,
+                focusedBorderColor = AccentFill,
                 unfocusedBorderColor = colors.border,
                 focusedTextColor = XTextPrimary,
                 unfocusedTextColor = XTextPrimary,
-                cursorColor = XOrange
+                cursorColor = AccentText
             )
         )
         err?.let { Text(it, color = XRedDanger, fontSize = 12.sp) }
@@ -991,7 +993,7 @@ private fun InlinePinSetupWidget(onSetupPin: (String, (Boolean) -> Unit) -> Unit
                 }
             },
             enabled = !busy,
-            colors = ButtonDefaults.buttonColors(containerColor = XOrange),
+            colors = ButtonDefaults.buttonColors(containerColor = AccentFill),
             modifier = Modifier.fillMaxWidth()
         ) {
             Text(if (busy) "Securing Vault..." else "Set PIN & Encrypt", color = Color.White, fontWeight = FontWeight.SemiBold)
@@ -1041,7 +1043,7 @@ private fun ChangePinDialog(
                         }
                     }
                 },
-                colors = ButtonDefaults.buttonColors(containerColor = XOrange)
+                colors = ButtonDefaults.buttonColors(containerColor = AccentFill)
             ) {
                 Text("Update", color = Color.White)
             }

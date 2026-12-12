@@ -173,6 +173,16 @@ object VaultCrypto {
         }
     }
 
+    fun <T> withDecryptedStream(file: File, key: ByteArray, block: (InputStream) -> T): T =
+        java.io.DataInputStream(file.inputStream().buffered()).use { input ->
+            val header = ByteArray(HEADER_SIZE)
+            input.readFully(header)
+            require(header.copyOfRange(0, 4).contentEquals(MAGIC_HEADER))
+            val cipher = Cipher.getInstance("AES/CTR/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(header, 8, 16))
+            javax.crypto.CipherInputStream(input, cipher).buffered().use(block)
+        }
+
     fun decryptBytes(encryptedFile: File, masterKey: ByteArray): ByteArray? {
         if (!encryptedFile.exists() || encryptedFile.length() <= HEADER_SIZE) return null
         val all = encryptedFile.readBytes()

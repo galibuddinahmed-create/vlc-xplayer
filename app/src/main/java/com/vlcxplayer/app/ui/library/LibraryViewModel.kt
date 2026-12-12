@@ -71,6 +71,38 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     private val vaultDao = app.database.vaultDao()
     private val vaultRepo = app.vaultRepository
     private val prefs = app.preferences
+    internal val backups = vaultRepo.backups
+    private val bin = application.getSharedPreferences("vault_bin", 0)
+    private val removed = MutableStateFlow(bin.getStringSet("ids", emptySet()).orEmpty().toSet())
+    internal val trash = combine(vaultDao.observeAll(), removed, vaultRepo.unlockState) { items, ids, open ->
+        if (open) items.filter { it.id in ids } else emptyList()
+    }
+
+    fun disconnectBackup() {
+        if (vaultRepo.isUnlocked()) viewModelScope.launch { backups.disconnect() }
+    }
+
+    fun manageBackups(folder: Uri?, code: String?, recover: Boolean) {
+        if (!vaultRepo.isUnlocked() || backups.progress.value != null) return
+        viewModelScope.launch { vaultRepo.manageBackups(folder, code, recover) }
+    }
+
+    private fun updateTrash(ids: Set<String>) {
+        if (!vaultRepo.isUnlocked()) return
+        bin.edit().putStringSet("ids", ids).apply()
+        removed.value = ids
+        selectedVaultIds.value = emptySet()
+    }
+
+    fun undoRemoval(item: VaultVideoEntity) = updateTrash(removed.value - item.id)
+
+    fun eraseRemoved(item: VaultVideoEntity) {
+        if (item.id !in removed.value || !vaultRepo.isUnlocked()) return
+        viewModelScope.launch {
+            vaultRepo.deleteVaultItemsPermanently(listOf(item))
+            if (vaultDao.getById(item.id) == null) undoRemoval(item)
+        }
+    }
 
     private val rawVideos = MutableStateFlow<List<VideoItem>>(emptyList())
     private val isInitialLoading = MutableStateFlow(true)
@@ -105,7 +137,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         combine(dao.observeAllStates(), dao.observeRecentlyWatched(), dao.observeStreams(), prefs.settings) { statesList, recent, streams, settings ->
             Quad(statesList, recent, streams, settings)
         },
-        combine(vaultDao.observeAll(), selectedVaultIds, isVaultUnlocked, vaultBusyMessage, showPinSetupModal) { vList, vSel, unlocked, busy, pinModal ->
+        combine(combine(vaultDao.observeAll(), removed) { all, ids -> all.filterNot { it.id in ids } }, selectedVaultIds, isVaultUnlocked, vaultBusyMessage, showPinSetupModal) { vList, vSel, unlocked, busy, pinModal ->
             Quint(vList, vSel, unlocked, busy, pinModal)
         }
     ) { core, uiFlags, persisted, vaultState ->
@@ -151,7 +183,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 dimensionsText = if (video.width > 0 && video.height > 0) "${video.width}×${video.height}" else "",
                 resolutionBadge = video.resolutionBadge,
                 progress = progress,
-                hasSubtitle = st?.externalSubtitlePath != null,
+                hasSubtitle = st?.externalSubtitlePath != null && st.externalSubtitlePath != "track:-1",
                 hasResume = st != null && st.positionMs > 5_000L
             )
         }
@@ -348,6 +380,13 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             showPinSetupModal.value = true
             return
         }
+        if (!vaultRepo.isUnlocked()) {
+            pendingVideosToEncryptAfterPin = videos
+            activeTab.value = LibraryTab.VAULT
+            clearSelection()
+            showBanner("Unlock to import selected videos")
+            return
+        }
         runEncryptVideos(videos)
     }
 
@@ -391,7 +430,11 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         // Shares can arrive before the first UI settings emission.
         viewModelScope.launch {
             if (prefs.settings.first().isVaultPinConfigured) {
-                runEncryptSharedUris(uris, hintMimeType)
+                if (vaultRepo.isUnlocked()) runEncryptSharedUris(uris, hintMimeType)
+                else {
+                    pendingSharedUrisAfterPin = uris to hintMimeType
+                    showBanner("Unlock to import shared files")
+                }
             } else {
                 pendingSharedUrisAfterPin = uris to hintMimeType
                 showPinSetupModal.value = true
@@ -407,18 +450,23 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             }
             vaultBusyMessage.value = null
 
-            if (outcome.encryptedCount > 0) {
-                if (outcome.deletableMediaStoreUris.isNotEmpty()) {
-                    _events.tryEmit(
-                        LibraryOneShotEvent.RequestOsDelete(outcome.deletableMediaStoreUris, reasonAfterVault = true)
-                    )
-                } else {
-                    val label = if (outcome.encryptedCount == 1) "1 file encrypted in Vault" else "${outcome.encryptedCount} files encrypted in Vault"
-                    showBanner("$label (you can delete the original in Gallery)")
-                }
-            } else {
-                showBanner("Could not encrypt shared file(s)")
+            finishImport(outcome, uris.size)
+        }
+    }
+
+    private fun finishImport(outcome: com.vlcxplayer.app.data.vault.SharedEncryptOutcome, total: Int) {
+        val failed = total - outcome.encryptedCount
+        when {
+            outcome.encryptedCount == 0 -> showBanner("Import failed. Originals kept.")
+            outcome.unprotected > 0 || failed > 0 -> {
+                activeTab.value = LibraryTab.VAULT
+                backups.message.value = "Imported ${outcome.encryptedCount} of $total. Originals kept. " +
+                    "Open Backup & recovery to protect the vault before removing originals."
+                showBanner("Originals kept. Check Vault backup.")
             }
+            outcome.deletableMediaStoreUris.isNotEmpty() ->
+                _events.tryEmit(LibraryOneShotEvent.RequestOsDelete(outcome.deletableMediaStoreUris, reasonAfterVault = true))
+            else -> showBanner("Backup verified. Original files kept.")
         }
     }
 
@@ -426,6 +474,14 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             val ok = vaultRepo.verifyAndUnlock(pin)
             onResult(ok)
+            if (ok) {
+                val pending = pendingSharedUrisAfterPin
+                val videos = pendingVideosToEncryptAfterPin
+                pendingSharedUrisAfterPin = null
+                pendingVideosToEncryptAfterPin = null
+                if (pending != null) runEncryptSharedUris(pending.first, pending.second)
+                else if (videos != null) runEncryptVideos(videos)
+            }
         }
     }
 
@@ -445,20 +501,13 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     private fun runEncryptVideos(videos: List<VideoItem>) {
         viewModelScope.launch {
             vaultBusyMessage.value = "Encrypting 1 of ${videos.size}..."
-            val encryptedOriginalUris = vaultRepo.encryptVideosToVault(videos) { idx, total, name ->
+            val outcome = vaultRepo.encryptVideosToVault(videos) { idx, total, name ->
                 vaultBusyMessage.value = "Encrypting $idx/$total: $name"
             }
             vaultBusyMessage.value = null
             clearSelection()
 
-            if (encryptedOriginalUris.isNotEmpty()) {
-                // Prompt OS to delete plaintext originals from public storage so they are hidden!
-                _events.tryEmit(
-                    LibraryOneShotEvent.RequestOsDelete(encryptedOriginalUris, reasonAfterVault = true)
-                )
-            } else {
-                showBanner("Could not encrypt selected video(s)")
-            }
+            finishImport(outcome, videos.size)
         }
     }
 
@@ -484,9 +533,11 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         if (items.isEmpty()) return
         viewModelScope.launch {
             vaultBusyMessage.value = "Unhiding 1 of ${items.size}..."
-            val count = vaultRepo.restoreItemsToGallery(items) { idx, total, name ->
+            val restored = vaultRepo.restoreItemsToGallery(items) { idx, total, name ->
                 vaultBusyMessage.value = "Unhiding $idx/$total: $name"
             }
+            val count = restored.size
+            updateTrash(removed.value + restored)
             vaultBusyMessage.value = null
             selectedVaultIds.value = emptySet()
             refreshLibrary(silent = true)
@@ -501,12 +552,9 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun deleteVaultVideos(items: List<VaultVideoEntity>) {
-        if (items.isEmpty()) return
-        viewModelScope.launch {
-            vaultRepo.deleteVaultItemsPermanently(items)
-            selectedVaultIds.value = emptySet()
-            showBanner(if (items.size == 1) "Permanently deleted 1 file" else "Permanently deleted ${items.size} files")
-        }
+        if (items.isEmpty() || !vaultRepo.isUnlocked()) return
+        updateTrash(removed.value + items.map { it.id })
+        showBanner("Moved to vault trash")
     }
 
     fun deleteSelectedVaultVideos() {
@@ -547,6 +595,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
 
     fun updateSettings(
         oledDarkMode: Boolean,
+        paletteId: String,
         autoMatchLocalSubs: Boolean,
         language: String,
         openSubtitlesKey: String,
@@ -555,7 +604,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         hwAccel: Boolean
     ) {
         viewModelScope.launch {
-            prefs.setOledDarkMode(oledDarkMode)
+            prefs.setAppearance(oledDarkMode, paletteId)
             prefs.setAutoMatchLocalSubtitles(autoMatchLocalSubs)
             prefs.setSubtitleLanguage(language)
             prefs.setOpenSubtitlesApiKey(openSubtitlesKey)

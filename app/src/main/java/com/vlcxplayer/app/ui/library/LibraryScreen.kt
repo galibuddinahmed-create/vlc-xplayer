@@ -113,22 +113,22 @@ import com.vlcxplayer.app.data.media.VideoItem
 import com.vlcxplayer.app.data.media.VideoRowUiModel
 import com.vlcxplayer.app.ui.theme.LocalXColors
 import com.vlcxplayer.app.ui.theme.XBadgeBg
-import com.vlcxplayer.app.ui.theme.XCyanAccent
+import com.vlcxplayer.app.ui.theme.SecondaryAccent
 import com.vlcxplayer.app.ui.theme.XGlassBorder
 import com.vlcxplayer.app.ui.theme.XGlassPill
 import com.vlcxplayer.app.ui.theme.XGreenSuccess
-import com.vlcxplayer.app.ui.theme.XOrange
-import com.vlcxplayer.app.ui.theme.XOrangeBright
-import com.vlcxplayer.app.ui.theme.XOrangeGlow
+import com.vlcxplayer.app.ui.theme.AccentFill
+import com.vlcxplayer.app.ui.theme.AccentText
+import com.vlcxplayer.app.ui.theme.AccentTint
 import com.vlcxplayer.app.ui.theme.XRedDanger
 import com.vlcxplayer.app.ui.theme.XTextMuted
 import com.vlcxplayer.app.ui.theme.XTextPrimary
 import com.vlcxplayer.app.ui.theme.XTextSecondary
 
-private val CardShape = RoundedCornerShape(16.dp)
-private val ThumbShape = RoundedCornerShape(11.dp)
-private val BadgeShape = RoundedCornerShape(6.dp)
-private val PillShape = RoundedCornerShape(999.dp)
+private val CardShape = RoundedCornerShape(8.dp)
+private val ThumbShape = RoundedCornerShape(5.dp)
+private val BadgeShape = RoundedCornerShape(3.dp)
+private val ChipShape = RoundedCornerShape(6.dp)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -175,7 +175,7 @@ fun LibraryScreen(
     onImportToVault: () -> Unit,
     onPlayStream: (url: String, title: String) -> Unit,
     onDeleteStream: (String) -> Unit,
-    onSaveSettings: (Boolean, Boolean, String, String, String, Boolean, Boolean) -> Unit
+    onSaveSettings: (Boolean, String, Boolean, String, String, String, Boolean, Boolean) -> Unit
 ) {
     val colors = LocalXColors.current
     var sortMenuOpen by remember { mutableStateOf(false) }
@@ -288,7 +288,7 @@ fun LibraryScreen(
                     }
                     state.isInitialLoading -> {
                         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator(color = XOrange, strokeWidth = 2.5.dp)
+                            CircularProgressIndicator(color = AccentText, strokeWidth = 2.5.dp)
                         }
                     }
                     else -> {
@@ -363,9 +363,9 @@ fun LibraryScreen(
                     state.autoRefreshBanner?.let { banner ->
                         Row(
                             modifier = Modifier
-                                .clip(PillShape)
+                                .clip(ChipShape)
                                 .background(colors.surfaceElevated)
-                                .border(0.75.dp, XCyanAccent.copy(alpha = 0.5f), PillShape)
+                                .border(0.75.dp, SecondaryAccent.copy(alpha = 0.5f), ChipShape)
                                 .padding(horizontal = 14.dp, vertical = 7.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(7.dp)
@@ -374,7 +374,7 @@ fun LibraryScreen(
                                 modifier = Modifier
                                     .size(7.dp)
                                     .clip(CircleShape)
-                                    .background(XCyanAccent)
+                                    .background(SecondaryAccent)
                             )
                             Text(banner, color = XTextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                         }
@@ -393,7 +393,7 @@ fun LibraryScreen(
                         .padding(bottom = 16.dp),
                     actions = listOf(
                         BulkActionSpec(Icons.Default.Share, "Share", XTextPrimary, onShareSelected),
-                        BulkActionSpec(Icons.Default.Lock, "Vault", XCyanAccent, onEncryptSelected),
+                        BulkActionSpec(Icons.Default.Lock, "Vault", SecondaryAccent, onEncryptSelected),
                         BulkActionSpec(Icons.Default.Delete, "Delete", XRedDanger, onDeleteSelected)
                     )
                 )
@@ -434,7 +434,7 @@ fun LibraryScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    CircularProgressIndicator(color = XOrange, strokeWidth = 2.5.dp, modifier = Modifier.size(24.dp))
+                    CircularProgressIndicator(color = AccentText, strokeWidth = 2.5.dp, modifier = Modifier.size(24.dp))
                     Text(msg, color = XTextSecondary, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
             },
@@ -455,10 +455,10 @@ fun LibraryScreen(
         AlertDialog(
             onDismissRequest = { confirmBulkVaultDelete = false },
             containerColor = colors.surface,
-            title = { Text("Delete ${state.selectedVaultIds.size} Encrypted Item(s)?", color = XTextPrimary, fontWeight = FontWeight.Bold) },
+            title = { Text("Move ${state.selectedVaultIds.size} items to trash?", color = XTextPrimary, fontWeight = FontWeight.Bold) },
             text = {
                 Text(
-                    "These encrypted videos will be permanently erased from Velo Vault and cannot be recovered.",
+                    "Items stay encrypted in Vault trash until you restore or erase them. Backups are kept.",
                     color = XTextSecondary,
                     fontSize = 13.sp
                 )
@@ -471,7 +471,7 @@ fun LibraryScreen(
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = XRedDanger)
                 ) {
-                    Text("Delete Permanently", color = Color.White, fontWeight = FontWeight.SemiBold)
+                    Text("Move to trash", color = Color.White, fontWeight = FontWeight.SemiBold)
                 }
             },
             dismissButton = {
@@ -487,8 +487,8 @@ fun LibraryScreen(
             settings = state.settings,
             onPickSubtitleFolder = onPickSubtitleFolder,
             onDismiss = { settingsOpen = false },
-            onSave = { oled, autoLocal, lang, osKey, subDlKey, autoSync, hwAccel ->
-                onSaveSettings(oled, autoLocal, lang, osKey, subDlKey, autoSync, hwAccel)
+            onSave = { oled, palette, autoLocal, lang, osKey, subDlKey, autoSync, hwAccel ->
+                onSaveSettings(oled, palette, autoLocal, lang, osKey, subDlKey, autoSync, hwAccel)
                 settingsOpen = false
             }
         )
@@ -527,7 +527,7 @@ private fun SelectionHeader(
             )
         }
         HeaderIconPill(onClick = onSelectAll) {
-            Icon(Icons.Default.DoneAll, contentDescription = "Select All", tint = XOrangeBright, modifier = Modifier.size(19.dp))
+            Icon(Icons.Default.DoneAll, contentDescription = "Select All", tint = AccentText, modifier = Modifier.size(19.dp))
         }
     }
 }
@@ -540,7 +540,7 @@ private fun BulkActionDock(
     val colors = LocalXColors.current
     Surface(
         modifier = modifier,
-        shape = PillShape,
+        shape = ChipShape,
         color = colors.surfaceElevated.copy(alpha = 0.96f),
         border = BorderStroke(0.75.dp, XGlassBorder),
         shadowElevation = 14.dp
@@ -553,7 +553,7 @@ private fun BulkActionDock(
             actions.forEach { act ->
                 Row(
                     modifier = Modifier
-                        .clip(PillShape)
+                        .clip(ChipShape)
                         .clickable(onClick = act.onClick)
                         .padding(horizontal = 14.dp, vertical = 9.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -595,15 +595,15 @@ private fun VeloHeader(
                 singleLine = true,
                 modifier = Modifier.weight(1f),
                 colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = XOrange,
+                    focusedBorderColor = AccentFill,
                     unfocusedBorderColor = colors.border,
                     focusedTextColor = XTextPrimary,
                     unfocusedTextColor = XTextPrimary,
-                    cursorColor = XOrange,
+                    cursorColor = AccentText,
                     focusedContainerColor = colors.surface,
                     unfocusedContainerColor = colors.surface
                 ),
-                shape = PillShape
+                shape = ChipShape
             )
             HeaderIconPill(onClick = { onToggleSearch(false) }) {
                 Icon(Icons.Default.Close, contentDescription = "Close", tint = XTextPrimary, modifier = Modifier.size(19.dp))
@@ -657,7 +657,7 @@ private fun VeloHeader(
                         .padding(top = 8.dp)
                         .size(7.dp)
                         .clip(CircleShape)
-                        .background(XOrange)
+                        .background(AccentFill)
                 )
             }
 
@@ -687,7 +687,7 @@ private fun VeloHeader(
                                 text = {
                                     Text(
                                         text = order.label,
-                                        color = if (order == state.settings.sortOrder) XOrangeBright else XTextPrimary,
+                                        color = if (order == state.settings.sortOrder) AccentText else XTextPrimary,
                                         fontWeight = if (order == state.settings.sortOrder) FontWeight.Bold else FontWeight.Normal
                                     )
                                 },
@@ -732,7 +732,7 @@ private fun FloatingVeloDock(
     val colors = LocalXColors.current
     Surface(
         modifier = modifier,
-        shape = PillShape,
+        shape = ChipShape,
         color = colors.surfaceElevated.copy(alpha = 0.95f),
         border = BorderStroke(0.75.dp, XGlassBorder),
         shadowElevation = 12.dp
@@ -779,8 +779,8 @@ private fun DockItem(
 ) {
     Row(
         modifier = Modifier
-            .clip(PillShape)
-            .background(if (selected) XOrange else Color.Transparent)
+            .clip(ChipShape)
+            .background(if (selected) AccentFill else Color.Transparent)
             .clickable(onClick = onClick)
             .padding(horizontal = if (selected) 14.dp else 13.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -877,7 +877,7 @@ private fun FolderCollectionView(
                             Icon(
                                 imageVector = Icons.Default.Folder,
                                 contentDescription = null,
-                                tint = XOrangeBright,
+                                tint = AccentText,
                                 modifier = Modifier.size(22.dp)
                             )
                             Box(
@@ -914,7 +914,7 @@ private fun FolderCollectionView(
                                         modifier = Modifier
                                             .size(6.dp)
                                             .clip(CircleShape)
-                                            .background(XOrangeBright)
+                                            .background(AccentText)
                                     )
                                 }
                             }
@@ -991,8 +991,8 @@ private fun FolderCollectionView(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
                             .padding(8.dp)
-                            .background(XGlassPill, PillShape)
-                            .border(0.5.dp, XGlassBorder, PillShape)
+                            .background(XGlassPill, ChipShape)
+                            .border(0.5.dp, XGlassBorder, ChipShape)
                             .padding(horizontal = 8.dp, vertical = 3.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -1002,7 +1002,7 @@ private fun FolderCollectionView(
                                 modifier = Modifier
                                     .size(5.dp)
                                     .clip(CircleShape)
-                                    .background(XOrangeBright)
+                                    .background(AccentText)
                             )
                         }
                         Text(
@@ -1066,9 +1066,9 @@ private fun ExpandableContinueWatchingSection(
             if (previousItems.isNotEmpty()) {
                 Row(
                     modifier = Modifier
-                        .clip(PillShape)
+                        .clip(ChipShape)
                         .background(colors.surface)
-                        .border(0.75.dp, colors.border, PillShape)
+                        .border(0.75.dp, colors.border, ChipShape)
                         .clickable(onClick = onToggleExpanded)
                         .padding(horizontal = 10.dp, vertical = 5.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1077,19 +1077,19 @@ private fun ExpandableContinueWatchingSection(
                     Icon(
                         imageVector = Icons.Default.History,
                         contentDescription = null,
-                        tint = XOrangeBright,
+                        tint = AccentText,
                         modifier = Modifier.size(13.dp)
                     )
                     Text(
                         text = if (expanded) "Collapse" else "History (${previousItems.size})",
-                        color = XOrangeBright,
+                        color = AccentText,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold
                     )
                     Icon(
                         imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
                         contentDescription = if (expanded) "Collapse History" else "Expand History",
-                        tint = XOrangeBright,
+                        tint = AccentText,
                         modifier = Modifier.size(15.dp)
                     )
                 }
@@ -1105,7 +1105,7 @@ private fun ExpandableContinueWatchingSection(
             onClick = { onResumeWatched(latest) },
             color = colors.surface,
             shape = CardShape,
-            border = BorderStroke(0.75.dp, XOrange.copy(alpha = 0.4f)),
+            border = BorderStroke(0.75.dp, AccentFill.copy(alpha = 0.4f)),
             modifier = Modifier.fillMaxWidth()
         ) {
             Box(
@@ -1129,14 +1129,14 @@ private fun ExpandableContinueWatchingSection(
                         modifier = Modifier
                             .align(Alignment.TopStart)
                             .padding(10.dp)
-                            .background(XGlassPill, PillShape)
-                            .border(0.5.dp, XGlassBorder, PillShape)
+                            .background(XGlassPill, ChipShape)
+                            .border(0.5.dp, XGlassBorder, ChipShape)
                             .padding(horizontal = 8.dp, vertical = 3.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Icon(Icons.Default.ClosedCaption, contentDescription = null, tint = XCyanAccent, modifier = Modifier.size(13.dp))
-                        Text("SRT", color = XCyanAccent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        Icon(Icons.Default.ClosedCaption, contentDescription = null, tint = SecondaryAccent, modifier = Modifier.size(13.dp))
+                        Text("SRT", color = SecondaryAccent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                     }
                 }
 
@@ -1170,7 +1170,7 @@ private fun ExpandableContinueWatchingSection(
                         modifier = Modifier
                             .size(42.dp)
                             .clip(CircleShape)
-                            .background(XOrange),
+                            .background(AccentFill),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(Icons.Default.PlayArrow, contentDescription = "Resume", tint = Color.White, modifier = Modifier.size(24.dp))
@@ -1218,7 +1218,7 @@ private fun PreviouslyWatchedRow(
     Surface(
         onClick = onClick,
         color = colors.surface,
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(8.dp),
         border = BorderStroke(0.75.dp, colors.border),
         modifier = Modifier.fillMaxWidth()
     ) {
@@ -1230,7 +1230,7 @@ private fun PreviouslyWatchedRow(
                 modifier = Modifier
                     .width(86.dp)
                     .height(52.dp)
-                    .clip(RoundedCornerShape(9.dp))
+                    .clip(RoundedCornerShape(5.dp))
                     .background(colors.surfaceElevated)
             ) {
                 FastThumbImage(uri = thumbUri, contentDescription = item.title)
@@ -1344,9 +1344,9 @@ private fun VideoListCard(
     var menuOpen by remember { mutableStateOf(false) }
 
     Surface(
-        color = if (isSelected) XOrangeGlow else colors.surface,
+        color = if (isSelected) AccentTint else colors.surface,
         shape = CardShape,
-        border = if (isSelected) BorderStroke(1.2.dp, XOrange) else cardBorder,
+        border = if (isSelected) BorderStroke(1.2.dp, AccentFill) else cardBorder,
         modifier = Modifier
             .fillMaxWidth()
             .clip(CardShape)
@@ -1386,7 +1386,7 @@ private fun VideoListCard(
                     if (row.hasResume) {
                         Text(
                             text = "Resume",
-                            color = XOrangeBright,
+                            color = AccentText,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold
                         )
@@ -1429,9 +1429,9 @@ private fun VideoGridCard(
     var menuOpen by remember { mutableStateOf(false) }
 
     Surface(
-        color = if (isSelected) XOrangeGlow else colors.surface,
+        color = if (isSelected) AccentTint else colors.surface,
         shape = CardShape,
-        border = if (isSelected) BorderStroke(1.2.dp, XOrange) else cardBorder,
+        border = if (isSelected) BorderStroke(1.2.dp, AccentFill) else cardBorder,
         modifier = Modifier
             .fillMaxWidth()
             .clip(CardShape)
@@ -1503,8 +1503,8 @@ private fun VideoOverflowMenu(
             onClick = onShare
         )
         DropdownMenuItem(
-            text = { Text("Move to Vault (Encrypt)", color = XCyanAccent) },
-            leadingIcon = { Icon(Icons.Default.Lock, null, tint = XCyanAccent, modifier = Modifier.size(18.dp)) },
+            text = { Text("Move to Vault (Encrypt)", color = SecondaryAccent) },
+            leadingIcon = { Icon(Icons.Default.Lock, null, tint = SecondaryAccent, modifier = Modifier.size(18.dp)) },
             onClick = onEncrypt
         )
         DropdownMenuItem(
@@ -1539,7 +1539,7 @@ private fun VideoThumbnailBox(
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .padding(5.dp)
-                    .background(if (badge == "4K") XOrange else XBadgeBg, BadgeShape)
+                    .background(if (badge == "4K") AccentFill else XBadgeBg, BadgeShape)
                     .padding(horizontal = 5.dp, vertical = 1.5.dp)
             ) {
                 Text(badge, color = Color.White, fontSize = 9.sp, fontWeight = FontWeight.Bold)
@@ -1553,7 +1553,7 @@ private fun VideoThumbnailBox(
                     .background(XBadgeBg, BadgeShape)
                     .padding(horizontal = 5.dp, vertical = 1.5.dp)
             ) {
-                Text("SRT", color = XCyanAccent, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                Text("SRT", color = SecondaryAccent, fontSize = 9.sp, fontWeight = FontWeight.Bold)
             }
         }
         Box(
@@ -1581,7 +1581,7 @@ private fun VideoThumbnailBox(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color(0x5A7C6BFF)),
+                    .background(AccentFill.copy(alpha = 0.35f)),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(Icons.Default.CheckCircle, contentDescription = "Selected", tint = Color.White, modifier = Modifier.size(28.dp))
@@ -1606,7 +1606,7 @@ private fun LightweightProgressBar(
             modifier = Modifier
                 .fillMaxWidth(progress.coerceIn(0f, 1f))
                 .height(2.5.dp)
-                .background(XOrange)
+                .background(AccentFill)
         )
     }
 }
@@ -1655,7 +1655,7 @@ private fun NetworkStreamTab(
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.AddLink, contentDescription = null, tint = XOrangeBright)
+                        Icon(Icons.Default.AddLink, contentDescription = null, tint = AccentText)
                         Spacer(Modifier.width(8.dp))
                         Text("Network Stream", color = XTextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                     }
@@ -1672,17 +1672,17 @@ private fun NetworkStreamTab(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = XOrange,
+                            focusedBorderColor = AccentFill,
                             unfocusedBorderColor = colors.border,
                             focusedTextColor = XTextPrimary,
                             unfocusedTextColor = XTextPrimary,
-                            focusedLabelColor = XOrangeBright,
+                            focusedLabelColor = AccentText,
                             unfocusedLabelColor = XTextSecondary,
-                            cursorColor = XOrange,
+                            cursorColor = AccentText,
                             focusedContainerColor = colors.bg,
                             unfocusedContainerColor = colors.bg
                         ),
-                        shape = RoundedCornerShape(12.dp)
+                        shape = RoundedCornerShape(6.dp)
                     )
                     OutlinedTextField(
                         value = titleInput,
@@ -1692,17 +1692,17 @@ private fun NetworkStreamTab(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = XOrange,
+                            focusedBorderColor = AccentFill,
                             unfocusedBorderColor = colors.border,
                             focusedTextColor = XTextPrimary,
                             unfocusedTextColor = XTextPrimary,
-                            focusedLabelColor = XOrangeBright,
+                            focusedLabelColor = AccentText,
                             unfocusedLabelColor = XTextSecondary,
-                            cursorColor = XOrange,
+                            cursorColor = AccentText,
                             focusedContainerColor = colors.bg,
                             unfocusedContainerColor = colors.bg
                         ),
-                        shape = RoundedCornerShape(12.dp)
+                        shape = RoundedCornerShape(6.dp)
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Button(
@@ -1711,16 +1711,16 @@ private fun NetworkStreamTab(
                                     onPlayStream(urlInput.trim(), titleInput.trim())
                                 }
                             },
-                            colors = ButtonDefaults.buttonColors(containerColor = XOrange),
-                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentFill),
+                            shape = RoundedCornerShape(6.dp),
                             modifier = Modifier.weight(1f)
                         ) {
                             Icon(Icons.Default.PlayArrow, contentDescription = null)
                             Spacer(Modifier.width(6.dp))
                             Text("Stream", fontWeight = FontWeight.SemiBold)
                         }
-                        OutlinedButton(onClick = onPickSingleVideo, shape = RoundedCornerShape(12.dp)) {
-                            Icon(Icons.Default.FolderOpen, contentDescription = null, tint = XOrangeBright)
+                        OutlinedButton(onClick = onPickSingleVideo, shape = RoundedCornerShape(6.dp)) {
+                            Icon(Icons.Default.FolderOpen, contentDescription = null, tint = AccentText)
                             Spacer(Modifier.width(6.dp))
                             Text("File", color = XTextPrimary)
                         }
@@ -1737,7 +1737,7 @@ private fun NetworkStreamTab(
                 Surface(
                     onClick = { onPlayStream(stream.url, stream.title) },
                     color = colors.surface,
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(8.dp),
                     border = BorderStroke(0.75.dp, colors.border),
                     modifier = Modifier.fillMaxWidth()
                 ) {
@@ -1745,7 +1745,7 @@ private fun NetworkStreamTab(
                         modifier = Modifier.padding(12.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(Icons.Default.Wifi, contentDescription = null, tint = XCyanAccent)
+                        Icon(Icons.Default.Wifi, contentDescription = null, tint = SecondaryAccent)
                         Spacer(Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(stream.title, color = XTextPrimary, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1777,10 +1777,10 @@ private fun PermissionRequiredCard(
             modifier = Modifier
                 .size(68.dp)
                 .clip(CircleShape)
-                .background(XOrangeGlow),
+                .background(AccentTint),
             contentAlignment = Alignment.Center
         ) {
-            Icon(Icons.Default.VideoFile, contentDescription = null, tint = XOrangeBright, modifier = Modifier.size(34.dp))
+            Icon(Icons.Default.VideoFile, contentDescription = null, tint = AccentText, modifier = Modifier.size(34.dp))
         }
         Spacer(Modifier.height(18.dp))
         Text("Welcome to Velo", color = XTextPrimary, fontSize = 22.sp, fontWeight = FontWeight.Bold)
@@ -1793,8 +1793,8 @@ private fun PermissionRequiredCard(
         Spacer(Modifier.height(22.dp))
         Button(
             onClick = onRequestPermission,
-            colors = ButtonDefaults.buttonColors(containerColor = XOrange),
-            shape = RoundedCornerShape(12.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = AccentFill),
+            shape = RoundedCornerShape(6.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
             Text("Grant Video Permission", color = Color.White, fontWeight = FontWeight.SemiBold)
@@ -1802,10 +1802,10 @@ private fun PermissionRequiredCard(
         Spacer(Modifier.height(10.dp))
         OutlinedButton(
             onClick = onPickSingleVideo,
-            shape = RoundedCornerShape(12.dp),
+            shape = RoundedCornerShape(6.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Icon(Icons.Default.FolderOpen, contentDescription = null, tint = XOrangeBright)
+            Icon(Icons.Default.FolderOpen, contentDescription = null, tint = AccentText)
             Spacer(Modifier.width(8.dp))
             Text("Or Pick a Single Video File", color = XTextPrimary)
         }
@@ -1831,12 +1831,12 @@ private fun EmptyLibraryView(
         Text("New downloads on your phone appear here automatically.", color = XTextSecondary, fontSize = 13.sp)
         Spacer(Modifier.height(18.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Button(onClick = onRefresh, colors = ButtonDefaults.buttonColors(containerColor = XOrange), shape = RoundedCornerShape(12.dp)) {
+            Button(onClick = onRefresh, colors = ButtonDefaults.buttonColors(containerColor = AccentFill), shape = RoundedCornerShape(6.dp)) {
                 Icon(Icons.Default.Refresh, contentDescription = null)
                 Spacer(Modifier.width(6.dp))
                 Text("Rescan")
             }
-            OutlinedButton(onClick = onPickSingleVideo, shape = RoundedCornerShape(12.dp)) {
+            OutlinedButton(onClick = onPickSingleVideo, shape = RoundedCornerShape(6.dp)) {
                 Text("Open File", color = XTextPrimary)
             }
         }

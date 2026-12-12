@@ -38,9 +38,9 @@ import androidx.compose.ui.unit.sp
 import com.vlcxplayer.app.player.AspectMode
 import com.vlcxplayer.app.player.PlayerUiState
 import com.vlcxplayer.app.ui.theme.LocalXColors
-import com.vlcxplayer.app.ui.theme.XOrange
-import com.vlcxplayer.app.ui.theme.XOrangeBright
-import com.vlcxplayer.app.ui.theme.XOrangeGlow
+import com.vlcxplayer.app.ui.theme.AccentFill
+import com.vlcxplayer.app.ui.theme.AccentText
+import com.vlcxplayer.app.ui.theme.AccentTint
 import com.vlcxplayer.app.ui.theme.XTextPrimary
 import com.vlcxplayer.app.ui.theme.XTextSecondary
 
@@ -55,9 +55,9 @@ fun AudioTracksSheet(
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .border(0.75.dp, colors.border, RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)),
+            .border(0.75.dp, colors.border, RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp)),
         color = colors.surface,
-        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
+        shape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp)
     ) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
@@ -81,9 +81,9 @@ fun AudioTracksSheet(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (selected) XOrangeGlow else colors.surfaceElevated)
-                            .border(0.75.dp, if (selected) XOrange else colors.border, RoundedCornerShape(10.dp))
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(if (selected) AccentTint else colors.surfaceElevated)
+                            .border(0.75.dp, if (selected) AccentFill else colors.border, RoundedCornerShape(5.dp))
                             .clickable { onSelectAudioTrack(track.id) }
                             .padding(horizontal = 14.dp, vertical = 12.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -91,12 +91,12 @@ fun AudioTracksSheet(
                     ) {
                         Text(
                             text = track.name,
-                            color = if (selected) XOrangeBright else XTextPrimary,
+                            color = if (selected) AccentText else XTextPrimary,
                             fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
                             fontSize = 14.sp
                         )
                         if (selected) {
-                            Icon(Icons.Default.Check, contentDescription = null, tint = XOrange, modifier = Modifier.size(18.dp))
+                            Icon(Icons.Default.Check, contentDescription = null, tint = AccentText, modifier = Modifier.size(18.dp))
                         }
                     }
                 }
@@ -111,9 +111,9 @@ fun AudioTracksSheet(
                     Box(
                         modifier = Modifier
                             .weight(1f)
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(RoundedCornerShape(4.dp))
                             .background(colors.surfaceElevated)
-                            .border(0.75.dp, colors.border, RoundedCornerShape(8.dp))
+                            .border(0.75.dp, colors.border, RoundedCornerShape(4.dp))
                             .clickable { onAdjustAudioDelayBy(delta) }
                             .padding(vertical = 9.dp),
                         contentAlignment = Alignment.Center
@@ -138,9 +138,9 @@ fun PlaybackSpeedSheet(
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .border(0.75.dp, colors.border, RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)),
+            .border(0.75.dp, colors.border, RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp)),
         color = colors.surface,
-        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
+        shape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp)
     ) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(
@@ -173,9 +173,9 @@ private fun SpeedPill(speed: Float, selected: Boolean, modifier: Modifier, onCli
     val colors = LocalXColors.current
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(10.dp))
-            .background(if (selected) XOrange else colors.surfaceElevated)
-            .border(0.75.dp, if (selected) XOrange else colors.border, RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(5.dp))
+            .background(if (selected) AccentFill else colors.surfaceElevated)
+            .border(0.75.dp, if (selected) AccentFill else colors.border, RoundedCornerShape(5.dp))
             .clickable(onClick = onClick)
             .padding(vertical = 12.dp),
         contentAlignment = Alignment.Center
@@ -201,9 +201,9 @@ fun MoreOptionsSheet(
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .border(0.75.dp, colors.border, RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)),
+            .border(0.75.dp, colors.border, RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp)),
         color = colors.surface,
-        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
+        shape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp)
     ) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(
@@ -263,7 +263,7 @@ fun MoreOptionsSheet(
                 Switch(
                     checked = state.hwDecodingEnabled,
                     onCheckedChange = onToggleHwDecoding,
-                    colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = XOrange)
+                    colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = AccentFill)
                 )
             }
             Spacer(Modifier.height(6.dp))
@@ -276,9 +276,9 @@ private fun OptionChip(label: String, selected: Boolean, modifier: Modifier, onC
     val colors = LocalXColors.current
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(8.dp))
-            .background(if (selected) XOrange else colors.surfaceElevated)
-            .border(0.75.dp, if (selected) XOrange else colors.border, RoundedCornerShape(8.dp))
+            .clip(RoundedCornerShape(4.dp))
+            .background(if (selected) AccentFill else colors.surfaceElevated)
+            .border(0.75.dp, if (selected) AccentFill else colors.border, RoundedCornerShape(4.dp))
             .clickable(onClick = onClick)
             .padding(vertical = 9.dp),
         contentAlignment = Alignment.Center

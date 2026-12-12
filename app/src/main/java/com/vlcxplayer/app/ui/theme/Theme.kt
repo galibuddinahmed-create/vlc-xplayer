@@ -1,6 +1,10 @@
 package com.vlcxplayer.app.ui.theme
 
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.unit.dp
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
@@ -29,38 +33,20 @@ val LocalXColors = staticCompositionLocalOf {
     )
 }
 
-private val OledColorScheme = darkColorScheme(
-    primary = XOrange,
-    onPrimary = Color.White,
-    primaryContainer = XOrangeGlow,
-    onPrimaryContainer = XOrangeBright,
-    secondary = XCyanAccent,
-    onSecondary = OledBg,
-    background = OledBg,
-    onBackground = XTextPrimary,
-    surface = OledSurface,
-    onSurface = XTextPrimary,
-    surfaceVariant = OledSurfaceElevated,
-    onSurfaceVariant = XTextSecondary,
-    outline = OledBorder,
-    error = XRedDanger
+private val VeloShapes = Shapes(
+    extraSmall = RoundedCornerShape(3.dp),
+    small = RoundedCornerShape(5.dp),
+    medium = RoundedCornerShape(8.dp),
+    large = RoundedCornerShape(10.dp),
+    extraLarge = RoundedCornerShape(12.dp)
 )
 
-private val ClassicDarkColorScheme = darkColorScheme(
-    primary = XOrange,
-    onPrimary = Color.White,
-    primaryContainer = XOrangeGlow,
-    onPrimaryContainer = XOrangeBright,
-    secondary = XCyanAccent,
-    onSecondary = XBgDark,
-    background = XBgDark,
-    onBackground = XTextPrimary,
-    surface = XSurfaceDark,
-    onSurface = XTextPrimary,
-    surfaceVariant = XSurfaceElevated,
-    onSurfaceVariant = XTextSecondary,
-    outline = XSurfaceHighlight,
-    error = XRedDanger
+internal fun paletteColors(oled: Boolean, palette: VeloPalette) = XPlayerColors(
+    bg = if (oled) OledBg else lerp(XBgDark, palette.fill, 0.055f),
+    surface = lerp(if (oled) OledSurface else XSurfaceDark, palette.fill, 0.065f),
+    surfaceElevated = lerp(if (oled) OledSurfaceElevated else XSurfaceElevated, palette.fill, 0.10f),
+    border = lerp(if (oled) OledBorder else XSurfaceHighlight, palette.bright, 0.12f),
+    isOled = oled
 )
 
 private val XPlayerTypography = Typography(
@@ -97,31 +83,23 @@ private val XPlayerTypography = Typography(
 @Composable
 fun VlcXPlayerTheme(
     oledDarkMode: Boolean = true,
+    paletteId: String = "IRIS",
     content: @Composable () -> Unit
 ) {
-    val xColors = if (oledDarkMode) {
-        XPlayerColors(
-            bg = OledBg,
-            surface = OledSurface,
-            surfaceElevated = OledSurfaceElevated,
-            border = OledBorder,
-            isOled = true
-        )
-    } else {
-        XPlayerColors(
-            bg = XBgDark,
-            surface = XSurfaceDark,
-            surfaceElevated = XSurfaceElevated,
-            border = XSurfaceHighlight,
-            isOled = false
-        )
-    }
-
-    CompositionLocalProvider(LocalXColors provides xColors) {
-        MaterialTheme(
-            colorScheme = if (oledDarkMode) OledColorScheme else ClassicDarkColorScheme,
-            typography = XPlayerTypography,
-            content = content
-        )
+    val palette = VeloPalette.resolve(paletteId)
+    val colors = paletteColors(oledDarkMode, palette)
+    val scheme = darkColorScheme(
+        primary = palette.fill, onPrimary = Color.White,
+        primaryContainer = palette.bright.copy(alpha = 0.14f), onPrimaryContainer = palette.bright,
+        secondary = palette.secondary, onSecondary = OledBg,
+        secondaryContainer = colors.surfaceElevated, onSecondaryContainer = palette.secondary,
+        background = colors.bg, onBackground = XTextPrimary,
+        surface = colors.surface, onSurface = XTextPrimary,
+        surfaceContainer = colors.surface, surfaceContainerHigh = colors.surfaceElevated,
+        surfaceVariant = colors.surfaceElevated, onSurfaceVariant = XTextSecondary,
+        outline = colors.border, outlineVariant = colors.border, error = XRedDanger
+    )
+    CompositionLocalProvider(LocalXColors provides colors) {
+        MaterialTheme(colorScheme = scheme, shapes = VeloShapes, typography = XPlayerTypography, content = content)
     }
 }

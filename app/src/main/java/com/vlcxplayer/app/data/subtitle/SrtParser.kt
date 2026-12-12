@@ -18,7 +18,7 @@ object SrtParser {
         """^\s*(?:(\d{1,3}):)?([0-5]\d):([0-5]\d)[,.](\d{1,3})\s*-->\s*(?:(\d{1,3}):)?([0-5]\d):([0-5]\d)[,.](\d{1,3})(?=\s|$)"""
     )
     private val blockSplitRegex = Regex("""\n(?:[ \t]*\n)+""")
-    private val htmlTagRegex = Regex("""<[^>]+>""")
+    private val htmlTagRegex = Regex("""(?i)</?(?:i|u|b|s|font|c|v|ruby|rt|lang)(?:[.\s][^>]*)?>""")
     private val assOverrideTagRegex = Regex("""\{\\[^\}]+\}""")
 
     // Bound downloads and decompressed entries before decoding into strings.
@@ -34,7 +34,7 @@ object SrtParser {
         return output.toByteArray()
     }
 
-    fun decodeBytesToUtf8(bytes: ByteArray): String {
+    fun decodeBytesToUtf8(bytes: ByteArray, language: String = "eng"): String {
         if (bytes.isEmpty()) return ""
         if (bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte()) {
             return String(bytes, 3, bytes.size - 3, StandardCharsets.UTF_8)
@@ -46,12 +46,25 @@ object SrtParser {
             return String(bytes, 2, bytes.size - 2, StandardCharsets.UTF_16BE)
         }
 
-        return if (isValidUtf8(bytes)) {
-            String(bytes, StandardCharsets.UTF_8)
-        } else {
-            runCatching { String(bytes, Charset.forName("windows-1252")) }
-                .getOrElse { String(bytes, StandardCharsets.ISO_8859_1) }
+        if (bytes.size >= 8 && bytes.size % 2 == 0) {
+            val pairs = minOf(bytes.size / 2, 256)
+            val even = (0 until pairs).count { bytes[2 * it].toInt() == 0 }
+            val odd = (0 until pairs).count { bytes[2 * it + 1].toInt() == 0 }
+            if (odd > pairs / 4 && even < odd / 2) return String(bytes, Charsets.UTF_16LE)
+            if (even > pairs / 4 && odd < even / 2) return String(bytes, Charsets.UTF_16BE)
         }
+        val utf8 = runCatching { Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString() }
+        if (utf8.isSuccess) return utf8.getOrThrow()
+        val legacy = when (language.lowercase()) {
+            "ara", "ar" -> "windows-1256"
+            "rus", "ru" -> "windows-1251"
+            "gre", "ell", "el" -> "windows-1253"
+            "jpn", "ja" -> "Shift_JIS"
+            "chi", "zho", "zh" -> "GBK"
+            "tur", "tr" -> "windows-1254"
+            else -> "windows-1252"
+        }
+        return String(bytes, Charset.forName(legacy))
     }
 
     fun parse(file: File): List<SubtitleCue> {
@@ -98,6 +111,7 @@ object SrtParser {
                     .replace(assOverrideTagRegex, "")
                     .trim()
                 if (body.isNotBlank()) {
+                    require(cues.size < 50000) { "Too many subtitle cues" }
                     cues.add(SubtitleCue(idx++, startMs, endMs, body))
                 }
             }
@@ -111,6 +125,7 @@ object SrtParser {
         fpsScale: Double = 1.0,
         outputFile: File
     ): File {
+        require(fpsScale.isFinite() && fpsScale > 0.0)
         outputFile.parentFile?.mkdirs()
         val sb = StringBuilder()
         var outIdx = 1
@@ -148,23 +163,4 @@ object SrtParser {
         return hours * 3_600_000L + mins * 60_000L + secs * 1_000L + ms
     }
 
-    private fun isValidUtf8(bytes: ByteArray): Boolean {
-        var i = 0
-        while (i < bytes.size) {
-            val b = bytes[i].toInt() and 0xFF
-            val len = when {
-                b <= 0x7F -> 1
-                b in 0xC2..0xDF -> 2
-                b in 0xE0..0xEF -> 3
-                b in 0xF0..0xF4 -> 4
-                else -> return false
-            }
-            if (i + len > bytes.size) return false
-            for (j in 1 until len) {
-                if ((bytes[i + j].toInt() and 0xC0) != 0x80) return false
-            }
-            i += len
-        }
-        return true
-    }
 }

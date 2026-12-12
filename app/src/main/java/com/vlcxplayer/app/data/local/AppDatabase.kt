@@ -51,7 +51,6 @@ abstract class AppDatabase : RoomDatabase() {
                     "vlcxplayer.db"
                 )
                     .addMigrations(MIGRATION_1_2)
-                    .fallbackToDestructiveMigration(true)
                     .build()
                     .also { INSTANCE = it }
             }

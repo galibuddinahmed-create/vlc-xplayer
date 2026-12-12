@@ -59,7 +59,7 @@ object SubtitleAutoCalibrator {
         var fpsScale = 1.0
         var fpsNote = ""
         if (videoFps != null && subtitleFpsHint != null && videoFps in 15.0..65.0 && subtitleFpsHint in 15.0..65.0) {
-            if (abs(videoFps - subtitleFpsHint) > 0.25) {
+            if (needsScaling(videoFps, subtitleFpsHint)) {
                 fpsScale = subtitleFpsHint / videoFps
                 fpsNote = "FPS scaled (${String.format("%.3f", subtitleFpsHint)} -> ${String.format("%.3f", videoFps)})"
             }
@@ -138,6 +138,9 @@ object SubtitleAutoCalibrator {
         onProgress("Cross-correlating dialogue timing...")
         val subtitleActivity = buildSubtitleActivityVector(scaledCues, windowStartMs, numBins)
         val (bestLagBins, confidence) = findBestLag(audioActivity, subtitleActivity)
+        if (confidence == 0) return@withContext CalibrationResult(
+            0L, 1.0, 0, "Inconclusive audio match. Current timing kept.", null
+        )
         val bestOffsetMs = bestLagBins * BIN_MS
 
         // Only write a baked SRT file if FPS scaling was needed; otherwise return offset for instant spuDelay or baking
@@ -193,51 +196,46 @@ object SubtitleAutoCalibrator {
      * Normalized cross-correlation across lags in [-MAX_LAG_BINS .. +MAX_LAG_BINS].
      * Positive lag means subtitles need to shift LATER (+ms) to align with audio.
      */
-    private fun findBestLag(audio: FloatArray, sub: FloatArray): Pair<Int, Int> {
+    internal fun needsScaling(video: Double, subtitle: Double): Boolean =
+        video in 15.0..65.0 && subtitle in 15.0..65.0 && abs(subtitle / video - 1.0) > 0.0005
+
+    internal fun findBestLag(audio: FloatArray, sub: FloatArray): Pair<Int, Int> {
         val n = minOf(audio.size, sub.size)
-        val meanA = audio.average().toFloat()
-        val meanS = sub.average().toFloat()
-
-        val aNorm = FloatArray(n) { audio[it] - meanA }
-        val sNorm = FloatArray(n) { sub[it] - meanS }
-
-        var sumSqA = 0.0
-        var sumSqS = 0.0
-        for (i in 0 until n) {
-            sumSqA += aNorm[i] * aNorm[i]
-            sumSqS += sNorm[i] * sNorm[i]
-        }
-        val denom = sqrt(sumSqA * sumSqS).coerceAtLeast(1e-6)
-
-        var bestLag = 0
-        var bestCorr = -Double.MAX_VALUE
-        var sumCorr = 0.0
-        var sumCorrSq = 0.0
-        var count = 0
-
-        for (lag in -MAX_LAG_BINS..MAX_LAG_BINS) {
-            var dot = 0.0
-            val start = maxOf(0, lag)
-            val end = minOf(n, n + lag)
-            for (t in start until end) {
-                dot += aNorm[t] * sNorm[t - lag]
+        if (n < 100) return 0 to 0
+        val radius = minOf(MAX_LAG_BINS, n / 4)
+        val scores = DoubleArray(2 * radius + 1)
+        var best = 0
+        var peak = 0.0
+        for (lag in -radius..radius) {
+            var x = 0.0
+            var y = 0.0
+            var xx = 0.0
+            var yy = 0.0
+            var xy = 0.0
+            val count = n - abs(lag)
+            for (i in maxOf(0, lag) until minOf(n, n + lag)) {
+                val a = audio[i].toDouble()
+                val b = sub[i - lag].toDouble()
+                x += a
+                y += b
+                xx += a * a
+                yy += b * b
+                xy += a * b
             }
-            val corr = dot / denom
-            sumCorr += corr
-            sumCorrSq += corr * corr
-            count++
-            if (corr > bestCorr) {
-                bestCorr = corr
-                bestLag = lag
+            val varianceA = xx - x * x / count
+            val varianceB = yy - y * y / count
+            if (varianceA < 1e-8 || varianceB < 1e-8) continue
+            val score = (xy - x * y / count) / sqrt(varianceA * varianceB)
+            scores[lag + radius] = score
+            if (score > peak || (score == peak && abs(lag) < abs(best))) {
+                peak = score
+                best = lag
             }
         }
-
-        val meanCorr = sumCorr / count.coerceAtLeast(1)
-        val stdCorr = sqrt((sumCorrSq / count.coerceAtLeast(1) - meanCorr * meanCorr).coerceAtLeast(1e-9))
-        val zScore = ((bestCorr - meanCorr) / stdCorr).coerceAtLeast(0.0)
-        // Map z-score (typical good match z=2.5..6.0) into intuitive 0..99% confidence
-        val confidence = ((zScore / 5.0) * 100.0).toInt().coerceIn(5, 99)
-        return bestLag to confidence
+        // Neighbouring bins belong to the same peak. Reject flat or repeated matches.
+        val second = scores.indices.filter { abs(it - radius - best) > 10 }.maxOf { scores[it] }
+        if (peak < 0.30 || peak - second < 0.05) return 0 to 0
+        return best to (100 * peak).toInt().coerceIn(1, 100)
     }
 
     /**
