@@ -111,7 +111,7 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.BLACK)
         )
         checkAndRefreshPermission()
-        handleIncomingShareIntent(intent)
+        if (savedInstanceState == null) handleIncomingShareIntent(intent)
 
         lifecycleScope.launch {
             viewModel.events.collect { event ->

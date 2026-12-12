@@ -48,7 +48,6 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.nio.charset.StandardCharsets
 
 class PlayerActivity : ComponentActivity() {
 
@@ -72,6 +71,7 @@ class PlayerActivity : ComponentActivity() {
     private var playlistTitles: List<String> = emptyList()
     private var currentIndex: Int = 0
     private var isVaultSession: Boolean = false
+    private var pickingSubtitle = false
     private var currentBrightness: Float = 0.6f
     private var virtualVolumePercent: Int = 100
 
@@ -79,11 +79,34 @@ class PlayerActivity : ComponentActivity() {
     private var toastJob: Job? = null
     private var sleepTimerJob: Job? = null
     private var saveProgressJob: Job? = null
+    private var mediaRevision = 0L
+    private var subtitleRevision = 0L
+    private var searchRevision = 0L
+
+    private fun beginSubtitleChange(): Long {
+        subtitleRevision++
+        uiState.update { it.copy(subtitleTool = it.subtitleTool.copy(
+            isDownloading = false, isCalibrating = false, errorMessage = null, statusMessage = null
+        )) }
+        return subtitleRevision
+    }
+
+    private fun attachChecked(file: File): Boolean {
+        if (vlcController.attachExternalSubtitle(file)) return true
+        uiState.update { it.copy(subtitleTool = it.subtitleTool.copy(
+            isDownloading = false, isCalibrating = false, statusMessage = null,
+            errorMessage = "VLC could not attach this subtitle."
+        )) }
+        showToast("VLC could not attach this subtitle")
+        return false
+    }
+
     private var localSubScanJob: Job? = null
 
     private val pickSubtitleLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
+        pickingSubtitle = false
         if (uri != null) {
             importLocalSubtitleUri(uri)
         }
@@ -195,11 +218,13 @@ class PlayerActivity : ComponentActivity() {
                     onBrightnessDrag = { delta -> adjustBrightness(delta) },
                     onVolumeDrag = { delta -> adjustVolume(delta) },
                     onSelectSubtitleTrack = { id ->
+                        beginSubtitleChange()
                         vlcController.setSubtitleTrack(id)
                         uiState.update { it.copy(currentSubtitleTrackId = id) }
                     },
                     onSelectLocalSubtitle = { candidate -> attachLocalSubtitleCandidate(candidate, autoMatched = false) },
                     onPickLocalSubtitleFile = {
+                        pickingSubtitle = true
                         pickSubtitleLauncher.launch(arrayOf("*/*"))
                     },
                     onSubQueryChange = { q ->
@@ -263,9 +288,17 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
+    override fun onStop() {
+        super.onStop()
+        if (isVaultSession && !isChangingConfigurations && !isFinishing && !pickingSubtitle) {
+            app.vaultRepository.lock()
+            finish()
+        }
+    }
+
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (!isFinishing && !isDestroyed && vlcController.isPlaying) {
+        if (!isVaultSession && !isFinishing && !isDestroyed && vlcController.isPlaying) {
             enterPipIfSupported()
         }
     }
@@ -286,7 +319,13 @@ class PlayerActivity : ComponentActivity() {
     }
 
     private fun parseIntentPlaylist(intent: Intent) {
-        isVaultSession = intent.getBooleanExtra(EXTRA_IS_VAULT_VIDEO, false)
+        val nextVaultSession = intent.getBooleanExtra(EXTRA_IS_VAULT_VIDEO, false)
+        if (isVaultSession && !nextVaultSession) {
+            app.vaultRepository.lock()
+            // Do not persist the previous private URI during the asynchronous media switch.
+            uiState.update { it.copy(uriString = "", title = "", subtitleTool = SubtitleToolState()) }
+        }
+        isVaultSession = nextVaultSession
         if (isVaultSession) {
             window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         } else {
@@ -313,6 +352,9 @@ class PlayerActivity : ComponentActivity() {
         if (playlistUris.isEmpty()) return
         localSubScanJob?.cancel()
 
+        val revision = ++mediaRevision
+        subtitleRevision++
+        searchRevision++
         val uriStr = playlistUris[currentIndex]
         val uri = Uri.parse(uriStr)
         val title = playlistTitles.getOrElse(currentIndex) { "Video" }
@@ -325,6 +367,7 @@ class PlayerActivity : ComponentActivity() {
         val existingCues = if (validSubPath != null) {
             withContext(Dispatchers.IO) { SrtParser.parse(File(validSubPath)) }
         } else emptyList()
+        if (revision != mediaRevision) return
 
         uiState.update {
             it.copy(
@@ -373,6 +416,7 @@ class PlayerActivity : ComponentActivity() {
         videoFilename: String,
         alreadyHasExternalSub: Boolean
     ) {
+        val initialChoice = subtitleRevision
         localSubScanJob = lifecycleScope.launch {
             val matches = runCatching {
                 LocalSubtitleMatcher.findMatchingSubtitles(
@@ -391,7 +435,7 @@ class PlayerActivity : ComponentActivity() {
             }
 
             val topMatch = matches.firstOrNull()
-            if (!alreadyHasExternalSub &&
+            if (initialChoice == subtitleRevision && !alreadyHasExternalSub &&
                 appSettings.autoMatchLocalSubtitles &&
                 topMatch != null &&
                 topMatch.score >= LocalSubtitleMatcher.AUTO_ATTACH_THRESHOLD
@@ -402,6 +446,7 @@ class PlayerActivity : ComponentActivity() {
     }
 
     private fun attachLocalSubtitleCandidate(candidate: LocalSubtitleCandidate, autoMatched: Boolean) {
+        val revision = beginSubtitleChange()
         val currentUriStr = uiState.value.uriString
         lifecycleScope.launch {
             val cachedFile = LocalSubtitleMatcher.materializeToLocalCache(
@@ -416,12 +461,14 @@ class PlayerActivity : ComponentActivity() {
             if (uiState.value.uriString != currentUriStr) return@launch
 
             val cues = withContext(Dispatchers.IO) { SrtParser.parse(cachedFile) }
-            vlcController.attachExternalSubtitle(cachedFile)
-            setSubtitleDelay(0L)
+            if (revision != subtitleRevision || !attachChecked(cachedFile)) return@launch
+            vlcController.setSubtitleDelayMs(0L)
 
             uiState.update {
                 it.copy(
+                    subtitleDelayMs = 0L,
                     subtitleTool = it.subtitleTool.copy(
+                        activeSubtitleFpsHint = null,
                         activeExternalSrtPath = cachedFile.absolutePath,
                         activeExternalSrtName = candidate.fileName,
                         activeSrtCues = cues,
@@ -491,7 +538,7 @@ class PlayerActivity : ComponentActivity() {
     private fun openSheet(sheet: ActiveSheet) {
         hideControlsJob?.cancel()
         uiState.update { it.copy(activeSheet = sheet) }
-        if (sheet == ActiveSheet.SUBTITLES && uiState.value.subtitleTool.candidates.isEmpty() && !uiState.value.subtitleTool.isSearching) {
+        if (!isVaultSession && sheet == ActiveSheet.SUBTITLES && uiState.value.subtitleTool.candidates.isEmpty() && !uiState.value.subtitleTool.isSearching) {
             runOnlineSubtitleSearch(null)
         }
         if (sheet == ActiveSheet.NONE && uiState.value.isPlaying) {
@@ -501,6 +548,7 @@ class PlayerActivity : ComponentActivity() {
 
     private fun runOnlineSubtitleSearch(forcedTitle: TitleMatch?) {
         val state = uiState.value
+        val revision = ++searchRevision
         val subTool = state.subtitleTool
         lifecycleScope.launch {
             uiState.update {
@@ -527,6 +575,7 @@ class PlayerActivity : ComponentActivity() {
                 )
             }.getOrNull()
 
+            if (revision != searchRevision) return@launch
             if (bundle == null) {
                 uiState.update {
                     it.copy(
@@ -558,6 +607,7 @@ class PlayerActivity : ComponentActivity() {
     }
 
     private fun downloadAndApplySubtitle(candidate: OnlineSubtitleCandidate) {
+        val revision = beginSubtitleChange()
         val state = uiState.value
         lifecycleScope.launch {
             uiState.update {
@@ -571,13 +621,15 @@ class PlayerActivity : ComponentActivity() {
             }
 
             val result = subtitleRepo.downloadSubtitle(candidate, state.uriString, appSettings)
+            if (revision != subtitleRevision) return@launch
             result.onSuccess { srtFile ->
                 val cues = withContext(Dispatchers.IO) { SrtParser.parse(srtFile) }
-                vlcController.attachExternalSubtitle(srtFile)
-                setSubtitleDelay(0L)
+                if (revision != subtitleRevision || !attachChecked(srtFile)) return@launch
+                vlcController.setSubtitleDelayMs(0L)
 
                 uiState.update {
                     it.copy(
+                        subtitleDelayMs = 0L,
                         subtitleTool = it.subtitleTool.copy(
                             isDownloading = false,
                             activeExternalSrtPath = srtFile.absolutePath,
@@ -612,6 +664,7 @@ class PlayerActivity : ComponentActivity() {
         val srtPath = state.subtitleTool.activeExternalSrtPath ?: return
         val srtFile = File(srtPath)
         if (!srtFile.exists() || state.uriString.isBlank()) return
+        val revision = beginSubtitleChange()
 
         lifecycleScope.launch {
             uiState.update {
@@ -634,11 +687,12 @@ class PlayerActivity : ComponentActivity() {
                     currentPositionMs = state.positionMs,
                     durationMs = state.durationMs,
                     onProgress = { msg ->
-                        uiState.update { it.copy(subtitleTool = it.subtitleTool.copy(statusMessage = msg)) }
+                        if (revision == subtitleRevision) uiState.update { it.copy(subtitleTool = it.subtitleTool.copy(statusMessage = msg)) }
                     }
                 )
             }.getOrNull()
 
+            if (revision != subtitleRevision) return@launch
             if (cal == null) {
                 uiState.update {
                     it.copy(
@@ -653,13 +707,14 @@ class PlayerActivity : ComponentActivity() {
 
             if (cal.calibratedFile != null && cal.calibratedFile.exists()) {
                 val updatedCues = withContext(Dispatchers.IO) { SrtParser.parse(cal.calibratedFile) }
-                vlcController.attachExternalSubtitle(cal.calibratedFile)
+                if (revision != subtitleRevision || !attachChecked(cal.calibratedFile)) return@launch
                 vlcController.setSubtitleDelayMs(0L)
                 uiState.update {
                     it.copy(
                         subtitleDelayMs = 0L,
                         subtitleTool = it.subtitleTool.copy(
                             isCalibrating = false,
+                            activeSubtitleFpsHint = null,
                             activeExternalSrtPath = cal.calibratedFile.absolutePath,
                             activeSrtCues = updatedCues,
                             lastCalibration = cal,
@@ -697,6 +752,7 @@ class PlayerActivity : ComponentActivity() {
     }
 
     private fun setSubtitleDelay(delayMs: Long) {
+        beginSubtitleChange()
         vlcController.setSubtitleDelayMs(delayMs)
         uiState.update { it.copy(subtitleDelayMs = delayMs) }
         savePlaybackStateNow()
@@ -707,6 +763,7 @@ class PlayerActivity : ComponentActivity() {
         val path = state.subtitleTool.activeExternalSrtPath ?: return
         val delayMs = state.subtitleDelayMs
         if (delayMs == 0L) return
+        val revision = beginSubtitleChange()
 
         lifecycleScope.launch {
             runCatching {
@@ -714,15 +771,16 @@ class PlayerActivity : ComponentActivity() {
                 val cues = withContext(Dispatchers.IO) { SrtParser.parse(file) }
                 if (cues.isEmpty()) return@runCatching
                 val baked = withContext(Dispatchers.IO) {
-                    SrtParser.writeCalibratedSrt(cues, delayMs, 1.0, file)
+                    SrtParser.writeCalibratedSrt(cues, delayMs, 1.0, File.createTempFile("shift_", ".srt", file.parentFile))
                 }
                 val newCues = withContext(Dispatchers.IO) { SrtParser.parse(baked) }
-                vlcController.attachExternalSubtitle(baked)
+                if (revision != subtitleRevision || !attachChecked(baked)) return@launch
                 vlcController.setSubtitleDelayMs(0L)
                 uiState.update {
                     it.copy(
                         subtitleDelayMs = 0L,
                         subtitleTool = it.subtitleTool.copy(
+                            activeExternalSrtPath = baked.absolutePath,
                             activeSrtCues = newCues,
                             statusMessage = "Saved ${delayMs}ms shift permanently into SRT."
                         )
@@ -730,38 +788,21 @@ class PlayerActivity : ComponentActivity() {
                 }
                 savePlaybackStateNow()
                 showToast("Timing saved into SRT!")
-            }
+            }.onFailure { if (revision == subtitleRevision) showToast("Could not save subtitle timing") }
         }
     }
 
     private fun importLocalSubtitleUri(uri: Uri) {
-        lifecycleScope.launch(Dispatchers.IO) {
-            runCatching {
-                val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@runCatching
-                val text = SrtParser.decodeBytesToUtf8(bytes)
-                val displayName = queryDisplayName(uri) ?: "subtitle.srt"
-                val dir = File(filesDir, "subtitles").apply { mkdirs() }
-                val out = File(dir, "local_${System.currentTimeMillis()}.srt")
-                out.writeText(text, StandardCharsets.UTF_8)
-                val cues = SrtParser.parse(out)
-                withContext(Dispatchers.Main) {
-                    vlcController.attachExternalSubtitle(out)
-                    setSubtitleDelay(0L)
-                    uiState.update {
-                        it.copy(
-                            subtitleTool = it.subtitleTool.copy(
-                                activeExternalSrtPath = out.absolutePath,
-                                activeExternalSrtName = displayName,
-                                activeSrtCues = cues,
-                                statusMessage = "Loaded $displayName (${cues.size} cues)."
-                            )
-                        )
-                    }
-                    showToast("Subtitle attached: $displayName")
-                }
-            }.onFailure {
-                withContext(Dispatchers.Main) { showToast("Could not read subtitle file") }
+        val revision = beginSubtitleChange()
+        lifecycleScope.launch {
+            val name = withContext(Dispatchers.IO) { runCatching { queryDisplayName(uri) }.getOrNull() }
+                ?: "subtitle.srt"
+            if (revision != subtitleRevision) return@launch
+            if (name.substringAfterLast('.').lowercase() !in setOf("srt", "vtt", "ass", "ssa")) {
+                showToast("Choose an SRT, VTT, ASS or SSA subtitle")
+                return@launch
             }
+            attachLocalSubtitleCandidate(LocalSubtitleCandidate(uri, name, "", 0, ""), autoMatched = false)
         }
     }
 
