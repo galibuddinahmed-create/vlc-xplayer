@@ -23,6 +23,7 @@ import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -82,7 +83,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
 
     private val selectedVideoIds = MutableStateFlow<Set<Long>>(emptySet())
     private val selectedVaultIds = MutableStateFlow<Set<String>>(emptySet())
-    private val isVaultUnlocked = MutableStateFlow(vaultRepo.isUnlocked())
+    private val isVaultUnlocked = vaultRepo.unlockState
     private val vaultBusyMessage = MutableStateFlow<String?>(null)
     private val showPinSetupModal = MutableStateFlow(false)
     private var pendingVideosToEncryptAfterPin: List<VideoItem>? = null
@@ -187,8 +188,8 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             settings = settings,
             autoRefreshBanner = banner,
             selectedVideoIds = selVidIds,
-            vaultVideos = vaultState.first,
-            selectedVaultIds = vaultState.second,
+            vaultVideos = if (vaultState.third) vaultState.first else emptyList(),
+            selectedVaultIds = if (vaultState.third) vaultState.second else emptySet(),
             isVaultUnlocked = vaultState.third,
             vaultBusyMessage = vaultState.fourth,
             showPinSetupModal = vaultState.fifth
@@ -364,7 +365,6 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     fun setupVaultPin(pin: String, onDone: (Boolean) -> Unit) {
         viewModelScope.launch {
             val ok = vaultRepo.setupNewPin(pin)
-            isVaultUnlocked.value = ok
             showPinSetupModal.value = false
             onDone(ok)
             if (ok) {
@@ -388,12 +388,15 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     fun handleSharedMediaToVault(uris: List<Uri>, hintMimeType: String? = null) {
         if (uris.isEmpty()) return
         activeTab.value = LibraryTab.VAULT
-        if (!uiState.value.settings.isVaultPinConfigured) {
-            pendingSharedUrisAfterPin = uris to hintMimeType
-            showPinSetupModal.value = true
-            return
+        // Shares can arrive before the first UI settings emission.
+        viewModelScope.launch {
+            if (prefs.settings.first().isVaultPinConfigured) {
+                runEncryptSharedUris(uris, hintMimeType)
+            } else {
+                pendingSharedUrisAfterPin = uris to hintMimeType
+                showPinSetupModal.value = true
+            }
         }
-        runEncryptSharedUris(uris, hintMimeType)
     }
 
     private fun runEncryptSharedUris(uris: List<Uri>, hintMimeType: String?) {
@@ -422,7 +425,6 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     fun unlockVault(pin: String, onResult: (Boolean) -> Unit) {
         viewModelScope.launch {
             val ok = vaultRepo.verifyAndUnlock(pin)
-            isVaultUnlocked.value = ok
             onResult(ok)
         }
     }
@@ -437,7 +439,6 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
 
     fun lockVault() {
         vaultRepo.lock()
-        isVaultUnlocked.value = false
         selectedVaultIds.value = emptySet()
     }
 
@@ -466,9 +467,8 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         selectedVaultIds.value = if (id in current) current - id else current + id
     }
 
-    fun selectAllVaultVideos() {
-        val all = uiState.value.vaultVideos.map { it.id }.toSet()
-        selectedVaultIds.value = if (selectedVaultIds.value.size == all.size && all.isNotEmpty()) emptySet() else all
+    fun selectAllVaultVideos(all: Set<String>) {
+        selectedVaultIds.value = if (selectedVaultIds.value == all) emptySet() else all
     }
 
     fun playVaultVideo(item: VaultVideoEntity) {

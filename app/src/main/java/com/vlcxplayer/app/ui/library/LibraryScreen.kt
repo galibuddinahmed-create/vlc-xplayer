@@ -164,7 +164,7 @@ fun LibraryScreen(
     onLockVault: () -> Unit,
     onChangeVaultPin: (String, String, (Boolean) -> Unit) -> Unit,
     onToggleVaultSelect: (String) -> Unit,
-    onSelectAllVault: () -> Unit,
+    onSelectAllVault: (Set<String>) -> Unit,
     onPlayVaultVideo: (VaultVideoEntity) -> Unit,
     onRestoreVaultSingle: (VaultVideoEntity) -> Unit,
     onRestoreVaultSelected: () -> Unit,
@@ -184,6 +184,7 @@ fun LibraryScreen(
     var confirmBulkVaultDelete by remember { mutableStateOf(false) }
 
     val inPublicSelection = state.selectedVideoIds.isNotEmpty()
+    var vaultFilter by remember(state.isVaultUnlocked) { mutableStateOf(VaultFilter.ALL) }
     val inVaultSelection = state.selectedVaultIds.isNotEmpty()
 
     BackHandler(enabled = inPublicSelection || inVaultSelection || state.selectedFolder != null || state.isSearchActive) {
@@ -214,7 +215,9 @@ fun LibraryScreen(
                 inVaultSelection -> SelectionHeader(
                     count = state.selectedVaultIds.size,
                     onCancel = onClearSelection,
-                    onSelectAll = onSelectAllVault
+                    onSelectAll = {
+                        onSelectAllVault(state.vaultVideos.filter(vaultFilter::includes).map { it.id }.toSet())
+                    }
                 )
                 else -> VeloHeader(
                     state = state,
@@ -250,6 +253,11 @@ fun LibraryScreen(
                             )
                         } else {
                             VaultUnlockedGallery(
+                                activeFilter = vaultFilter,
+                                onFilter = { next ->
+                                    if (next != vaultFilter) onClearSelection()
+                                    vaultFilter = next
+                                },
                                 items = state.vaultVideos,
                                 selectedIds = state.selectedVaultIds,
                                 onToggleSelect = onToggleVaultSelect,
@@ -447,7 +455,7 @@ fun LibraryScreen(
         AlertDialog(
             onDismissRequest = { confirmBulkVaultDelete = false },
             containerColor = colors.surface,
-            title = { Text("Delete ${state.selectedVaultIds.size} Encrypted Video(s)?", color = XTextPrimary, fontWeight = FontWeight.Bold) },
+            title = { Text("Delete ${state.selectedVaultIds.size} Encrypted Item(s)?", color = XTextPrimary, fontWeight = FontWeight.Bold) },
             text = {
                 Text(
                     "These encrypted videos will be permanently erased from Velo Vault and cannot be recovered.",

@@ -95,10 +95,16 @@ import com.vlcxplayer.app.ui.theme.XTextSecondary
 
 private const val PIN_LENGTH = 4
 
-private enum class VaultFilter(val label: String) {
+enum class VaultFilter(val label: String) {
     ALL("All"),
     PHOTOS("Photos"),
-    VIDEOS("Videos")
+    VIDEOS("Videos");
+
+    fun includes(item: VaultVideoEntity): Boolean = when (this) {
+        ALL -> true
+        PHOTOS -> item.isImage
+        VIDEOS -> !item.isImage
+    }
 }
 
 @Composable
@@ -263,6 +269,8 @@ fun VaultPinPadScreen(
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun VaultUnlockedGallery(
+    activeFilter: VaultFilter,
+    onFilter: (VaultFilter) -> Unit,
     items: List<VaultVideoEntity>,
     selectedIds: Set<String>,
     onToggleSelect: (String) -> Unit,
@@ -278,7 +286,6 @@ fun VaultUnlockedGallery(
     val colors = LocalXColors.current
     val cardBorder = remember(colors.border) { BorderStroke(0.75.dp, colors.border) }
     val inSelectionMode = selectedIds.isNotEmpty()
-    var activeFilter by remember { mutableStateOf(VaultFilter.ALL) }
     var confirmDeleteItem by remember { mutableStateOf<VaultVideoEntity?>(null) }
     var confirmUnhideItem by remember { mutableStateOf<VaultVideoEntity?>(null) }
     var showChangePinDialog by remember { mutableStateOf(false) }
@@ -363,9 +370,9 @@ fun VaultUnlockedGallery(
                     .padding(horizontal = 16.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                VaultFilterChip("All (${items.size})", activeFilter == VaultFilter.ALL) { activeFilter = VaultFilter.ALL }
-                VaultFilterChip("Photos (${photos.size})", activeFilter == VaultFilter.PHOTOS) { activeFilter = VaultFilter.PHOTOS }
-                VaultFilterChip("Videos (${videos.size})", activeFilter == VaultFilter.VIDEOS) { activeFilter = VaultFilter.VIDEOS }
+                VaultFilterChip("All (${items.size})", activeFilter == VaultFilter.ALL) { onFilter(VaultFilter.ALL) }
+                VaultFilterChip("Photos (${photos.size})", activeFilter == VaultFilter.PHOTOS) { onFilter(VaultFilter.PHOTOS) }
+                VaultFilterChip("Videos (${videos.size})", activeFilter == VaultFilter.VIDEOS) { onFilter(VaultFilter.VIDEOS) }
             }
         }
 
