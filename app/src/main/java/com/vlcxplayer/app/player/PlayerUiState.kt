@@ -44,6 +44,7 @@ data class SubtitleToolState(
     val localMatches: List<LocalSubtitleCandidate> = emptyList(),
     val hashComputed: String? = null,
     val activeExternalSrtPath: String? = null,
+    val activeLocalUri: String? = null,
     val activeExternalSrtName: String? = null,
     val activeSrtCues: List<SubtitleCue> = emptyList(),
     val lastCalibration: CalibrationResult? = null,
