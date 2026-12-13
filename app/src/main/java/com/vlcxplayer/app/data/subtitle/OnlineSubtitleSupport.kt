@@ -84,16 +84,44 @@ internal object OnlineSubtitleSupport {
 
     fun chooseAutomaticCandidate(
         candidates: List<OnlineSubtitleCandidate>,
-        language: String
+        language: String,
+        videoFilename: String? = null
     ): OnlineSubtitleCandidate? {
         if (language.isBlank() || language.equals("all", true)) return null
-        return candidates.asSequence().filter { candidate ->
+        val target = videoFilename?.let(MediaFilenameParser::parse)
+        val ranked = candidates.asSequence().filter { candidate ->
             val labels = "${candidate.fileName} ${candidate.releaseName}"
-            candidate.isHashMatch && languageMatches(candidate.language, language) &&
+            languageMatches(candidate.language, language) &&
                 !candidate.forced && !candidate.hearingImpaired && !candidate.aiTranslated &&
                 !hasReleaseToken(labels, "forced") && !hasReleaseToken(labels, "sdh") &&
                 !isUnsupportedArchive(candidate.fileName) && !isUnsupportedArchive(candidate.downloadUrl)
-        }.distinctBy { Triple(it.provider, it.id, it.openSubtitlesFileId) }.singleOrNull()
+        }.distinctBy { Triple(it.provider, it.id, it.openSubtitlesFileId) }.mapNotNull { candidate ->
+            if (target == null) return@mapNotNull (candidate to 1_000).takeIf { candidate.isHashMatch }
+            val explicitNames = listOf(candidate.fileName, candidate.releaseName).filter(String::isNotBlank)
+            val parsedNames = explicitNames.map { name ->
+                val stem = name.replace(Regex("""(?i)\.(?:srt|ass|ssa|vtt|sub|zip)$"""), "")
+                MediaFilenameParser.parse("$stem.srt")
+            }
+            if (target.isSeries && parsedNames.any { other ->
+                    other.isSeries && !LocalSubtitleMatcher.sameEpisode(target, other, requireKnownSeason = true)
+                }) return@mapNotNull null
+            val localScore = explicitNames.maxOfOrNull { name ->
+                val stem = name.replace(Regex("""(?i)\.(?:srt|ass|ssa|vtt|sub|zip)$"""), "")
+                LocalSubtitleMatcher.scoreLocalSubtitle(videoFilename, "", "$stem.srt", "", language).first
+            } ?: 0
+            if (candidate.isHashMatch) return@mapNotNull candidate to 1_000 + localScore
+            if (candidate.nameInferred || localScore < LocalSubtitleMatcher.AUTO_ATTACH_THRESHOLD) return@mapNotNull null
+            val releaseGroup = target.releaseGroup
+            val source = target.sourceTag
+            val hasReleaseIdentity = (releaseGroup != null && explicitNames.any { hasReleaseToken(it, releaseGroup) }) &&
+                (source != null && parsedNames.any { it.sourceTag == source })
+            // Provider result ordering or language alone cannot establish an exact release.
+            if (localScore < 200 && !hasReleaseIdentity) return@mapNotNull null
+            candidate to localScore
+        }.sortedByDescending { it.second }.toList()
+        val best = ranked.firstOrNull() ?: return null
+        if (ranked.getOrNull(1)?.let { best.second - it.second < 35 } == true) return null
+        return best.first
     }
 
     fun rankAndDeduplicate(scored: List<OnlineSubtitleCandidate>): List<OnlineSubtitleCandidate> =

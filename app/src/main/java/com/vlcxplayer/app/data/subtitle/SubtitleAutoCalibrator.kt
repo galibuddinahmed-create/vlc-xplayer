@@ -1,5 +1,6 @@
 package com.vlcxplayer.app.data.subtitle
 
+import com.vlcxplayer.app.util.recoverableResult
 import android.content.Context
 import android.media.MediaCodec
 import android.media.MediaExtractor
@@ -64,7 +65,7 @@ object SubtitleAutoCalibrator {
         } else 1.0
         // Do not change source format or bake a partially readable SRT.
         val rewriteCues = if (requestedScale != 1.0 && SrtParser.canRewriteAsSrt(srtFile)) {
-            runCatching { SrtParser.parseForRewrite(srtFile) }.getOrNull()
+            recoverableResult { SrtParser.parseForRewrite(srtFile) }.getOrNull()
         } else null
         val fpsScale = if (rewriteCues != null) requestedScale else 1.0
         val fpsNote = if (fpsScale != 1.0) {
@@ -75,7 +76,7 @@ object SubtitleAutoCalibrator {
 
         fun writeScaled(offsetMs: Long): File? {
             val cues = rewriteCues ?: return null
-            val dest = runCatching { File.createTempFile("synced_", ".srt", srtFile.parentFile) }.getOrNull()
+            val dest = recoverableResult { File.createTempFile("synced_", ".srt", srtFile.parentFile) }.getOrNull()
                 ?: return null
             try {
                 return SrtParser.writeCalibratedSrt(cues, offsetMs, fpsScale, dest)
@@ -372,9 +373,9 @@ object SubtitleAutoCalibrator {
         } catch (_: Exception) {
             null
         } finally {
-            runCatching { codec?.stop() }
-            runCatching { codec?.release() }
-            runCatching { extractor.release() }
+            recoverableResult { codec?.stop() }
+            recoverableResult { codec?.release() }
+            recoverableResult { extractor.release() }
         }
     }
 }

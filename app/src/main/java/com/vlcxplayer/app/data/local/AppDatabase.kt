@@ -9,7 +9,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [PlaybackStateEntity::class, StreamHistoryEntity::class, VaultVideoEntity::class, HiddenPlaybackHistoryEntity::class],
-    version = 5,
+    version = 6,
     exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -72,10 +72,16 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_playback_states_lastPlayedAt` ON `playback_states` (`lastPlayedAt`)")
+            }
+        }
+
         internal fun build(context: Context, name: String, report: (StorageFailure) -> Unit): AppDatabase =
             Room.databaseBuilder(context.applicationContext, AppDatabase::class.java, name)
                 .openHelperFactory(PreserveDatabaseOnCorruption(report))
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                 .build()
 
         internal fun getInstance(context: Context, report: (StorageFailure) -> Unit): AppDatabase {

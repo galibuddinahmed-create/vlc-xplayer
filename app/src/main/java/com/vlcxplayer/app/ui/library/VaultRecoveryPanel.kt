@@ -36,9 +36,17 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.vlcxplayer.app.MainActivity
 import com.vlcxplayer.app.data.local.VaultVideoEntity
 import com.vlcxplayer.app.data.vault.VaultArchive
+import com.vlcxplayer.app.data.vault.VaultFolderProbe
 import com.vlcxplayer.app.ui.theme.*
 
-private enum class RecoveryPage { HOME, SETUP, RECOVER, TRASH, ERASE, DISCONNECT }
+private enum class RecoveryPage { HOME, TEACH_SETUP, SETUP, RECOVER, TRASH, ERASE, DISCONNECT }
+
+@Composable
+private fun RecoveryModelExplanation() {
+    Text("Your PIN opens Vault on this phone.", color = XTextPrimary)
+    Text("Your recovery code is the password for your backup. Save it in your email or password manager. On a new phone, signing into the storage account gives you the files; entering their recovery code proves they’re yours.", color = XTextSecondary)
+    Text("If you lose the code, the backup cannot be opened. Velo has no account or server that can reset it.", color = XTextSecondary)
+}
 
 @Composable
 internal fun VaultRecoveryPanel(items: List<VaultVideoEntity>, vm: LibraryViewModel = viewModel()) {
@@ -46,12 +54,15 @@ internal fun VaultRecoveryPanel(items: List<VaultVideoEntity>, vm: LibraryViewMo
     val manager = vm.backups
     val enabled by manager.enabled.collectAsState()
     val health by manager.health.collectAsState()
+    val orphans by vm.vaultOrphanInventory.collectAsState()
+    LaunchedEffect(Unit) { vm.auditVaultOnOpen() }
     val setupCandidate by vm.pendingVaultBackupSetup.collectAsState()
-    LaunchedEffect(enabled) { if (enabled) vm.checkBackupFolderHealth() }
+    LaunchedEffect(enabled) { vm.checkBackupFolderHealth() }
     val ids by manager.checkedIds.collectAsState()
     val progress by manager.progress.collectAsState()
     val message by manager.message.collectAsState()
     val alreadyInTrash by manager.alreadyInTrashIds.collectAsState()
+    val restoreNeedsBackup by manager.restoreNeedsBackup.collectAsState()
     val trash by vm.trash.collectAsState(initial = emptyList())
     val all = items + trash
     val verified = all.count { it.id in ids }
@@ -59,6 +70,7 @@ internal fun VaultRecoveryPanel(items: List<VaultVideoEntity>, vm: LibraryViewMo
     val status = when {
         !enabled -> "Backup off • originals kept"
         health.available == false -> "Backup folder unavailable • originals kept"
+        health.missingVerifiedCopies > 0 -> "Backup files missing • check folder"
         all.isEmpty() -> "Automatic backup on"
         else -> "$verified of ${all.size} verified at last check"
     }
@@ -69,7 +81,15 @@ internal fun VaultRecoveryPanel(items: List<VaultVideoEntity>, vm: LibraryViewMo
     var folder by remember { mutableStateOf<Uri?>(null) }
     var input by remember { mutableStateOf("") }
     val code = setupCandidate?.code.orEmpty()
-    var useExistingCode by remember { mutableStateOf(false) }
+    var revealCode by remember { mutableStateOf(false) }
+    var recoveryProbe by remember { mutableStateOf<VaultFolderProbe?>(null) }
+    LaunchedEffect(folder) {
+        recoveryProbe = null
+        folder?.let { recoveryProbe = manager.probeFolder(it) }
+    }
+    LaunchedEffect(setupCandidate) {
+        if (setupCandidate == null && page == RecoveryPage.SETUP) page = null
+    }
     // Keep the non-secret operation kind across recreation, never the recovery code or PIN.
     var pickerMode by rememberSaveable { mutableStateOf<String?>(null) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
@@ -82,7 +102,7 @@ internal fun VaultRecoveryPanel(items: List<VaultVideoEntity>, vm: LibraryViewMo
                 vm.manageBackups(uri, null, false)
             } else {
                 input = ""
-                useExistingCode = false
+                revealCode = false
                 if (operation == "recover") {
                     folder = uri
                     vm.clearPendingBackupSetup()
@@ -105,7 +125,7 @@ internal fun VaultRecoveryPanel(items: List<VaultVideoEntity>, vm: LibraryViewMo
         page = null
         vm.clearPendingBackupSetup()
         input = ""
-        useExistingCode = false
+        revealCode = false
         folder = null
         pending = null
     }
@@ -129,18 +149,32 @@ internal fun VaultRecoveryPanel(items: List<VaultVideoEntity>, vm: LibraryViewMo
     val secure = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn)
     val surface = LocalXColors.current.surface
     if (progress != null || message != null) {
-        AlertDialog(onDismissRequest = { if (progress == null) manager.message.value = null },
+        AlertDialog(onDismissRequest = {
+            if (progress == null) {
+                manager.message.value = null
+                manager.dismissRestoreReminder()
+            }
+        },
             properties = secure, containerColor = surface,
             title = { Text("Vault backup", color = XTextPrimary) },
             text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 if (progress != null) LinearProgressIndicator(Modifier.fillMaxWidth(), color = SecondaryAccent)
                 Text(progress ?: message.orEmpty(), color = XTextSecondary)
+                if (progress == null && restoreNeedsBackup) {
+                    Text("Recovered files are not protected by automatic backup until you back them up again.", color = XTextPrimary)
+                }
                 if (progress == null && trash.any { it.id in alreadyInTrash }) {
                     Text("Matching items in Vault trash stay there until you restore them.", color = XTextSecondary)
                 }
             } },
             confirmButton = {
-                if (progress == null && trash.any { it.id in alreadyInTrash }) {
+                if (progress == null && restoreNeedsBackup) {
+                    TextButton(onClick = {
+                        manager.message.value = null
+                        manager.dismissRestoreReminder()
+                        page = if (enabled) RecoveryPage.HOME else RecoveryPage.TEACH_SETUP
+                    }) { Text(if (enabled) "Verify backup" else "Set up backup") }
+                } else if (progress == null && trash.any { it.id in alreadyInTrash }) {
                     TextButton(onClick = {
                         manager.message.value = null
                         page = RecoveryPage.TRASH
@@ -150,8 +184,8 @@ internal fun VaultRecoveryPanel(items: List<VaultVideoEntity>, vm: LibraryViewMo
                 }
             },
             dismissButton = {
-                if (progress == null && trash.any { it.id in alreadyInTrash }) {
-                    TextButton(onClick = { manager.message.value = null }) { Text("Done") }
+                if (progress == null && (restoreNeedsBackup || trash.any { it.id in alreadyInTrash })) {
+                    TextButton(onClick = { manager.message.value = null; manager.dismissRestoreReminder() }) { Text("Done") }
                 }
             })
         return
@@ -160,12 +194,15 @@ internal fun VaultRecoveryPanel(items: List<VaultVideoEntity>, vm: LibraryViewMo
     val validCode = current in setOf(RecoveryPage.SETUP, RecoveryPage.RECOVER) &&
         remember(input) { runCatching { VaultArchive.parseCode(input).fill(0) }.isSuccess }
     val selectedTree = if (current == RecoveryPage.SETUP) setupCandidate?.folder else folder
-    val ready = validCode && selectedTree != null &&
-        (current == RecoveryPage.RECOVER || useExistingCode ||
-            input.filter { it.isLetterOrDigit() }.equals(code.replace("-", ""), true))
+    val folderProbe = if (current == RecoveryPage.SETUP) setupCandidate?.probe else recoveryProbe
+    val existingCode = current == RecoveryPage.RECOVER || folderProbe?.containsBackups == true
+    val ready = validCode && selectedTree != null && folderProbe?.readable == true &&
+        (if (current == RecoveryPage.RECOVER) folderProbe.containsBackups
+        else existingCode || (code.isNotEmpty() && input.filter { it.isLetterOrDigit() }.equals(code.replace("-", ""), true)))
     AlertDialog(onDismissRequest = ::close, properties = secure, containerColor = surface,
         title = { Text(when (current) {
             RecoveryPage.HOME -> "Backup & recovery"
+            RecoveryPage.TEACH_SETUP -> "Protect your Vault off this phone"
             RecoveryPage.SETUP -> "Connect backup folder"
             RecoveryPage.RECOVER -> "Recover your vault"
             RecoveryPage.TRASH -> "Vault trash"
@@ -189,6 +226,10 @@ internal fun VaultRecoveryPanel(items: List<VaultVideoEntity>, vm: LibraryViewMo
                 when (current) {
                     RecoveryPage.HOME -> {
                         Text(status, color = accent, fontWeight = FontWeight.Bold)
+                        orphans?.takeIf { it.count > 0 }?.let {
+                            val bytes = com.vlcxplayer.app.data.media.Formatters.formatFileSize(it.encryptedBytes)
+                            Text("${it.count} encrypted files ($bytes) are not in the current Vault index. Velo kept them.", color = AccentText)
+                        }
                         Text("Choose a dedicated folder. Velo backs up existing files, trash and future imports. Deleting a local item never deletes a backup.", color = XTextSecondary)
                         Text("For phone loss, keep the folder on a separate drive or sync it off-device. Check that sync finishes. Store the code separately.", color = XTextPrimary)
                         if (enabled) {
@@ -198,6 +239,9 @@ internal fun VaultRecoveryPanel(items: List<VaultVideoEntity>, vm: LibraryViewMo
                                 java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT
                             ).format(java.util.Date(last)) else "No verification date recorded yet.", color = XTextSecondary)
                             Text("$verified of ${all.size} Vault items verified, including Trash.", color = XTextSecondary)
+                            if (health.missingVerifiedCopies > 0) {
+                                Text("${health.missingVerifiedCopies} previously verified backup files are missing from this folder. Check sync or run Back up & verify.", color = XRedDanger)
+                            }
                             if (health.available == false) {
                                 Text("Velo can’t access the selected folder. Reconnect its drive or choose the same folder again. Keep your originals.", color = XRedDanger)
                             }
@@ -205,44 +249,61 @@ internal fun VaultRecoveryPanel(items: List<VaultVideoEntity>, vm: LibraryViewMo
                             TextButton(onClick = { page = RecoveryPage.DISCONNECT }) { Text("Turn off automatic backup") }
                             Text("Your current folder stays active until the new folder verifies. Old backups still need their original code.", color = XTextSecondary)
                         }
-                        OutlinedButton(onClick = { pick(false) }, modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(onClick = { page = RecoveryPage.TEACH_SETUP }, modifier = Modifier.fillMaxWidth()) {
                             Text(if (enabled) "Change backup folder" else "Set up automatic backup")
                         }
                         OutlinedButton(onClick = { pick(true) }, modifier = Modifier.fillMaxWidth()) { Text("Recover from folder") }
                     }
+                    RecoveryPage.TEACH_SETUP -> {
+                        RecoveryModelExplanation()
+                        Text("Choose a folder that syncs off-phone, such as a folder in Drive, or a separate drive you can securely keep. A phone-only folder is lost if this phone is lost.", color = XTextPrimary)
+                    }
                     RecoveryPage.SETUP, RecoveryPage.RECOVER -> {
-                        if (current == RecoveryPage.SETUP) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.fillMaxWidth().clickable {
-                                    useExistingCode = !useExistingCode
-                                    input = ""
-                                }
-                            ) {
-                                Checkbox(checked = useExistingCode, onCheckedChange = null)
-                                Text("This folder already has a recovery code", color = XTextPrimary)
+                        if (current == RecoveryPage.SETUP) RecoveryModelExplanation()
+                        if (folderProbe?.appearsLocal == true) {
+                            Text("This looks like device storage. Choose a synced folder or a separate drive if you want protection from losing this phone.", color = AccentText)
+                        }
+                        when {
+                            folderProbe == null -> Text("Checking the folder contents…", color = XTextSecondary)
+                            !folderProbe.readable -> {
+                                Text("Velo could not read this folder. Reconnect its provider or choose the folder again. No code was created.", color = XRedDanger)
+                                TextButton(onClick = { pick(current == RecoveryPage.RECOVER) }) { Text("Choose folder") }
                             }
-                            if (useExistingCode) {
-                                Text("Enter the folder’s original code. Velo checks existing encrypted copies and verifies the current Vault before switching. It does not erase or restore existing backup files.", color = XTextSecondary)
-                            } else {
-                                Text("For a new folder, save this code in a password manager. Anyone with the code and backup can open your files. Your PIN cannot replace it.", color = XTextSecondary)
-                                Text(code, color = SecondaryAccent, fontFamily = FontFamily.Monospace, fontSize = 17.sp)
-                                if (android.os.Build.VERSION.SDK_INT >= 29) TextButton(enabled = code.isNotEmpty(), onClick = {
+                            current == RecoveryPage.RECOVER && !folderProbe.containsBackups -> {
+                                Text("No .velo backups found. Choose the folder containing the backup files.", color = XTextSecondary)
+                                TextButton(onClick = { pick(true) }) { Text("Choose folder") }
+                            }
+                            existingCode -> {
+                                Text("Velo found backup files. Enter this folder’s original recovery code. The PIN will not open them.", color = XTextPrimary)
+                            }
+                            code.isEmpty() -> {
+                                Text("This folder does not have an existing backup code. Generate a new one for this folder.", color = XTextPrimary)
+                                OutlinedButton(onClick = vm::generateBackupSetupCode) { Text("Generate a new code") }
+                            }
+                            else -> {
+                                Text("New code generated for this folder. If Vault auto-locks, unlocking resumes setup with this same code.", color = XTextPrimary)
+                                if (revealCode) Text(code, color = SecondaryAccent, fontFamily = FontFamily.Monospace, fontSize = 17.sp)
+                                TextButton(onClick = { revealCode = !revealCode }) {
+                                    Text(if (revealCode) "Hide recovery code" else "Show recovery code")
+                                }
+                                if (android.os.Build.VERSION.SDK_INT >= 29) TextButton(onClick = {
                                     val clip = ClipData.newPlainText("Velo recovery code", code)
                                     clip.description.extras = PersistableBundle().apply {
                                         putBoolean("android.content.extra.IS_SENSITIVE", true)
                                     }
                                     context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(clip)
                                 }) { Text("Copy recovery code") }
-                                Text("Enter the saved code below to confirm. Keep it even if the first verification fails; you can retry this folder with that same code.", color = XTextPrimary)
+                                Text("Save this code, then re-enter it below to confirm before turning on backup.", color = XTextPrimary)
                             }
-                        } else {
-                            Text("Enter the recovery code for this folder. Files are added to the current vault. Existing items are kept. Set up automatic backup separately on a new phone.", color = XTextSecondary)
                         }
-                        OutlinedTextField(value = input, onValueChange = { input = it.take(80) },
-                            label = { Text("Recovery code") }, singleLine = true,
-                            visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
-                        if (!ready && input.count { it.isLetterOrDigit() } >= 36) Text("Check your code", color = AccentText)
+                        if (folderProbe?.readable == true &&
+                            ((current == RecoveryPage.RECOVER && folderProbe.containsBackups) ||
+                                (current == RecoveryPage.SETUP && (existingCode || code.isNotEmpty())))) {
+                            OutlinedTextField(value = input, onValueChange = { input = it.take(80) },
+                                label = { Text(if (existingCode) "Folder’s recovery code" else "Re-enter the saved code") },
+                                singleLine = true, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
+                            if (!ready && input.count { it.isLetterOrDigit() } >= 36) Text("Check your code", color = AccentText)
+                        }
                     }
                     RecoveryPage.DISCONNECT -> Text(
                         "New Vault items won’t be backed up automatically. Existing backup files stay in their folder and still need the saved recovery code.",
@@ -255,9 +316,12 @@ internal fun VaultRecoveryPanel(items: List<VaultVideoEntity>, vm: LibraryViewMo
         },
         confirmButton = {
             when (current) {
+                RecoveryPage.TEACH_SETUP -> Button(onClick = { pick(false) }) { Text("Choose backup folder") }
                 RecoveryPage.SETUP, RecoveryPage.RECOVER -> Button(enabled = ready, onClick = {
                     vm.manageBackups(selectedTree, input, current == RecoveryPage.RECOVER)
-                    close()
+                    input = ""
+                    revealCode = false
+                    if (current == RecoveryPage.RECOVER) close()
                 }) { Text(if (current == RecoveryPage.SETUP) "Enable & back up" else "Recover") }
                 RecoveryPage.DISCONNECT -> TextButton(onClick = { close(); vm.disconnectBackup() }) {
                     Text("Turn off backup", color = XRedDanger)

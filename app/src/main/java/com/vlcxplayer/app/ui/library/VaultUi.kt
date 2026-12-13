@@ -121,7 +121,8 @@ fun VaultPinPadScreen(
     titleOverride: String? = null,
     subtitleOverride: String? = null,
     onSetupPin: (String, (Boolean) -> Unit) -> Unit,
-    onUnlockPin: (String, (Boolean) -> Unit) -> Unit
+    onUnlockPin: (String, (Boolean) -> Unit) -> Unit,
+    onStartSameDeviceRecovery: (() -> Unit)? = null
 ) {
     val colors = LocalXColors.current
     var entered by remember { mutableStateOf("") }
@@ -208,7 +209,7 @@ fun VaultPinPadScreen(
         Spacer(Modifier.height(6.dp))
         Text(subtext, color = XTextSecondary, fontSize = 12.sp, textAlign = TextAlign.Center)
         TextButton(enabled = !busy, onClick = { recoveryHelp = true }) {
-            Text(if (isSetupMode) "Restoring on a new phone?" else "Forgot PIN or restoring from a backup?", color = AccentText)
+            Text("New phone / forgot PIN?", color = AccentText)
         }
         Spacer(Modifier.height(8.dp))
 
@@ -277,12 +278,12 @@ fun VaultPinPadScreen(
         }
         Spacer(Modifier.height(72.dp))
     }
-    if (recoveryHelp) RecoveryHelpDialog(isSetupMode) { recoveryHelp = false }
+    if (recoveryHelp) RecoveryHelpDialog(isSetupMode, onStartSameDeviceRecovery) { recoveryHelp = false }
 
 }
 
 @Composable
-private fun RecoveryHelpDialog(setup: Boolean, onClose: () -> Unit) {
+private fun RecoveryHelpDialog(setup: Boolean, onStartSameDeviceRecovery: (() -> Unit)?, onClose: () -> Unit) {
     AlertDialog(
         onDismissRequest = onClose,
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
@@ -294,10 +295,18 @@ private fun RecoveryHelpDialog(setup: Boolean, onClose: () -> Unit) {
                     "Create a new Vault PIN here. Then open Backup & recovery → Recover from folder and select the folder containing your .velo files. Enter that folder’s recovery code."
                 else
                     "If you have the backup folder and its saved code, set up Velo on another device with a new PIN. Then choose Backup & recovery → Recover from folder. Keep this installation and its local data intact.")
+                Text("Your storage account gets you to the files; entering the saved recovery code opens them. Velo has no account and cannot reset this code.")
                 Text("Do not uninstall Velo or clear its storage to try to recover a forgotten PIN.")
             }
         },
-        confirmButton = { TextButton(onClick = onClose) { Text("Got it") } }
+        confirmButton = {
+            if (!setup && onStartSameDeviceRecovery != null) {
+                TextButton(onClick = { onClose(); onStartSameDeviceRecovery() }) { Text("Recover on this device") }
+            } else TextButton(onClick = onClose) { Text("Got it") }
+        },
+        dismissButton = {
+            if (!setup && onStartSameDeviceRecovery != null) TextButton(onClick = onClose) { Text("Not now") }
+        }
     )
 }
 
@@ -920,9 +929,11 @@ fun VaultPinSetupDialog(
     onSetupPin: (String, (Boolean) -> Unit) -> Unit
 ) {
     val colors = LocalXColors.current
+    var busy by remember { mutableStateOf(false) }
     AlertDialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+        onDismissRequest = { if (!busy) onDismiss() },
+        properties = DialogProperties(dismissOnBackPress = !busy, dismissOnClickOutside = !busy,
+            securePolicy = SecureFlagPolicy.SecureOn),
         containerColor = colors.surface,
         title = { Text("Set Up Private Vault PIN", color = XTextPrimary, fontWeight = FontWeight.Bold) },
         text = {
@@ -932,12 +943,12 @@ fun VaultPinSetupDialog(
                     color = XTextSecondary,
                     fontSize = 13.sp
                 )
-                InlinePinSetupWidget(onSetupPin = onSetupPin)
+                InlinePinSetupWidget(busy = busy, setBusy = { busy = it }, onSetupPin = onSetupPin)
             }
         },
         confirmButton = {},
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(enabled = !busy, onClick = onDismiss) {
                 Text("Cancel", color = XTextSecondary)
             }
         }
@@ -945,13 +956,15 @@ fun VaultPinSetupDialog(
 }
 
 @Composable
-private fun InlinePinSetupWidget(onSetupPin: (String, (Boolean) -> Unit) -> Unit) {
+private fun InlinePinSetupWidget(
+    busy: Boolean,
+    setBusy: (Boolean) -> Unit,
+    onSetupPin: (String, (Boolean) -> Unit) -> Unit
+) {
     val colors = LocalXColors.current
     var pin1 by remember { mutableStateOf("") }
     var pin2 by remember { mutableStateOf("") }
     var err by remember { mutableStateOf<String?>(null) }
-    var busy by remember { mutableStateOf(false) }
-
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         androidx.compose.material3.OutlinedTextField(
             value = pin1,
@@ -992,9 +1005,9 @@ private fun InlinePinSetupWidget(onSetupPin: (String, (Boolean) -> Unit) -> Unit
                     pin1.length < 4 -> err = "Enter 4 digits"
                     pin1 != pin2 -> err = "PINs do not match"
                     else -> {
-                        busy = true
+                        setBusy(true)
                         onSetupPin(pin1) { ok ->
-                            busy = false
+                            setBusy(false)
                             if (!ok) err = "Failed to save PIN"
                         }
                     }
@@ -1023,7 +1036,8 @@ private fun ChangePinDialog(
 
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },
-        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+        properties = DialogProperties(dismissOnBackPress = !busy, dismissOnClickOutside = !busy,
+            securePolicy = SecureFlagPolicy.SecureOn),
         containerColor = colors.surface,
         title = { Text("Change Vault PIN", color = XTextPrimary, fontWeight = FontWeight.Bold) },
         text = {

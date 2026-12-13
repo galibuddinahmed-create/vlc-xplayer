@@ -3,8 +3,9 @@ package com.vlcxplayer.app.data.local
 import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.PrimaryKey
+import androidx.room.Index
 
-@Entity(tableName = "playback_states")
+@Entity(tableName = "playback_states", indices = [Index(value = ["lastPlayedAt"])])
 data class PlaybackStateEntity(
     @PrimaryKey
     val uriString: String,
@@ -28,4 +29,12 @@ data class StreamHistoryEntity(
     val url: String,
     val title: String,
     val addedAt: Long = System.currentTimeMillis()
+)
+
+data class PlaybackBadge(
+    val uriString: String,
+    val positionMs: Long,
+    val durationMs: Long,
+    val completed: Boolean,
+    val hasSubtitle: Boolean
 )

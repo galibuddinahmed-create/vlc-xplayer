@@ -124,6 +124,17 @@ class VaultArchiveTest {
         assertThrows(IllegalArgumentException::class.java) { encode(item.copy(sizeBytes = 56)) }
     }
 
+    @Test fun localVerificationCanAbortBeforeConsumingAnEntireMediaFile() = media(ByteArray(512 * 1024)) { item ->
+        var reads = 0
+        org.junit.Assert.assertThrows(java.util.concurrent.CancellationException::class.java) {
+            VaultArchive.mediaDigest(item, local) {
+                if (++reads == 2) throw java.util.concurrent.CancellationException("Vault locked")
+            }
+        }
+        assertEquals(2, reads)
+        assertTrue(File(item.encryptedFilePath).isFile)
+    }
+
     @Test fun detectsSameLengthCorruptionInExistingVaultMedia() = media(ByteArray(70000)) { item ->
         val hash = VaultArchive.mediaDigest(item, local)
         val file = File(item.encryptedFilePath)

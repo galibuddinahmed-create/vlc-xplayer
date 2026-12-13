@@ -21,6 +21,13 @@ import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.material3.AlertDialog
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.LaunchedEffect
@@ -29,8 +36,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.flow.filterNotNull
 import com.vlcxplayer.app.data.local.LibraryTab
 import com.vlcxplayer.app.data.media.StreamAddress
+import com.vlcxplayer.app.data.media.VideoItem
+import com.vlcxplayer.app.data.media.Formatters
 import com.vlcxplayer.app.ui.library.LibraryOneShotEvent
 import com.vlcxplayer.app.ui.library.LibraryScreen
 import com.vlcxplayer.app.ui.library.LibraryViewModel
@@ -53,11 +65,23 @@ class MainActivity : ComponentActivity() {
         val uris: List<Uri>,
         val step: DeleteStep,
         val nextIndex: Int = 0,
-        val deleted: List<Uri> = emptyList()
+        val deleted: List<Uri> = emptyList(),
+        val names: List<String> = emptyList(),
+        val totalBytes: Long = 0L,
+        val hasUnknownSize: Boolean = false,
+        val trash: Boolean = false
     )
     private data class LegacyDeleteAttempt(val removed: Boolean = false, val consent: IntentSender? = null)
     private val pendingDelete = mutableStateOf<DeleteBatch?>(null)
     private var openingVaultPlayer: Boolean = false
+
+    private var recoveredVaultSummary: Pair<Int, Int>? = null
+
+    private fun reloadRecoveredVault(restored: Int, unreadable: Int) {
+        recoveredVaultSummary = restored to unreadable
+        viewModelStore.clear()
+        recreate()
+    }
 
     internal fun pickingVaultFolder() {
         openingVaultPlayer = true
@@ -131,12 +155,12 @@ class MainActivity : ComponentActivity() {
                     DeleteStep.ANDROID_11_CONSENT -> {
                         // createDeleteRequest performs the requested operation before returning RESULT_OK.
                         if (result.resultCode == Activity.RESULT_OK) finishDelete(batch.copy(deleted = batch.uris))
-                        else finishDelete(batch, "Deletion canceled")
+                        else finishDelete(batch, if (batch.trash) "Move to trash canceled" else "Deletion canceled")
                     }
                     DeleteStep.LEGACY_CONSENT -> {
                         // Android 10 only grants access. Retry this exact URI once; a consent result is not a deletion.
                         if (result.resultCode == Activity.RESULT_OK) continueLegacyDelete(batch, retryApprovedUri = true)
-                        else finishDelete(batch, "Deletion canceled")
+                        else finishDelete(batch, if (batch.trash) "Move to trash canceled" else "Deletion canceled")
                     }
                     else -> Unit
                 }
@@ -164,11 +188,26 @@ class MainActivity : ComponentActivity() {
         )
         checkAndRefreshPermission()
         if (savedInstanceState == null) handleIncomingShareIntent(initialIntent)
+        val recoveredCount = savedInstanceState?.getInt("velo.recoveredCount") ?: 0
+        if (recoveredCount > 0) {
+            viewModel.openRecoveredVault(recoveredCount, savedInstanceState?.getInt("velo.recoveredUnreadable") ?: 0)
+        }
+
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                val app = application as XPlayerApplication
+                app.vaultRecoveryReceipt.filterNotNull().collect { result ->
+                    if (app.consumeVaultRecoveryReceipt(result)) {
+                        reloadRecoveredVault(result.restored, result.unreadable)
+                    }
+                }
+            }
+        }
 
         lifecycleScope.launch {
             viewModel.events.collect { event ->
                 when (event) {
-                    is LibraryOneShotEvent.RequestOsDelete -> requestPublicDelete(event.uris)
+                    is LibraryOneShotEvent.RequestOsDelete -> requestPublicDelete(event.videos)
                     is LibraryOneShotEvent.ShareVideos -> shareVideoUris(event.uris)
                     is LibraryOneShotEvent.PlayVaultVideo -> {
                         openingVaultPlayer = true
@@ -198,7 +237,7 @@ class MainActivity : ComponentActivity() {
             }
 
             // Protect Vault screen against screenshots & Recent Apps thumbnails
-            val shouldBeSecure = state.activeTab == LibraryTab.VAULT && state.isVaultUnlocked
+            val shouldBeSecure = state.activeTab == LibraryTab.VAULT
             LaunchedEffect(shouldBeSecure) {
                 if (shouldBeSecure) {
                     window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -296,9 +335,26 @@ class MainActivity : ComponentActivity() {
                 if (batch?.step == DeleteStep.CONFIRM) {
                     AlertDialog(
                         onDismissRequest = { if (pendingDelete.value == batch) pendingDelete.value = null },
-                        title = { Text(if (batch.uris.size == 1) "Delete this video?" else "Delete ${batch.uris.size} videos?") },
-                        text = { Text("This deletes the selected files from your device. It does not delete a Vault copy.") },
-                        confirmButton = { TextButton(onClick = { confirmLegacyDelete(batch) }) { Text("Delete") } },
+                        title = {
+                            val action = if (batch.trash) "Move to Android trash" else "Permanently delete"
+                            Text("$action · ${batch.uris.size} video(s)?")
+                        },
+                        text = {
+                            Column {
+                                val known = Formatters.formatFileSize(batch.totalBytes)
+                                Text(if (batch.hasUnknownSize) "$known known; some sizes unavailable" else "$known total")
+                                Text(if (batch.trash) "These files can be recovered from your phone’s trash while Android retains them."
+                                    else "This permanently deletes these videos. A Vault copy, if any, is untouched.")
+                                LazyColumn(Modifier.heightIn(max = 222.dp)) {
+                                    items(batch.names) { name -> Text("• $name", maxLines = 2, overflow = TextOverflow.Ellipsis) }
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(onClick = { confirmPublicRemoval(batch) }) {
+                                Text(if (batch.trash) "Continue to Android trash" else "Delete permanently")
+                            }
+                        },
                         dismissButton = { TextButton(onClick = {
                             if (pendingDelete.value == batch) pendingDelete.value = null
                         }) { Text("Cancel") } }
@@ -361,12 +417,20 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
+        recoveredVaultSummary?.let { (restored, unreadable) ->
+            outState.putInt("velo.recoveredCount", restored)
+            outState.putInt("velo.recoveredUnreadable", unreadable)
+        }
         pendingDelete.value?.let { batch ->
             outState.putBundle("public_delete", Bundle().apply {
                 putStringArrayList("uris", ArrayList(batch.uris.map(Uri::toString)))
                 putString("step", batch.step.name)
                 putInt("next", batch.nextIndex)
                 putStringArrayList("deleted", ArrayList(batch.deleted.map(Uri::toString)))
+                putStringArrayList("names", ArrayList(batch.names))
+                putLong("totalBytes", batch.totalBytes)
+                putBoolean("unknownSize", batch.hasUnknownSize)
+                putBoolean("trash", batch.trash)
             })
         }
         super.onSaveInstanceState(outState)
@@ -378,10 +442,13 @@ class MainActivity : ComponentActivity() {
         val step = DeleteStep.entries.firstOrNull { it.name == name } ?: return null
         val uris = saved.getStringArrayList("uris")?.map(Uri::parse).orEmpty()
         val next = saved.getInt("next")
-        if (uris.isEmpty() || uris.size > 1000 || next !in 0..uris.size || uris.any { !isPublicMediaItem(it) }) return null
+        if (uris.isEmpty() || uris.size > 250 || next !in 0..uris.size || uris.any { !isPublicMediaItem(it) }) return null
         if (step == DeleteStep.LEGACY_CONSENT && next == uris.size) return null
         val deleted = saved.getStringArrayList("deleted")?.map(Uri::parse).orEmpty().filter { it in uris }
-        return DeleteBatch(uris, step, next, deleted)
+        val names = saved.getStringArrayList("names").orEmpty().take(uris.size).map { it.take(160) }
+        val trash = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && saved.getBoolean("trash")
+        return DeleteBatch(uris, step, next, deleted, names, saved.getLong("totalBytes").coerceAtLeast(0L),
+            saved.getBoolean("unknownSize"), trash)
     }
 
     private fun isPublicMediaItem(uri: Uri): Boolean =
@@ -389,32 +456,50 @@ class MainActivity : ComponentActivity() {
             uri.pathSegments.size == 4 && uri.pathSegments[1] == "video" && uri.pathSegments[2] == "media" &&
             uri.lastPathSegment?.toLongOrNull()?.let { it >= 0 } == true
 
-    // This route is only for explicit public-library deletes. Vault imports always keep their originals.
-    private fun requestPublicDelete(input: List<Uri>) {
-        val uris = input.distinct()
-        if (uris.isEmpty()) return
+    // Only explicitly selected public-library files can enter this route. Import never auto-removes a source.
+    private fun requestPublicDelete(input: List<VideoItem>) {
+        val videos = input.distinctBy { it.uri }
+        if (videos.isEmpty()) return
         if (pendingDelete.value != null) {
-            viewModel.showBanner("Finish the current deletion first")
+            viewModel.showBanner("Finish the current file removal first")
             return
         }
-        if (uris.any { !isPublicMediaItem(it) } || uris.size > 1000) {
-            viewModel.showBanner("Choose up to 1,000 videos from your device library to delete")
+        val uris = videos.map { it.uri }
+        if (uris.any { !isPublicMediaItem(it) } || uris.size > 250) {
+            viewModel.showBanner("Choose up to 250 videos from your device library")
             return
         }
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            // Deleting an app-owned item might not generate an Android prompt on older versions.
-            pendingDelete.value = DeleteBatch(uris, DeleteStep.CONFIRM)
+        val total = videos.fold(0L) { current, item ->
+            val bytes = item.sizeBytes.coerceAtLeast(0)
+            if (Long.MAX_VALUE - current < bytes) Long.MAX_VALUE else current + bytes
+        }
+        pendingDelete.value = DeleteBatch(
+            uris = uris, step = DeleteStep.CONFIRM,
+            names = videos.map { it.displayName.take(160).ifBlank { "Video" } },
+            totalBytes = total, hasUnknownSize = videos.any { it.sizeBytes <= 0L },
+            trash = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+        )
+    }
+
+    private fun confirmPublicRemoval(batch: DeleteBatch) {
+        if (pendingDelete.value != batch) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || !batch.trash) {
+            confirmLegacyDelete(batch)
             return
         }
-        val batch = DeleteBatch(uris, DeleteStep.ANDROID_11_PREPARE)
-        pendingDelete.value = batch
+        val preparing = batch.copy(step = DeleteStep.ANDROID_11_PREPARE)
+        pendingDelete.value = preparing
         lifecycleScope.launch {
             val sender = withContext(Dispatchers.IO) {
-                runCatching { MediaStore.createDeleteRequest(contentResolver, uris).intentSender }.getOrNull()
+                try {
+                    MediaStore.createTrashRequest(contentResolver, batch.uris, true).intentSender
+                } catch (_: RuntimeException) {
+                    null
+                }
             }
-            if (pendingDelete.value != batch) return@launch
-            if (sender == null) finishDelete(batch, "Unable to request deletion")
-            else launchDeleteConsent(batch.copy(step = DeleteStep.ANDROID_11_CONSENT), sender)
+            if (pendingDelete.value != preparing) return@launch
+            if (sender == null) finishDelete(preparing, "Unable to request Android trash; no files changed")
+            else launchDeleteConsent(preparing.copy(step = DeleteStep.ANDROID_11_CONSENT), sender)
         }
     }
 
@@ -476,11 +561,14 @@ class MainActivity : ComponentActivity() {
 
     private fun finishDelete(batch: DeleteBatch, detail: String? = null) {
         pendingDelete.value = null
-        viewModel.onOsDeleteCompleted(batch.deleted)
+        viewModel.onOsDeleteCompleted(batch.deleted, movedToTrash = batch.trash)
         val deleted = batch.deleted.size
         val unconfirmed = batch.uris.size - deleted
         val base = when {
             deleted == 0 && detail != null -> detail
+            batch.trash && deleted == 0 -> "No videos were confirmed moved to Android trash"
+            batch.trash && unconfirmed == 0 -> "Moved $deleted video(s) to Android trash"
+            batch.trash -> "Moved $deleted of ${batch.uris.size} videos to Android trash"
             deleted == 0 -> "No videos could be confirmed deleted"
             deleted == 1 && unconfirmed == 0 -> "Deleted 1 video"
             unconfirmed == 0 -> "Deleted $deleted videos"

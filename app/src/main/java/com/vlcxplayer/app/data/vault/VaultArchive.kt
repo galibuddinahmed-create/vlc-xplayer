@@ -161,13 +161,19 @@ internal object VaultArchive {
         return item
     }
 
-    fun mediaDigest(item: VaultVideoEntity, local: ByteArray): ByteArray {
+    fun mediaDigest(item: VaultVideoEntity, local: ByteArray, checkActive: () -> Unit = {}): ByteArray {
         val file = File(item.encryptedFilePath)
         require(item.sizeBytes > 0 && file.length() - VaultCrypto.HEADER_SIZE == item.sizeBytes)
         val hash = MessageDigest.getInstance("SHA-256")
         val sink = object : OutputStream() {
-            override fun write(b: Int) = hash.update(b.toByte())
-            override fun write(b: ByteArray, off: Int, len: Int) = hash.update(b, off, len)
+            override fun write(b: Int) {
+                checkActive()
+                hash.update(b.toByte())
+            }
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                checkActive()
+                hash.update(b, off, len)
+            }
         }
         VaultCrypto.streamDecryptedRange(file, local, 0, item.sizeBytes, sink)
         return hash.digest()

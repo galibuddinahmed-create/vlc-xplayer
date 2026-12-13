@@ -22,12 +22,15 @@ import com.vlcxplayer.app.data.local.VaultVideoEntity
 import com.vlcxplayer.app.data.media.VideoItem
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -57,27 +60,63 @@ data class VaultGalleryRestoreOutcome(
     val failures: Map<String, VaultGalleryRestoreFailure>
 )
 
-class VaultRepository(
+class VaultRepository internal constructor(
     private val context: Context,
     private val vaultDao: VaultDao,
-    private val prefs: UserPreferences
+    private val prefs: UserPreferences,
+    private val profile: VaultProfile? = null,
+    private val available: () -> Boolean = { true },
+    private val onKeyUnavailable: () -> Unit = {}
 ) {
     private val vaultFileOperations = Mutex()
-    internal val backups = VaultBackups(context, vaultDao) {
+    internal val backups = VaultBackups(context, vaultDao, profile, readConfig = available()) {
         prefs.settings.first().localSubtitleFolderUri.takeIf(String::isNotBlank)?.let(Uri::parse)
     }
 
+    private var backupJob: Job? = null
+
     suspend fun manageBackups(folder: Uri?, code: String?, recover: Boolean, trashedIds: Set<String> = emptySet()) {
-        val local = synchronized(this) { unlockedMasterKey?.copyOf() } ?: return
+        withUnlockedBackupJob { key ->
+            vaultFileOperations.withLock { backups.run(key, folder, code, recover, trashedIds) }
+        }
+    }
+
+    suspend fun disconnectBackups() = withUnlockedBackupJob { backups.disconnect() }
+
+    private suspend fun withUnlockedBackupJob(operation: suspend (ByteArray) -> Unit) {
+        val job = checkNotNull(currentCoroutineContext()[Job])
+        val local = synchronized(this) {
+            if (backupJob != null) return
+            val key = unlockedMasterKey ?: return
+            backupJob = job
+            key.copyOf()
+        }
         try {
-            vaultFileOperations.withLock { backups.run(local, folder, code, recover, trashedIds) }
+            operation(local)
         } finally {
             local.fill(0)
+            synchronized(this) { if (backupJob === job) backupJob = null }
+        }
+    }
+
+    internal suspend fun auditUnreferencedVaultMedia(): VaultOrphanInventory? = withContext(Dispatchers.IO) {
+        val session = unlockedMasterKey ?: return@withContext null
+        vaultFileOperations.withLock {
+            if (unlockedMasterKey !== session) return@withLock null
+            val job = coroutineContext
+            try {
+                val referenced = vaultDao.observeAll().first().mapTo(hashSetOf()) { File(it.encryptedFilePath).canonicalPath }
+                auditUnreferencedVaultMedia(vaultDir, referenced) {
+                    job.ensureActive()
+                    if (unlockedMasterKey !== session) throw CancellationException("Vault locked")
+                }.takeIf { unlockedMasterKey === session }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { null }
         }
     }
 
     private val vaultDir: File
-        get() = File(context.filesDir, "vault").apply { if (!exists()) mkdirs() }
+        get() = (profile?.media ?: File(context.filesDir, "vault")).apply { if (!exists()) mkdirs() }
 
     @Volatile
     private var unlockedMasterKey: ByteArray? = null
@@ -88,11 +127,19 @@ class VaultRepository(
     val unlockState = unlocked.asStateFlow()
     @Volatile private var lockGeneration = 0L
 
-    fun isUnlocked(): Boolean = unlockedMasterKey != null
+    fun isUnlocked(): Boolean = available() && unlockedMasterKey != null
+    internal val pinState = prefs.settings.map { it.isVaultPinConfigured }
+    internal suspend fun hasConfiguredPin(): Boolean = available() && pinState.first()
+
+    private fun wrapVaultKey(key: ByteArray): String =
+        profile?.let { VaultCrypto.wrapMasterKeyWithKeystore(key, it.keyAlias) } ?: VaultCrypto.wrapMasterKeyWithKeystore(key)
+
+    private fun unwrapVaultKey(wrapped: String): ByteArray =
+        profile?.let { VaultCrypto.unwrapMasterKeyWithKeystore(wrapped, it.keyAlias) } ?: VaultCrypto.unwrapMasterKeyWithKeystore(wrapped)
 
     @Synchronized
     private fun finishUnlock(generation: Long, key: ByteArray): Boolean {
-        if (generation != lockGeneration) {
+        if (!available() || generation != lockGeneration) {
             key.fill(0)
             return false
         }
@@ -102,7 +149,7 @@ class VaultRepository(
     }
 
     suspend fun setupNewPin(pin: String): Boolean = withContext(Dispatchers.Default) {
-        if (!validPin(pin)) return@withContext false
+        if (!available() || !validPin(pin)) return@withContext false
         runCatching {
             val generation = lockGeneration
             val salt = VaultCrypto.generateSaltBase64()
@@ -112,16 +159,17 @@ class VaultRepository(
             check(currentSettings.vaultWrappedMasterKey.isBlank() &&
                 currentSettings.vaultPinSalt.isBlank() && currentSettings.vaultPinHash.isBlank())
             val masterKey = VaultCrypto.generateRandomAes256Key()
-            val wrapped = VaultCrypto.wrapMasterKeyWithKeystore(masterKey)
+            val wrapped = wrapVaultKey(masterKey)
             prefs.setVaultCredentials(salt, hash, wrapped)
             finishUnlock(generation, masterKey)
         }.getOrDefault(false)
     }
 
-    private val attempts = context.getSharedPreferences("vault_attempts", Context.MODE_PRIVATE)
+    private val attempts = context.getSharedPreferences(profile?.attemptsName ?: "vault_attempts", Context.MODE_PRIVATE)
     private val pinMutex = kotlinx.coroutines.sync.Mutex()
 
     suspend fun verifyAndUnlock(pin: String): Boolean = pinMutex.withLock {
+        if (!available()) return@withLock false
         val now = System.currentTimeMillis()
         if (attempts.getLong("until", 0) - now in 1L..60000L) return@withLock false
         val ok = verifyPinAndOpen(pin)
@@ -140,8 +188,11 @@ class VaultRepository(
         val valid = VaultCrypto.verifyPin(pin, settings.vaultPinSalt, settings.vaultPinHash)
         if (!valid) return@withContext false
         val key = runCatching {
-            VaultCrypto.unwrapMasterKeyWithKeystore(settings.vaultWrappedMasterKey)
-        }.getOrNull() ?: return@withContext false
+            unwrapVaultKey(settings.vaultWrappedMasterKey)
+        }.getOrNull() ?: run {
+            onKeyUnavailable()
+            return@withContext false
+        }
         finishUnlock(generation, key)
     }
 
@@ -167,6 +218,7 @@ class VaultRepository(
     @Synchronized
     fun lock() {
         lockGeneration++
+        backupJob?.cancel()
         val old = unlockedMasterKey
         unlockedMasterKey = null
         unlocked.value = false

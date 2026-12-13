@@ -6,6 +6,7 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.vlcxplayer.app.data.local.AppSettings
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -25,7 +26,7 @@ import java.io.IOException
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
-import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 class OnlineSubtitleRepository(private val context: Context) {
 
@@ -41,6 +42,11 @@ class OnlineSubtitleRepository(private val context: Context) {
         .readTimeout(20, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
+
+    private data class ProviderSearch(
+        val candidates: List<OnlineSubtitleCandidate> = emptyList(),
+        val failure: SubtitleProviderFailure? = null
+    )
 
     private val userAgent = "VeloPlayer/2.0 (Android)"
 
@@ -87,7 +93,7 @@ class OnlineSubtitleRepository(private val context: Context) {
 
         val hashInfo = if (videoUri != null) OpenSubtitlesHasher.compute(context, videoUri) else null
 
-        val allResults = coroutineScope {
+        val (allResults, providerFailure) = coroutineScope {
             val osV3Deferred = async {
                 selectedTitle?.let {
                     fetchFromOpenSubtitlesV3(it, parsed, hashInfo, languageIso3)
@@ -107,7 +113,7 @@ class OnlineSubtitleRepository(private val context: Context) {
                         hashInfo = hashInfo,
                         languageIso3 = languageIso3
                     )
-                } else emptyList()
+                } else ProviderSearch()
             }
             val subDlDeferred = async {
                 if (settings.subDlApiKey.isNotBlank()) {
@@ -120,7 +126,8 @@ class OnlineSubtitleRepository(private val context: Context) {
                 } else emptyList()
             }
 
-            osV3Deferred.await() + yifyDeferred.await() + osRestDeferred.await() + subDlDeferred.await()
+            val rest = osRestDeferred.await()
+            (osV3Deferred.await() + yifyDeferred.await() + rest.candidates + subDlDeferred.await()) to rest.failure
         }
 
         val archiveVideoName = if (parsed.isSeries && effectiveSeason != null && effectiveEpisode != null &&
@@ -136,6 +143,7 @@ class OnlineSubtitleRepository(private val context: Context) {
 
         val errorMsg = when {
             scored.isNotEmpty() -> null
+            providerFailure != null && providerFailure != SubtitleProviderFailure.EMPTY -> providerFailure.userMessage
             selectedTitle == null -> "No movie/show matched \"$effectiveQuery\". Try shortening the title or adjusting Season/Episode."
             else -> "No subtitles found for \"${selectedTitle.title}\" in ${languageIso3.uppercase()}. Try switching language or checking your connection."
         }
@@ -150,48 +158,87 @@ class OnlineSubtitleRepository(private val context: Context) {
         )
     }
 
-    /**
-     * Opt-in automatic matching shares only a local media fingerprint and requested language.
-     * Do not call for a Vault session, or when the player already has a selected/local/embedded track.
-     */
+    /** No automatic requests are made for a Vault session, stream, or ambiguous episode. */
     suspend fun findAutomaticSubtitle(
         videoUri: Uri,
         preferredLanguage: String,
-        settings: AppSettings
+        settings: AppSettings,
+        videoFilename: String? = null
     ): OnlineSubtitleCandidate? {
         if (!settings.autoFetchOnlineSubtitles || videoUri.scheme?.lowercase() !in setOf("content", "file")) return null
-        val key = settings.openSubtitlesApiKey.trim().takeIf { it.isNotEmpty() && it.all { char -> char in '!'..'~' } } ?: return null
         val language = OnlineSubtitleSupport.languageKey(preferredLanguage)
         if (language.isBlank() || language == "all") return null
-        val hash = OpenSubtitlesHasher.compute(context, videoUri)?.openSubtitlesHash ?: return null
+        val hash = OpenSubtitlesHasher.compute(context, videoUri)?.openSubtitlesHash
         currentCoroutineContext().ensureActive()
-        val request = Request.Builder()
-            .url("https://api.opensubtitles.com/api/v1/subtitles?moviehash=$hash&languages=${URLEncoder.encode(language, "UTF-8")}")
-            .header("Api-Key", key)
-            .header("User-Agent", userAgent)
-            .header("Accept", "application/json")
-            .build()
-        return suspendCancellableCoroutine { result ->
-            val call = client.newCall(request)
-            call.timeout().timeout(9, TimeUnit.SECONDS)
-            result.invokeOnCancellation { call.cancel() }
-            call.enqueue(object : Callback {
-                override fun onFailure(call: Call, e: IOException) { result.resume(null) }
-                override fun onResponse(call: Call, response: Response) {
-                    val selected = response.use {
-                        if (!it.isSuccessful) return@use null
-                        runCatching {
-                            val root = JsonParser.parseString(readProviderText(it.body)).asJsonObject
-                            // A partial catalogue cannot establish that the most specific match is unique.
-                            if (root.safeInt("total_pages") != 1) return@runCatching null
-                            val list = readOpenSubtitlesCandidates(root, "Subtitle", "")
-                            OnlineSubtitleSupport.chooseAutomaticCandidate(list, preferredLanguage)
-                        }.getOrNull()
-                    }
-                    result.resume(selected)
-                }
-            })
+        val cacheKey = hash?.let { SubtitleAssetStore.automaticMatchKey(it, language) }
+        if (cacheKey != null) {
+            val reused = withContext(Dispatchers.IO) {
+                val file = SubtitleAssetStore(context.filesDir).reuseAutomatic(cacheKey) ?: return@withContext null
+                cancellationAware {
+                    val bytes = file.inputStream().use { SrtParser.readSubtitle(it) }
+                    file.takeIf { OnlineSubtitleSupport.normalizeDownload(bytes, language) != null }
+                }.getOrNull()
+            }
+            if (reused != null) return OnlineSubtitleCandidate(
+                id = cacheKey, provider = "Saved online subtitle", fileName = "Saved subtitle.${reused.extension}",
+                releaseName = "", language = language, downloadUrl = "", automaticCacheKey = cacheKey
+            )
         }
+        val key = settings.openSubtitlesApiKey.trim().takeIf { it.isNotEmpty() && it.all { char -> char in '!'..'~' } } ?: return null
+        suspend fun lookup(selector: String): OnlineSubtitleCandidate? {
+            val request = Request.Builder()
+                .url("https://api.opensubtitles.com/api/v1/subtitles?$selector&languages=${URLEncoder.encode(language, "UTF-8")}")
+                .header("Api-Key", key)
+                .header("User-Agent", userAgent)
+                .header("Accept", "application/json")
+                .build()
+            val call = client.newCall(request).apply { timeout().timeout(4, TimeUnit.SECONDS) }
+            return call.awaitParsed { response ->
+                if (!response.isSuccessful) throw SubtitleProviderException(SubtitleProviderFailure.fromHttp(response.code))
+                val root = JsonParser.parseString(readProviderText(response.body)).asJsonObject
+                if (root.safeInt("total_pages") != 1) return@awaitParsed null
+                val candidates = readOpenSubtitlesCandidates(root, "Subtitle", "")
+                OnlineSubtitleSupport.chooseAutomaticCandidate(
+                    if (selector.startsWith("moviehash=")) candidates.filter { it.isHashMatch } else candidates,
+                    preferredLanguage, videoFilename
+                )
+            }
+        }
+        val exact = hash?.let { lookup("moviehash=$it") }
+        if (exact != null) return exact.copy(automaticCacheKey = cacheKey)
+        if (!settings.autoFetchTitleFallback || videoFilename.isNullOrBlank()) return null
+        val target = MediaFilenameParser.parse(videoFilename)
+        if (target.cleanTitle.isBlank() ||
+            OnlineSubtitleSupport.needsEpisodeNumbers(target.isSeries, target.season, target.episode)) return null
+        val query = buildList {
+            add("query=${URLEncoder.encode(target.cleanTitle, "UTF-8")}")
+            target.year?.let { add("year=$it") }
+            if (target.isSeries) {
+                add("type=episode")
+                add("season_number=${target.season}")
+                add("episode_number=${target.episode}")
+            } else add("type=movie")
+        }.joinToString("&")
+        return lookup(query)?.copy(automaticCacheKey = cacheKey)
+    }
+
+    private suspend fun <T> Call.awaitParsed(parse: (Response) -> T): T = suspendCancellableCoroutine { result ->
+        result.invokeOnCancellation { cancel() }
+        enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                result.resumeWithException(SubtitleProviderException(SubtitleProviderFailure.NETWORK))
+            }
+            override fun onResponse(call: Call, response: Response) {
+                val parsed = response.use {
+                    try { Result.success(parse(it)) }
+                    catch (cancelled: CancellationException) { Result.failure(cancelled) }
+                    catch (typed: SubtitleProviderException) { Result.failure(typed) }
+                    catch (_: IOException) { Result.failure(SubtitleProviderException(SubtitleProviderFailure.NETWORK)) }
+                    catch (_: Exception) { Result.failure(SubtitleProviderException(SubtitleProviderFailure.SERVICE)) }
+                }
+                result.resumeWith(parsed)
+            }
+        })
     }
 
     suspend fun downloadSubtitle(
@@ -200,7 +247,12 @@ class OnlineSubtitleRepository(private val context: Context) {
         settings: AppSettings,
         persistent: Boolean = true
     ): Result<File> = withContext(Dispatchers.IO) {
-        runCatching {
+        cancellationAware {
+            val store = SubtitleAssetStore(context.filesDir)
+            if (candidate.downloadUrl.isEmpty() && candidate.automaticCacheKey != null) {
+                return@cancellationAware store.reuseAutomatic(candidate.automaticCacheKey)
+                    ?: throw SubtitleProviderException(SubtitleProviderFailure.EMPTY)
+            }
             val finalUrl = if (candidate.provider == "OpenSubtitles API" && candidate.openSubtitlesFileId != null) {
                 resolveOpenSubtitlesDownloadLink(settings.openSubtitlesApiKey, candidate.openSubtitlesFileId)
             } else {
@@ -212,16 +264,10 @@ class OnlineSubtitleRepository(private val context: Context) {
                 .header("User-Agent", userAgent)
                 .build()
 
-            val bytes = client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    error(when (response.code) {
-                        403 -> "The subtitle provider denied this download. Try another result."
-                        404, 410 -> "This subtitle is no longer available. Try another result."
-                        429 -> "The subtitle provider is limiting downloads. Wait a bit or use another provider."
-                        else -> "The subtitle provider could not complete the download. Try another result."
-                    })
-                }
-                response.body?.byteStream()?.use { SubtitlePack.readDownload(it) } ?: error("Empty subtitle response")
+            val bytes = client.newCall(request).awaitParsed { response ->
+                if (!response.isSuccessful) throw SubtitleProviderException(SubtitleProviderFailure.fromHttp(response.code))
+                response.body?.byteStream()?.use { SubtitlePack.readDownload(it) }
+                    ?: throw SubtitleProviderException(SubtitleProviderFailure.EMPTY)
             }
 
             val rawBytes = SubtitlePack.extract(bytes, candidate.archiveVideoName ?: videoTitle, candidate.language, context.cacheDir) {
@@ -230,14 +276,14 @@ class OnlineSubtitleRepository(private val context: Context) {
             val (utf8Text, ext) = OnlineSubtitleSupport.normalizeDownload(rawBytes, candidate.language)
                 ?: error("The download did not contain a supported text subtitle.")
             currentCoroutineContext().ensureActive()
-            SubtitleAssetStore(context.filesDir).saveDownload(utf8Text, ext, persistent)
+            store.saveDownload(utf8Text, ext, persistent || candidate.automaticCacheKey == null, candidate.automaticCacheKey)
         }
     }
 
     private fun resolveImdbTitles(query: String, yearHint: Int?, preferSeries: Boolean): List<TitleMatch> {
         val matches = mutableListOf<TitleMatch>()
 
-        runCatching {
+        cancellationAware {
             val encoded = URLEncoder.encode(query.lowercase(), "UTF-8").replace("+", "%20")
             val url = "https://v3.sg.media-imdb.com/suggestion/x/$encoded.json"
             val req = Request.Builder().url(url).header("User-Agent", userAgent).build()
@@ -263,7 +309,7 @@ class OnlineSubtitleRepository(private val context: Context) {
         }
 
         if (matches.isEmpty()) {
-            runCatching {
+            cancellationAware {
                 val type = if (preferSeries) "series" else "movie"
                 val encoded = URLEncoder.encode(query, "UTF-8").replace("+", "%20")
                 val url = "https://v3-cinemeta.strem.io/catalog/$type/top/search=$encoded.json"
@@ -303,7 +349,7 @@ class OnlineSubtitleRepository(private val context: Context) {
         languageIso3: String
     ): List<OnlineSubtitleCandidate> {
         val list = mutableListOf<OnlineSubtitleCandidate>()
-        runCatching {
+        cancellationAware {
             val type = if (parsed.isSeries) "series" else "movie"
             val idPart = if (parsed.isSeries) OnlineSubtitleSupport.stremioId(title.imdbId, parsed.season, parsed.episode)
                 else title.imdbId
@@ -373,7 +419,7 @@ class OnlineSubtitleRepository(private val context: Context) {
         val domains = listOf("https://yifysubtitles.ch", "https://yts-subs.com")
 
         for (base in domains) {
-            val found = runCatching {
+            val found = cancellationAware {
                 val req = Request.Builder()
                     .url("$base/movie-imdb/$imdbId")
                     .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
@@ -410,15 +456,16 @@ class OnlineSubtitleRepository(private val context: Context) {
         return list
     }
 
-    private fun fetchFromOpenSubtitlesRestApi(
+    private suspend fun fetchFromOpenSubtitlesRestApi(
         apiKey: String,
         title: TitleMatch?,
         parsed: ParsedMediaQuery,
         hashInfo: VideoHashInfo?,
         languageIso3: String
-    ): List<OnlineSubtitleCandidate> {
+    ): ProviderSearch {
         val list = mutableListOf<OnlineSubtitleCandidate>()
-        runCatching {
+        var issue: SubtitleProviderFailure? = null
+        cancellationAware {
             val iso2 = iso3ToIso2(languageIso3)
             val params = buildList {
                 if (hashInfo != null) add("moviehash=${hashInfo.openSubtitlesHash}")
@@ -447,18 +494,22 @@ class OnlineSubtitleRepository(private val context: Context) {
 
                 val call = client.newCall(req)
                 call.timeout().timeout(minOf(4_000L, remaining), TimeUnit.MILLISECONDS)
-                val totalPages = runCatching { call.execute().use { resp ->
-                    if (resp.code == 429 || resp.code == 401 || resp.code == 403) return@runCatching -1
-                    if (!resp.isSuccessful) return@use 0
-                    val root = JsonParser.parseString(readProviderText(resp.body)).asJsonObject
-                    list += readOpenSubtitlesCandidates(root, parsed.cleanTitle, languageIso3)
-                    root.safeInt("total_pages") ?: page
-                } }.getOrDefault(0)
-                if (totalPages < 0) break
-                pageLimits[order] = totalPages
+                try {
+                    val (totalPages, candidates) = call.awaitParsed { resp ->
+                        if (!resp.isSuccessful) throw SubtitleProviderException(SubtitleProviderFailure.fromHttp(resp.code))
+                        val root = JsonParser.parseString(readProviderText(resp.body)).asJsonObject
+                        (root.safeInt("total_pages") ?: page) to readOpenSubtitlesCandidates(root, parsed.cleanTitle, languageIso3)
+                    }
+                    list += candidates
+                    pageLimits[order] = totalPages
+                } catch (failure: SubtitleProviderException) {
+                    issue = failure.failure
+                    if (issue == SubtitleProviderFailure.AUTHENTICATION || issue == SubtitleProviderFailure.QUOTA) break
+                    pageLimits[order] = 0
+                }
             }
         }
-        return list
+        return ProviderSearch(list, issue ?: SubtitleProviderFailure.EMPTY.takeIf { list.isEmpty() })
     }
 
     private fun readOpenSubtitlesCandidates(root: JsonObject, fallbackTitle: String, fallbackLanguage: String): List<OnlineSubtitleCandidate> {
@@ -496,7 +547,7 @@ class OnlineSubtitleRepository(private val context: Context) {
         }
     }
 
-    private fun resolveOpenSubtitlesDownloadLink(apiKey: String, fileId: Long): String {
+    private suspend fun resolveOpenSubtitlesDownloadLink(apiKey: String, fileId: Long): String {
         val json = """{"file_id":$fileId}""".toRequestBody("application/json".toMediaType())
         val req = Request.Builder()
             .url("https://api.opensubtitles.com/api/v1/download")
@@ -505,10 +556,10 @@ class OnlineSubtitleRepository(private val context: Context) {
             .header("User-Agent", userAgent)
             .header("Accept", "application/json")
             .build()
-        return client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) error("OpenSubtitles could not provide a download. Check your key or try another provider.")
+        return client.newCall(req).awaitParsed { resp ->
+            if (!resp.isSuccessful) throw SubtitleProviderException(SubtitleProviderFailure.fromHttp(resp.code))
             val root = JsonParser.parseString(readProviderText(resp.body)).asJsonObject
-            root.safeString("link") ?: error("Missing download link in OpenSubtitles response")
+            root.safeString("link") ?: throw SubtitleProviderException(SubtitleProviderFailure.EMPTY)
         }
     }
 
@@ -519,7 +570,7 @@ class OnlineSubtitleRepository(private val context: Context) {
         languageIso3: String
     ): List<OnlineSubtitleCandidate> {
         val list = mutableListOf<OnlineSubtitleCandidate>()
-        runCatching {
+        cancellationAware {
             val iso2 = iso3ToIso2(languageIso3).uppercase()
             val params = buildList {
                 add("api_key=${URLEncoder.encode(apiKey, "UTF-8")}")
@@ -641,21 +692,26 @@ class OnlineSubtitleRepository(private val context: Context) {
     private fun readProviderText(body: okhttp3.ResponseBody?): String =
         body?.byteStream()?.use { SrtParser.readSubtitle(it, 4 * 1024 * 1024).toString(Charsets.UTF_8) }.orEmpty()
 
+    private inline fun <T> cancellationAware(block: () -> T): Result<T> =
+        try { Result.success(block()) }
+        catch (cancelled: CancellationException) { throw cancelled }
+        catch (failure: Exception) { Result.failure(failure) }
+
     // Null-safe Gson helpers (never throw on JsonNull or type mismatch)
     private fun JsonObject.safeString(key: String): String? =
         get(key)?.takeIf { it.isJsonPrimitive }?.asString
 
     private fun JsonObject.safeInt(key: String): Int? =
-        runCatching { get(key)?.takeIf { it.isJsonPrimitive }?.asInt }.getOrNull()
+        cancellationAware { get(key)?.takeIf { it.isJsonPrimitive }?.asInt }.getOrNull()
 
     private fun JsonObject.safeLong(key: String): Long? =
-        runCatching { get(key)?.takeIf { it.isJsonPrimitive }?.asLong }.getOrNull()
+        cancellationAware { get(key)?.takeIf { it.isJsonPrimitive }?.asLong }.getOrNull()
 
     private fun JsonObject.safeDouble(key: String): Double? =
-        runCatching { get(key)?.takeIf { it.isJsonPrimitive }?.asDouble }.getOrNull()
+        cancellationAware { get(key)?.takeIf { it.isJsonPrimitive }?.asDouble }.getOrNull()
 
     private fun JsonObject.safeBoolean(key: String): Boolean? =
-        runCatching { get(key)?.takeIf { it.isJsonPrimitive }?.asBoolean }.getOrNull()
+        cancellationAware { get(key)?.takeIf { it.isJsonPrimitive }?.asBoolean }.getOrNull()
 
     private fun JsonObject.safeObj(key: String): JsonObject? =
         get(key)?.takeIf { it.isJsonObject }?.asJsonObject

@@ -62,4 +62,17 @@ class VaultRepositorySafetyTest {
             folder.deleteRecursively()
         }
     }
+    @Test fun orphanInventoryCountsOnlyUnreferencedMediaWithoutRemovingFiles() {
+        val folder = java.nio.file.Files.createTempDirectory("vault_orphan_test").toFile()
+        try {
+            val known = File(folder, "known.vlt").apply { writeBytes(ByteArray(10)) }
+            val unknown = File(folder, "unreferenced.vlt").apply { writeBytes(ByteArray(28)) }
+            File(folder, "preview.tmb").writeBytes(ByteArray(37))
+            File(folder, "not-a-file.vlt").mkdir()
+            val result = auditUnreferencedVaultMedia(folder, setOf(known.canonicalPath))
+            assertEquals(VaultOrphanInventory(1, 28L), result)
+            assertTrue(known.exists())
+            assertTrue(unknown.exists())
+        } finally { folder.deleteRecursively() }
+    }
 }

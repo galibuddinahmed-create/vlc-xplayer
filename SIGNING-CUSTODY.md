@@ -7,8 +7,8 @@ certificate SHA-256 (public fingerprint) is:
 83:DF:46:47:FB:3A:46:53:AB:B4:DC:B1:4A:3B:B0:3B:93:C1:CD:74:AB:ED:A7:F6:D9:6C:99:EF:92:3F:44:9E
 ```
 
-Before retiring or resetting the build PC, archive a copy of the exact signing
-keystore in **encrypted off-device storage you control**. Verify you can open
+Before publishing the next update, archive a copy of the exact signing keystore
+in **encrypted off-device storage you control**. Verify you can open
 that archive and that the restored key has the same certificate fingerprint.
 Keep credentials private, separate from the archive. Do not upload the key to
 GitHub, attach it in chat, or rely on Android Studio regenerating it.

@@ -8,6 +8,7 @@ import com.vlcxplayer.app.data.local.VaultDao
 import com.vlcxplayer.app.data.local.VaultVideoEntity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -22,31 +23,42 @@ import java.nio.file.Files
 import java.util.UUID
 import java.security.DigestInputStream
 import java.security.MessageDigest
+import javax.crypto.AEADBadTagException
 import kotlin.coroutines.coroutineContext
+
+internal data class VaultFolderProbe(val containsBackups: Boolean, val appearsLocal: Boolean, val readable: Boolean = true)
 
 internal data class VaultBackupHealth(
     val lastVerifiedAtMs: Long = 0,
     val folderName: String? = null,
-    val available: Boolean? = null
+    val available: Boolean? = null,
+    val missingVerifiedCopies: Int = 0
 )
 
 /** Append-only document tree. Deletion in Velo never propagates to this folder. */
 internal class VaultBackups(
     context: Context,
     private val dao: VaultDao,
+    profile: VaultProfile? = null,
+    private val wrappingAlias: String? = profile?.keyAlias,
+    readConfig: Boolean = true,
     private val subtitleTree: suspend () -> Uri?
 ) {
     private val resolver = context.contentResolver
-    private val legacy = context.getSharedPreferences("vault_backup_v1", Context.MODE_PRIVATE)
-    private val dir = File(context.filesDir, "vault")
-    private val store = VaultBackupConfigStore(File(context.noBackupFilesDir, "vault-backup-v2"))
+    private val legacy = if (profile == null) context.getSharedPreferences("vault_backup_v1", Context.MODE_PRIVATE) else null
+    private val dir = profile?.media ?: File(context.filesDir, "vault")
+    private val store = VaultBackupConfigStore(profile?.backupConfig ?: File(context.noBackupFilesDir, "vault-backup-v2"))
+    private var legacyNeedsMigration = false
     private val mutex = Mutex()
     private val grantFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
     private val recoveryMarker = Regex("[0-9a-f-]{36}\\.recovery-pending")
     private val initialConfig = runCatching {
+        if (!readConfig) return@runCatching null
         store.read {
+            val legacy = legacy ?: return@read null
             val tree = legacy.getString("tree", null) ?: return@read null
             val key = checkNotNull(legacy.getString("key", null))
+            legacyNeedsMigration = true
             val copies = legacy.all.mapNotNull { (name, value) ->
                 if (name.startsWith("copy:") && value is String) name.drop(5) to value else null
             }.toMap()
@@ -60,13 +72,58 @@ internal class VaultBackups(
     )
     private val inTrash = MutableStateFlow<Set<String>>(emptySet())
     val alreadyInTrashIds = inTrash.asStateFlow()
+    private val needsBackup = MutableStateFlow(false)
+    val restoreNeedsBackup = needsBackup.asStateFlow()
     val enabled = MutableStateFlow(current != null)
     val checkedIds = MutableStateFlow(current?.verifiedIds.orEmpty())
     private val folderHealth = MutableStateFlow(VaultBackupHealth(current?.lastVerifiedAtMs ?: 0L))
     val health = folderHealth.asStateFlow()
 
+    private fun wrapBackupKey(key: ByteArray): String =
+        wrappingAlias?.let { VaultCrypto.wrapMasterKeyWithKeystore(key, it) } ?: VaultCrypto.wrapMasterKeyWithKeystore(key)
+
+    private fun unwrapBackupKey(key: String): ByteArray =
+        wrappingAlias?.let { VaultCrypto.unwrapMasterKeyWithKeystore(key, it) } ?: VaultCrypto.unwrapMasterKeyWithKeystore(key)
+
+    /** Called only with a fresh private generation, never with the old Vault DAO or files. */
+    internal suspend fun restoreIntoFreshProfile(tree: Uri, local: ByteArray, secret: ByteArray): Pair<Int, Int> =
+        mutex.withLock { restore(tree, local, secret, emptySet()) }
+
     suspend fun refreshHealth() = withContext(Dispatchers.IO) {
-        mutex.withLock { inspectHealth(current) }
+        mutex.withLock {
+            migrateLegacyIfNeeded()
+            inspectHealth(current)
+        }
+    }
+
+    fun dismissRestoreReminder() { needsBackup.value = false }
+
+    private fun migrateLegacyIfNeeded() {
+        val oldPrefs = legacy ?: return
+        if (initialConfig.isFailure || !oldPrefs.contains("tree")) return
+        try {
+            if (legacyNeedsMigration) store.commit(current)
+            legacyNeedsMigration = false
+            oldPrefs.edit().clear().commit()
+        } catch (_: Exception) {
+            // Don't erase the only known config if its durable replacement failed.
+        }
+    }
+
+    suspend fun probeFolder(folder: Uri): VaultFolderProbe = withContext(Dispatchers.IO) {
+        val appearsLocal = folder.authority in setOf(
+            "com.android.externalstorage.documents", "com.android.providers.downloads.documents",
+            "com.android.providers.media.documents", "com.google.android.documentsui"
+        )
+        try {
+            // Query the contents before displaying a new code. A metadata-only root
+            // would give a false fresh-folder result when the provider is unavailable.
+            VaultFolderProbe(listArchives(folder).any { VaultBackupDocuments.needsExistingCode(it.kind, it.sizeBytes) }, appearsLocal)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            VaultFolderProbe(containsBackups = false, appearsLocal = appearsLocal, readable = false)
+        }
     }
 
     private fun inspectHealth(config: VaultBackupConfig?) {
@@ -75,17 +132,28 @@ internal class VaultBackups(
             return
         }
         val tree = Uri.parse(config.tree)
-        val name = runCatching {
-            if ((permissions(tree) and grantFlags) != grantFlags) return@runCatching null
+        try {
+            check((permissions(tree) and grantFlags) == grantFlags)
             val entry = Docs.buildDocumentUriUsingTree(tree, Docs.getTreeDocumentId(tree))
-            resolver.query(entry, arrayOf(Docs.Document.COLUMN_DISPLAY_NAME), null, null, null)?.use { cursor ->
-                if (cursor.moveToFirst()) cursor.getString(0)?.ifBlank { "Selected folder" } ?: "Selected folder"
-                else null
+            val name = checkNotNull(resolver.query(entry, arrayOf(Docs.Document.COLUMN_DISPLAY_NAME), null, null, null))
+                .use { cursor ->
+                    check(cursor.moveToFirst())
+                    cursor.getString(0)?.ifBlank { "Selected folder" } ?: "Selected folder"
+                }
+            val documents = listArchives(tree).map { Docs.getDocumentId(it.uri) }.toHashSet()
+            val missing = config.verifiedIds.count { id ->
+                val indexed = config.copies[id]?.let(Uri::parse)
+                indexed == null || Docs.getDocumentId(indexed) !in documents
             }
-        }.getOrNull()
-        folderHealth.value = VaultBackupHealth(config.lastVerifiedAtMs, name ?: folderHealth.value.folderName, name != null)
+            folderHealth.value = VaultBackupHealth(config.lastVerifiedAtMs, name, true, missing)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            folderHealth.value = VaultBackupHealth(config.lastVerifiedAtMs, folderHealth.value.folderName, false)
+        }
     }
 
+    fun sameFolder(first: Uri, second: Uri): Boolean = sameTree(first, second)
 
     fun configuredFolderMatches(folder: Uri): Boolean =
         current?.tree?.let { sameTree(Uri.parse(it), folder) } == true
@@ -95,6 +163,8 @@ internal class VaultBackups(
         val changedFolder = current?.tree != next?.tree
         store.commit(next)
         current = next
+        legacyNeedsMigration = false
+        legacy?.takeIf { it.contains("tree") }?.let { oldPrefs -> runCatching { oldPrefs.edit().clear().commit() } }
         enabled.value = next != null
         checkedIds.value = verifiedIds
         folderHealth.value = if (next == null) VaultBackupHealth()
@@ -127,9 +197,12 @@ internal class VaultBackups(
         mutex.withLock {
             val old = current
             try {
+                coroutineContext.ensureActive()
                 commit(null)
                 inTrash.value = emptySet()
-                if (old != null) runCatching { releaseObsoleteTree(Uri.parse(old.tree), old.managedFlags) }
+                if (old != null) withContext(NonCancellable) {
+                    runCatching { releaseObsoleteTree(Uri.parse(old.tree), old.managedFlags) }
+                }
                 message.value = "Automatic backup off. Existing copies still need your saved code."
             } catch (e: CancellationException) {
                 throw e
@@ -172,7 +245,7 @@ internal class VaultBackups(
         val mime = requireNotNull(VaultMediaType.forArchive(item.displayName, item.mimeType))
         val parent = Docs.buildDocumentUriUsingTree(tree, Docs.getTreeDocumentId(tree))
         val target = checkNotNull(Docs.createDocument(resolver, parent, "application/octet-stream",
-            "Velo-" + UUID.randomUUID() + ".velo"))
+            "Velo-" + UUID.randomUUID() + ".velo-pending"))
         // A close or read-back failure can be transient even after a complete remote write.
         // Never delete candidate archives. A later authenticated scan can reuse them.
         checkNotNull(resolver.openOutputStream(target, "w")).use {
@@ -182,7 +255,17 @@ internal class VaultBackups(
             }
         }
         check(isCopy(readCopy(target, secret, checkActive = checkActive), item, expected))
-        return target
+        checkActive()
+        job.ensureActive()
+        // Some providers cannot rename. The authenticated .velo-pending file is still portable.
+        return try {
+            val parentName = queryBackupName(target)
+            if (parentName?.endsWith(".velo-pending", true) == true) {
+                Docs.renameDocument(resolver, target, parentName.removeSuffix("-pending")) ?: target
+            } else target
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) { target }
     }
 
     suspend fun onImport(
@@ -193,7 +276,7 @@ internal class VaultBackups(
         try {
             checkActive()
             val item = checkNotNull(dao.getById(id))
-            val secret = VaultCrypto.unwrapMasterKeyWithKeystore(active.wrappedKey)
+            val secret = unwrapBackupKey(active.wrappedKey)
             try {
                 val prior = active.copies[id]?.let { readCopy(Uri.parse(it), secret, checkActive = checkActive) }
                 val match = prior?.takeIf { isCopy(it, item, expected) }?.uri
@@ -214,33 +297,44 @@ internal class VaultBackups(
         }
     }
 
+    private fun queryBackupName(uri: Uri): String? =
+        resolver.query(uri, arrayOf(Docs.Document.COLUMN_DISPLAY_NAME), null, null, null)?.use {
+            if (it.moveToFirst()) it.getString(0) else null
+        }
+
     private class CandidateArchiveUnreadable(cause: Exception) : Exception(cause)
+
+    private data class CandidateScan(val copies: Map<String, List<ArchiveCopy>>, val interrupted: Int)
 
     private suspend fun scanCandidate(
         folder: Uri, secret: ByteArray, strict: Boolean = true
-    ): Map<String, List<ArchiveCopy>> {
+    ): CandidateScan {
         val files = listArchives(folder)
         val copies = mutableMapOf<String, MutableList<ArchiveCopy>>()
-        for ((index, uri) in files.withIndex()) {
+        var interrupted = 0
+        for ((index, archive) in files.withIndex()) {
             progress.value = "Checking existing backup ${index + 1} of ${files.size}"
             var metadataAuthenticated = false
             try {
-                val copy = readCopy(uri, secret, metadataVerified = { metadataAuthenticated = true })
+                val copy = readCopy(archive.uri, secret, metadataVerified = { metadataAuthenticated = true })
                 copies.getOrPut(copy.meta.id) { mutableListOf() }.add(copy)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: EOFException) {
                 // A truncated payload is retryable only after its authenticated header
                 // proves it belongs to this recovery code. Never guess from a name or EOF.
-                if (strict && !metadataAuthenticated) throw CandidateArchiveUnreadable(e)
+                if (strict && !VaultBackupDocuments.canSkipTruncation(archive.kind, metadataAuthenticated)) {
+                    throw CandidateArchiveUnreadable(e)
+                }
+                interrupted++
             } catch (e: Exception) {
                 // Wrong code (including a mixed folder), corruption or provider failure.
                 // Do not append to this folder unless every usable archive authenticates.
                 if (strict) throw CandidateArchiveUnreadable(e)
             }
         }
-        // Clear a stale truncated archive only through an explicit file-manager action.
-        return copies
+        // Keep interrupted files; count them separately so a valid retry can go forward.
+        return CandidateScan(copies, interrupted)
     }
 
     private suspend fun stageAndActivate(folder: Uri, secret: ByteArray, local: ByteArray) {
@@ -251,18 +345,20 @@ internal class VaultBackups(
         for ((index, item) in items.withIndex()) {
             coroutineContext.ensureActive()
             progress.value = "Backing up and verifying ${index + 1} of ${items.size}"
-            val expected = VaultArchive.mediaDigest(item, local)
-            val chosen = existing[item.id]?.firstOrNull { isCopy(it, item, expected) }?.uri
+            val job = coroutineContext
+            val expected = VaultArchive.mediaDigest(item, local) { job.ensureActive() }
+            val chosen = existing.copies[item.id]?.firstOrNull { isCopy(it, item, expected) }?.uri
                 ?: writeVerified(folder, item, local, secret, expected)
             copies[item.id] = chosen.toString()
         }
 
         // Imports can add items during slow provider I/O. Never activate a stale snapshot.
         check(dao.observeAll().first() == items) { "Vault changed during backup verification" }
-        val wrapped = VaultCrypto.wrapMasterKeyWithKeystore(secret)
+        val wrapped = wrapBackupKey(secret)
         val before = permissions(folder)
         var activated = false
         try {
+            coroutineContext.ensureActive()
             resolver.takePersistableUriPermission(folder, grantFlags)
             check((permissions(folder) and grantFlags) == grantFlags)
             coroutineContext.ensureActive()
@@ -274,10 +370,15 @@ internal class VaultBackups(
             if (!activated) release(folder, grantFlags and before.inv())
         }
         if (old != null && !sameTree(Uri.parse(old.tree), folder)) {
-            runCatching { releaseObsoleteTree(Uri.parse(old.tree), old.managedFlags) }
+            withContext(NonCancellable) {
+                // This is reached only after the new config and index were committed atomically.
+                try { releaseObsoleteTree(Uri.parse(old.tree), old.managedFlags) } catch (_: Exception) { }
+            }
         }
-        message.value = if (items.isEmpty()) "Automatic backup enabled. Import your first file to verify storage."
+        val summary = if (items.isEmpty()) "Automatic backup enabled. Import your first file to verify storage."
             else "Backup folder active. Verified all ${items.size} vault copies."
+        message.value = summary + if (existing.interrupted > 0)
+            " ${existing.interrupted} interrupted backup files were skipped and kept." else ""
     }
 
     private suspend fun verifyCurrent(active: VaultBackupConfig, local: ByteArray, secret: ByteArray) {
@@ -291,7 +392,8 @@ internal class VaultBackups(
             coroutineContext.ensureActive()
             progress.value = "Backing up and verifying ${index + 1} of ${items.size}"
             try {
-                val expected = VaultArchive.mediaDigest(item, local)
+                val job = coroutineContext
+                val expected = VaultArchive.mediaDigest(item, local) { job.ensureActive() }
                 // An I/O failure reading a known file is not evidence that it disappeared.
                 val prior = try {
                     updated[item.id]?.let { readCopy(Uri.parse(it), secret) }
@@ -301,7 +403,7 @@ internal class VaultBackups(
                 }
                 val result = prior?.takeIf { isCopy(it, item, expected) }?.uri ?: run {
                     // Reuse fully written copies from earlier interrupted attempts, if possible.
-                    val scanned = recoveredCopies ?: scanCandidate(tree, secret, strict = false).also { recoveredCopies = it }
+                    val scanned = recoveredCopies ?: scanCandidate(tree, secret, strict = false).copies.also { recoveredCopies = it }
                     scanned[item.id]?.firstOrNull { isCopy(it, item, expected) }?.uri
                         ?: writeVerified(tree, item, local, secret, expected)
                 }
@@ -313,6 +415,7 @@ internal class VaultBackups(
                 // Keep the existing index available for a later recheck.
             }
         }
+        coroutineContext.ensureActive()
         val copyIndex = updated.toMap()
         val checkedAt = if (verified.isNotEmpty()) System.currentTimeMillis() else active.lastVerifiedAtMs
         if (copyIndex != active.copies || verified != active.verifiedIds || checkedAt != active.lastVerifiedAtMs) {
@@ -328,8 +431,11 @@ internal class VaultBackups(
     suspend fun run(local: ByteArray, folder: Uri?, code: String?, recover: Boolean, trashedIds: Set<String>) =
         withContext(Dispatchers.IO) {
             mutex.withLock {
+                coroutineContext.ensureActive()
+                migrateLegacyIfNeeded()
                 progress.value = "Opening backup folder"
                 message.value = null
+                needsBackup.value = false
                 inTrash.value = emptySet()
                 val old = current
                 val changing = !recover && folder != null && !configuredFolderMatches(folder)
@@ -337,20 +443,19 @@ internal class VaultBackups(
                 try {
                     val tree = folder ?: Uri.parse(checkNotNull(old).tree)
                     val secret = if (recover || changing) VaultArchive.parseCode(checkNotNull(code))
-                        else VaultCrypto.unwrapMasterKeyWithKeystore(checkNotNull(old).wrappedKey)
+                        else unwrapBackupKey(checkNotNull(old).wrappedKey)
                     try {
                         when {
-                            recover -> {
-                                reconcileRecoveryMarkers()
-                                restore(tree, local, secret, trashedIds)
-                            }
+                            recover -> restore(tree, local, secret, trashedIds)
                             changing -> stageAndActivate(tree, secret, local)
                             else -> {
                                 var active = checkNotNull(old)
                                 if (folder != null) {
                                     val before = permissions(tree)
                                     try {
+                                        coroutineContext.ensureActive()
                                         resolver.takePersistableUriPermission(tree, grantFlags)
+                                        coroutineContext.ensureActive()
                                         val managed = active.managedFlags or (grantFlags and before.inv())
                                         val refreshed = active.copy(tree = tree.toString(), managedFlags = managed)
                                         if (refreshed != active) commit(refreshed, checkedIds.value)
@@ -365,6 +470,7 @@ internal class VaultBackups(
                         }
                     } finally { secret.fill(0) }
                 } catch (e: CancellationException) {
+                    message.value = "Vault operation stopped. Any completed copies were kept."
                     throw e
                 } catch (_: CandidateArchiveUnreadable) {
                     message.value = "Some backup documents could not be authenticated. Check the original code or select a different folder. No documents were removed.$unchanged"
@@ -381,16 +487,25 @@ internal class VaultBackups(
             }
         }
 
-    private fun listArchives(tree: Uri): List<Uri> {
+    private data class BackupDocument(val uri: Uri, val kind: VaultBackupDocuments.Kind, val sizeBytes: Long?)
+
+    private fun listArchives(tree: Uri): List<BackupDocument> {
         val children = Docs.buildChildDocumentsUriUsingTree(tree, Docs.getTreeDocumentId(tree))
-        val projection = arrayOf(Docs.Document.COLUMN_DOCUMENT_ID, Docs.Document.COLUMN_DISPLAY_NAME)
-        val uris = mutableListOf<Uri>()
+        val projection = arrayOf(Docs.Document.COLUMN_DOCUMENT_ID, Docs.Document.COLUMN_DISPLAY_NAME,
+            Docs.Document.COLUMN_SIZE, Docs.Document.COLUMN_MIME_TYPE)
+        val uris = mutableListOf<BackupDocument>()
         checkNotNull(resolver.query(children, projection, null, null, null)).use { rows ->
+            val idColumn = rows.getColumnIndexOrThrow(Docs.Document.COLUMN_DOCUMENT_ID)
+            val nameColumn = rows.getColumnIndexOrThrow(Docs.Document.COLUMN_DISPLAY_NAME)
+            val sizeColumn = rows.getColumnIndex(Docs.Document.COLUMN_SIZE)
+            val mimeColumn = rows.getColumnIndex(Docs.Document.COLUMN_MIME_TYPE)
             while (rows.moveToNext()) {
-                val name = rows.getString(1) ?: continue
-                if (name.endsWith(".velo", true) || name.contains(".velo.", true)) {
-                    uris.add(Docs.buildDocumentUriUsingTree(tree, rows.getString(0)))
-                }
+                val id = rows.getString(idColumn) ?: continue
+                val name = rows.getString(nameColumn) ?: continue
+                if (mimeColumn >= 0 && rows.getString(mimeColumn) == Docs.Document.MIME_TYPE_DIR) continue
+                val kind = VaultBackupDocuments.classify(name) ?: continue
+                val size = sizeColumn.takeIf { it >= 0 && !rows.isNull(it) }?.let(rows::getLong)
+                uris.add(BackupDocument(Docs.buildDocumentUriUsingTree(tree, id), kind, size))
             }
         }
         return uris
@@ -422,25 +537,35 @@ internal class VaultBackups(
 
     private fun stagingFileRemoved(file: File): Boolean = runCatching { removePrivateVaultFile(dir, file) }.getOrDefault(false)
 
-    private suspend fun restore(tree: Uri, local: ByteArray, secret: ByteArray, trashedIds: Set<String>) {
+    private suspend fun restore(tree: Uri, local: ByteArray, secret: ByteArray, trashedIds: Set<String>): Pair<Int, Int> {
         val uris = listArchives(tree)
         var restored = 0
         var existing = 0
         var failed = 0
+        var rejectedCodes = 0
         val trashMatches = mutableSetOf<String>()
-        dir.mkdirs()
-        for ((index, uri) in uris.withIndex()) {
+        for ((index, document) in uris.withIndex()) {
+            val uri = document.uri
+            var metadataAuthenticated = false
             coroutineContext.ensureActive()
             progress.value = "Checking backup ${index + 1} of ${uris.size}"
             try {
                 // Authenticate the complete archive before reserving space for any encrypted copy.
                 val (item, expected) = checkNotNull(resolver.openInputStream(uri)).use {
                     val job = coroutineContext
-                    VaultArchive.authenticatedMediaDigest(it, secret) { job.ensureActive() }
+                    VaultArchive.authenticatedMediaDigest(it, secret, metadataVerified = { metadataAuthenticated = true }) {
+                        job.ensureActive()
+                    }
                 }
                 coroutineContext.ensureActive()
                 val previous = dao.getById(item.id)
-                val oldHash = previous?.let { runCatching { VaultArchive.mediaDigest(it, local) }.getOrNull() }
+                val job = coroutineContext
+                val oldHash = previous?.let {
+                    try {
+                        VaultArchive.mediaDigest(it, local) { job.ensureActive() }
+                    } catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { null }
+                }
                 val duplicate = when {
                     oldHash != null && MessageDigest.isEqual(oldHash, expected) -> item.id
                     else -> null
@@ -456,23 +581,31 @@ internal class VaultBackups(
                 } else item.id
                 val alternate = if (conflict) dao.getById(targetId) else null
                 if (alternate != null && File(alternate.encryptedFilePath).exists()) {
-                    check(MessageDigest.isEqual(expected, VaultArchive.mediaDigest(alternate, local)))
+                    check(MessageDigest.isEqual(expected, VaultArchive.mediaDigest(alternate, local) { job.ensureActive() }))
                     if (targetId in trashedIds) trashMatches += targetId else existing++
                     continue
                 }
+                dir.mkdirs()
                 persistRecovered(uri, item, targetId, local, secret, expected, conflict)
                 restored++
+                needsBackup.value = true
                 // If a missing trashed file was rebuilt, retain the user's trash choice.
                 if (targetId in trashedIds) trashMatches += targetId
             } catch (e: CancellationException) {
                 throw e
+            } catch (_: AEADBadTagException) {
+                if (!metadataAuthenticated) rejectedCodes++
+                failed++
             } catch (_: Exception) {
                 failed++
             }
         }
+        if (restored > 0) reconcileRecoveryMarkers()
         inTrash.value = trashMatches
         message.value = when {
             uris.isEmpty() -> "No .velo backups found. Select the folder containing the files."
+            rejectedCodes > 0 && failed == uris.size && restored == 0 ->
+                "This code did not open any backups in the folder. Check its original recovery code. Nothing changed."
             failed == uris.size -> "No files restored. Check the recovery code, free space and backup integrity."
             else -> buildString {
                 append("$restored recovered, $existing already present, $failed unreadable. Backups unchanged.")
@@ -481,6 +614,7 @@ internal class VaultBackups(
                 }
             }
         }
+        return (restored + existing) to failed
     }
 
     private suspend fun persistRecovered(
@@ -517,7 +651,7 @@ internal class VaultBackups(
                 encryptedFilePath = video.absolutePath,
                 encryptedThumbPath = thumb.takeIf { it.exists() }?.absolutePath
             )
-            check(MessageDigest.isEqual(expected, VaultArchive.mediaDigest(entity, local)))
+            check(MessageDigest.isEqual(expected, VaultArchive.mediaDigest(entity, local) { context.ensureActive() }))
             coroutineContext.ensureActive()
             publishing = true
             dao.insert(entity)

@@ -54,6 +54,7 @@ class VlcPlayerController(
     private var readyAsset: AssetFileDescriptor? = null
     private var resolvingContent = false
     private var hostActive = false
+    private var audioWithoutVideoOutput = false
     private var nativeInputStarted = false
     private var resumeOpeningInput = false
     private var pauseWhenReady = false
@@ -228,7 +229,10 @@ class VlcPlayerController(
                 updateSeekability()
                 applyPendingSeek()
             }
-            MediaPlayer.Event.ESAdded,
+            MediaPlayer.Event.ESAdded -> {
+                extendEmbeddedSubtitleBaseline()
+                scheduleTrackMetadataRefresh()
+            }
             MediaPlayer.Event.ESDeleted,
             MediaPlayer.Event.ESSelected -> {
                 scheduleTrackMetadataRefresh()
@@ -323,8 +327,13 @@ class VlcPlayerController(
         }
     }
 
+    fun setAudioWithoutVideoOutput(allowed: Boolean) {
+        audioWithoutVideoOutput = allowed
+        if (allowed && hostActive) bindOutput()
+    }
+
     private fun bindOutput(): Boolean {
-        if (!output.ensureAttached()) return false
+        if (!output.ensureAttached() && !audioWithoutVideoOutput) return false
         if (hostActive && !resolvingContent) pendingPlayRequest?.let { req ->
             val asset = readyAsset
             readyAsset = null
@@ -644,6 +653,23 @@ class VlcPlayerController(
         ) pendingAudioTrack = null
     }
 
+    private fun extendEmbeddedSubtitleBaseline() {
+        val baseline = embeddedSubtitleIds ?: return
+        val source = runCatching { mediaPlayer.media }.getOrNull() ?: return
+        try {
+            // The source container, not the player's current slave list, is
+            // authoritative when a track appears after an external file loaded.
+            val sourceTextIds = (0 until source.trackCount.coerceIn(0, 256)).mapNotNull { index ->
+                source.getTrack(index)?.takeIf { it.type == IMedia.Track.Type.Text }?.id
+            }
+            embeddedSubtitleIds = embeddedIdsFromSource(baseline, sourceTextIds)
+        } catch (_: RuntimeException) {
+            // Unknown IDs remain transient. Don't save a sidecar ID as embedded.
+        } finally {
+            source.release()
+        }
+    }
+
     private fun rawSubtitleTracks(): List<TrackOption> {
         if (released.get()) return emptyList()
         return runCatching {
@@ -707,6 +733,7 @@ class VlcPlayerController(
         if (ok) {
             embeddedSubtitleIds = baseline
             externalSubtitleActive = true
+            extendEmbeddedSubtitleBaseline()
         }
         scheduleTrackMetadataRefresh()
         ok

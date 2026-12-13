@@ -33,7 +33,7 @@ class StorageMigrationTest {
         }
         AppDatabase.build(app, "test-v1.db") { error("Unexpected corruption") }.useDatabase { room ->
             val db = room.openHelper.writableDatabase
-            assertEquals(5, db.version)
+            assertEquals(6, db.version)
             db.query("SELECT positionMs,durationMs,externalSubtitlePath,subtitleDelayMs,audioDelayMs,playbackSpeed,lastPlayedAt,completed,hasPlayed FROM playback_states WHERE uriString='partially-watched'").use {
                 assertTrue(it.moveToFirst())
                 assertEquals(250L, it.getLong(0))
@@ -57,18 +57,19 @@ class StorageMigrationTest {
             assertEquals(1, count(db, "SELECT count(*) FROM stream_history"))
             assertEquals(0, count(db, "SELECT count(*) FROM vault_videos"))
             assertEquals(0, count(db, "SELECT count(*) FROM hidden_playback_history"))
+            assertEquals(1, count(db, "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='index_playback_states_lastPlayedAt'"))
         }
     }
 
-    @Test fun migrationFromV2AndV4KeepsVaultIndexUnchanged() {
-        for (version in listOf(2, 4)) {
+    @Test fun migrationFromV2V4AndV5KeepsVaultIndexUnchanged() {
+        for (version in listOf(2, 4, 5)) {
             val filename = "test-v$version.db"
             openLegacy(filename, version) { db ->
                 db.execSQL("INSERT INTO vault_videos VALUES ('v1', 'Private', 444, 123, 1, 2, 'video/mp4', '/locked.vlt', '/locked.tmb', 'Camera', 321)")
             }
             AppDatabase.build(app, filename) { error("Unexpected corruption") }.useDatabase { room ->
                 val db = room.openHelper.writableDatabase
-                assertEquals(5, db.version)
+                assertEquals(6, db.version)
                 db.query("SELECT id,displayName,encryptedFilePath,encryptedThumbPath,originalFolderName,addedAt FROM vault_videos").use {
                     assertTrue(it.moveToFirst())
                     assertEquals(listOf("v1","Private","/locked.vlt","/locked.tmb","Camera"), (0..4).map(it::getString))
@@ -153,6 +154,10 @@ class StorageMigrationTest {
             if (version >= 3) {
                 db.execSQL("ALTER TABLE playback_states ADD COLUMN completed INTEGER NOT NULL DEFAULT 0")
                 db.execSQL("ALTER TABLE playback_states ADD COLUMN hasPlayed INTEGER NOT NULL DEFAULT 0")
+            }
+            if (version >= 5) {
+                db.execSQL("CREATE TABLE hidden_playback_history (uriString TEXT NOT NULL PRIMARY KEY)")
+                db.execSQL("INSERT INTO hidden_playback_history VALUES ('kept-hidden')")
             }
             insertData(db)
             db.version = version

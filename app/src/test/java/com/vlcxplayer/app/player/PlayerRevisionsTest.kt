@@ -57,4 +57,27 @@ class PlayerRevisionsTest {
         seek.request(120_000L, 0L)
         assertEquals(65_000L, seek.position(65_000L, 10_001L))
     }
+
+    @Test fun inheritedAndExplicitSessionSpeedNeverReplaceEpisodeCheckpointSpeed() {
+        val speed = EpisodeSpeed()
+        assertEquals(1.25f, speed.startEpisode(1.25f))
+        assertEquals(1.25f, speed.startEpisode(0.75f))
+        assertEquals(0.75f, speed.checkpointSpeed)
+        speed.setSessionSpeed(2f)
+        assertEquals(2f, speed.startEpisode(null, 1.5f))
+        assertEquals(1.5f, speed.checkpointSpeed)
+        speed.resetSession()
+        assertEquals(0.75f, speed.startEpisode(0.75f, 1.5f))
+    }
+
+    @Test fun privateOrDisabledBackgroundPlaybackCannotUseEvenAnActiveService() {
+        assertFalse(mayPlayInBackground(vault = true, enabled = true, serviceRunning = true))
+        assertFalse(mayPlayInBackground(vault = false, enabled = false, serviceRunning = true))
+        assertFalse(mayPlayInBackground(vault = false, enabled = true, serviceRunning = false))
+        assertTrue(mayPlayInBackground(vault = false, enabled = true, serviceRunning = true))
+    }
+
+    @Test fun lateEmbeddedTracksExtendBaselineWithoutNegativeControlIds() {
+        assertEquals(setOf(2, 4, 17), embeddedIdsFromSource(setOf(2, 4), listOf(-1, 4, 17)))
+    }
 }

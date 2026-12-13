@@ -8,7 +8,7 @@ import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import java.io.File
 
-internal enum class StorageArea { SETTINGS, DATABASE }
+internal enum class StorageArea { SETTINGS, DATABASE, VAULT }
 
 internal data class StorageFailure(val area: StorageArea, val corruption: Boolean)
 

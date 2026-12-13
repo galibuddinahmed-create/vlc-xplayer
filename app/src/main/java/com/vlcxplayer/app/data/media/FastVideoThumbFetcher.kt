@@ -12,14 +12,14 @@ import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Size
-import androidx.core.graphics.drawable.toDrawable
-import coil.ImageLoader
-import coil.decode.DataSource
-import coil.fetch.DrawableResult
-import coil.fetch.FetchResult
-import coil.fetch.Fetcher
-import coil.request.Options
-import coil.size.Dimension
+import coil3.asImage
+import coil3.ImageLoader
+import coil3.decode.DataSource
+import coil3.fetch.ImageFetchResult
+import coil3.fetch.FetchResult
+import coil3.fetch.Fetcher
+import coil3.request.Options
+import coil3.size.Dimension
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -28,7 +28,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.coroutines.coroutineContext
 
-internal const val VELO_THUMBNAIL_REVISION = "velo.thumbnailRevision"
+internal data class VideoThumbRequest(val uri: Uri, val revision: String?)
 
 /**
  * Crash-safe, scroll-safe video thumbnail fetcher:
@@ -69,8 +69,8 @@ class FastVideoThumbFetcher(
                 }
                 val cachedBitmap = bestEffort { BitmapFactory.decodeFile(cacheFile.absolutePath, decodeOpts) }
                 if (cachedBitmap != null && !cachedBitmap.isRecycled) {
-                    return@withContext DrawableResult(
-                        drawable = cachedBitmap.toDrawable(context.resources),
+                    return@withContext ImageFetchResult(
+                        image = cachedBitmap.asImage(),
                         isSampled = true,
                         dataSource = DataSource.DISK
                     )
@@ -107,8 +107,8 @@ class FastVideoThumbFetcher(
                 }
             }
 
-            DrawableResult(
-                drawable = scaled.toDrawable(context.resources),
+            ImageFetchResult(
+                image = scaled.asImage(),
                 isSampled = true,
                 dataSource = DataSource.DISK
             )
@@ -180,14 +180,13 @@ class FastVideoThumbFetcher(
         return Bitmap.createScaledBitmap(src, w, h, true)
     }
 
-    class Factory(private val context: Context) : Fetcher.Factory<Uri> {
-        override fun create(data: Uri, options: Options, imageLoader: ImageLoader): Fetcher? {
-            val scheme = data.scheme?.lowercase() ?: return null
+    internal class Factory(private val context: Context) : Fetcher.Factory<VideoThumbRequest> {
+        override fun create(data: VideoThumbRequest, options: Options, imageLoader: ImageLoader): Fetcher? {
+            val scheme = data.uri.scheme?.lowercase() ?: return null
             if (scheme != "content" && scheme != "file") return null
             val width = (options.size.width as? Dimension.Pixels)?.px?.coerceIn(1, 640) ?: THUMB_W
             val height = (options.size.height as? Dimension.Pixels)?.px?.coerceIn(1, 360) ?: THUMB_H
-            val revision = options.parameters.value<String>(VELO_THUMBNAIL_REVISION)
-            return FastVideoThumbFetcher(context.applicationContext, data, revision, width, height)
+            return FastVideoThumbFetcher(context.applicationContext, data.uri, data.revision, width, height)
         }
     }
 }

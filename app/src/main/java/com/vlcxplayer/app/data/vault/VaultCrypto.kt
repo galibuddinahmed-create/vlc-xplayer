@@ -72,8 +72,8 @@ object VaultCrypto {
      * Wraps the raw 32-byte Vault AES key using a hardware-backed Android Keystore AES/GCM key.
      * Format: base64(12-byte GCM IV || ciphertext+tag).
      */
-    fun wrapMasterKeyWithKeystore(rawMasterKey: ByteArray): String {
-        val ksKey = getOrCreateKeystoreKey()
+    fun wrapMasterKeyWithKeystore(rawMasterKey: ByteArray, alias: String = KEYSTORE_ALIAS): String {
+        val ksKey = getOrCreateKeystoreKey(alias)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, ksKey)
         val iv = cipher.iv
@@ -84,25 +84,29 @@ object VaultCrypto {
         return Base64.encodeToString(combined, Base64.NO_WRAP)
     }
 
-    fun unwrapMasterKeyWithKeystore(wrappedBase64: String): ByteArray {
+    fun unwrapMasterKeyWithKeystore(wrappedBase64: String, alias: String = KEYSTORE_ALIAS): ByteArray {
         val combined = Base64.decode(wrappedBase64, Base64.NO_WRAP)
         val iv = combined.copyOfRange(0, 12)
         val ciphertext = combined.copyOfRange(12, combined.size)
-        val ksKey = getOrCreateKeystoreKey()
+        val ksKey = checkNotNull(existingWrappingKey(alias)) { "Vault wrapping key is unavailable" }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, ksKey, GCMParameterSpec(128, iv))
         return cipher.doFinal(ciphertext)
     }
 
+    internal fun hasWrappingKey(alias: String = KEYSTORE_ALIAS): Boolean = existingWrappingKey(alias) != null
+
+    private fun existingWrappingKey(alias: String): SecretKey? =
+        KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }.getKey(alias, null) as? SecretKey
+
     @Synchronized
-    private fun getOrCreateKeystoreKey(): SecretKey {
-        val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
-        val existing = ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey
+    private fun getOrCreateKeystoreKey(alias: String): SecretKey {
+        val existing = existingWrappingKey(alias)
         if (existing != null) return existing
 
         val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
         val spec = KeyGenParameterSpec.Builder(
-            KEYSTORE_ALIAS,
+            alias,
             KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
         )
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM)

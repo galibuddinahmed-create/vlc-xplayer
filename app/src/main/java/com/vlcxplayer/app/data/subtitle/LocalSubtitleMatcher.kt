@@ -1,5 +1,6 @@
 package com.vlcxplayer.app.data.subtitle
 
+import com.vlcxplayer.app.util.recoverableResult
 import android.content.ContentUris
 import android.content.Context
 import android.net.Uri
@@ -77,7 +78,7 @@ object LocalSubtitleMatcher {
 
         // 3. User-granted SAF tree folder (e.g., Downloads or Movies on Android 11-16 Scoped Storage)
         if (safFolderTreeUri.isNotBlank()) {
-            runCatching {
+            recoverableResult {
                 val treeUri = Uri.parse(safFolderTreeUri)
                 val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
                 val grantedSubtitles = mutableListOf<RawLocalSub>()
@@ -123,10 +124,10 @@ object LocalSubtitleMatcher {
         candidate: LocalSubtitleCandidate,
         language: String = "eng"
     ): File? = withContext(Dispatchers.IO) {
-        runCatching {
+        recoverableResult {
             val bytes = context.contentResolver.openInputStream(candidate.uri)?.use { SrtParser.readSubtitle(it) }
-                ?: return@runCatching null
-            if (bytes.isEmpty()) return@runCatching null
+                ?: return@recoverableResult null
+            if (bytes.isEmpty()) return@recoverableResult null
 
             val ext = candidate.fileName.substringAfterLast('.', "srt").lowercase()
             val dir = File(context.filesDir, "subtitles").apply { mkdirs() }
@@ -134,7 +135,7 @@ object LocalSubtitleMatcher {
 
             if (ext == "srt" || ext == "vtt") {
                 val utf8 = SrtParser.decodeBytesToUtf8(bytes, language)
-                if (SrtParser.parseText(utf8).isEmpty()) return@runCatching null
+                if (SrtParser.parseText(utf8).isEmpty()) return@recoverableResult null
                 outFile.writeText(utf8, StandardCharsets.UTF_8)
             } else {
                 outFile.writeBytes(bytes)
@@ -277,7 +278,7 @@ object LocalSubtitleMatcher {
             val canonical = dir.canonicalFile
             for (child in dir.listFiles().orEmpty()) {
                 // Do not recurse through a symlink to a different location.
-                if (runCatching { child.canonicalFile.parentFile != canonical }.getOrDefault(true)) continue
+                if (recoverableResult { child.canonicalFile.parentFile != canonical }.getOrDefault(true)) continue
                 if (child.isFile && child.extension.lowercase(Locale.ROOT) in SUBTITLE_EXTS) {
                     result += child
                 } else if (depth < 4 && child.isDirectory) {
@@ -293,12 +294,12 @@ object LocalSubtitleMatcher {
                 }
             }
         }
-        runCatching { visit(root, 0, emptyList()) }
+        recoverableResult { visit(root, 0, emptyList()) }
         return result
     }
 
     private fun collectFromMediaStore(context: Context, out: MutableList<RawLocalSub>) {
-        runCatching {
+        recoverableResult {
             val collection = MediaStore.Files.getContentUri("external")
             val projection = buildList {
                 add(MediaStore.Files.FileColumns._ID)
@@ -347,7 +348,7 @@ object LocalSubtitleMatcher {
         out: MutableList<RawLocalSub>
     ) {
         if (depth > 4) return
-        runCatching {
+        recoverableResult {
             val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
             val projection = arrayOf(
                 DocumentsContract.Document.COLUMN_DOCUMENT_ID,
@@ -381,7 +382,7 @@ object LocalSubtitleMatcher {
             return File(uri.path ?: "").parent ?: ""
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            return runCatching {
+            return recoverableResult {
                 context.contentResolver.query(
                     uri,
                     arrayOf(MediaStore.Video.Media.RELATIVE_PATH),
@@ -409,7 +410,7 @@ object LocalSubtitleMatcher {
         buildMap {
             for (iso2 in Locale.getISOLanguages()) {
                 val locale = Locale.forLanguageTag(iso2)
-                val iso3 = runCatching { locale.isO3Language }.getOrNull() ?: continue
+                val iso3 = recoverableResult { locale.isO3Language }.getOrNull() ?: continue
                 put(iso2, iso3)
                 put(iso3, iso3)
                 val name = locale.getDisplayLanguage(Locale.ENGLISH).lowercase(Locale.ROOT)

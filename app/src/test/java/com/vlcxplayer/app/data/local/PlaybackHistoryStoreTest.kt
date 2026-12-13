@@ -101,6 +101,28 @@ class PlaybackHistoryStoreTest {
         assertEquals(next, dao.getState(uri))
     }
 
+    @Test fun intentionalReplayUnhidesButLatePlayingAndAutomaticAdvanceDoNot() = checkStore { store, dao ->
+        val first = store.open(uri)
+        val state = PlaybackStateEntity(uri, "Episode", positionMs = 32_000, subtitleDelayMs = 900)
+        store.save(first, state).await()
+        store.hideWatchHistory(uri).await()
+        store.markReplayStarted(first).await()
+        assertTrue(dao.isHidden(uri))
+        store.markReplayStarted(store.open(uri, intentionalReplay = false)).await()
+        assertTrue(dao.isHidden(uri))
+        val restored = requireNotNull(store.resumeExisting(uri).await())
+        store.markReplayStarted(restored.first).await()
+        assertTrue(dao.isHidden(uri))
+        val replay = store.open(uri)
+        assertEquals(state, store.load(replay).await())
+        store.markReplayStarted(replay).await()
+        assertFalse(dao.isHidden(uri))
+        store.hideWatchHistory(uri).await()
+        store.markReplayStarted(replay).await()
+        assertTrue(dao.isHidden(uri))
+        assertEquals(state, dao.getState(uri))
+    }
+
     private fun checkStore(test: suspend (PlaybackHistoryStore, FakeDao) -> Unit) {
         runBlocking {
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -122,6 +144,8 @@ class PlaybackHistoryStoreTest {
 
         override suspend fun savedSubtitlePaths() = states.values.mapNotNull { it.externalSubtitlePath }.distinct()
         override fun observeAllStates() = flowOf(states.values.toList())
+        override fun observeBadges(uris: List<String>) = flowOf(emptyList<PlaybackBadge>())
+        override suspend fun pruneHistoryOnlyPeeks(olderThan: Long, keepRecent: Int) = Unit
         override fun observeRecentlyWatched() = observeAllStates()
         override fun observeResumable() = observeAllStates()
         override fun observeStreams() = flowOf(streams.values.toList())
@@ -139,6 +163,9 @@ class PlaybackHistoryStoreTest {
         override suspend fun recentForPortableBackup(limit: Int) = states.values.take(limit)
         override suspend fun insertRestoredPlayback(states: List<PlaybackStateEntity>) =
             states.map { state -> if (this.states.putIfAbsent(state.uriString, state) == null) 1L else -1L }
+        override suspend fun streamsForPortableBackup(limit: Int) = streams.values.take(limit)
+        override suspend fun insertRestoredStreams(streams: List<StreamHistoryEntity>) =
+            streams.map { if (this.streams.putIfAbsent(it.url, it) == null) 1L else -1L }
         override suspend fun deleteStream(url: String) { streams.remove(url) }
     }
 }

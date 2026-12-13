@@ -1,5 +1,6 @@
 package com.vlcxplayer.app.data.subtitle
 
+import com.vlcxplayer.app.util.recoverableResult
 import java.io.File
 import java.io.FilterInputStream
 import java.io.InputStream
@@ -101,7 +102,7 @@ internal object SubtitlePack {
                 if (size > budget.nestedBytes) continue
                 budget.nestedBytes -= size
                 val data = readMember(inner.zip, inner.entry, budget) ?: continue
-                if (isZip(data)) runCatching { scan(open(data), inner.name, mayNest = false) }
+                if (isZip(data)) recoverableResult { scan(open(data), inner.name, mayNest = false) }
             }
 
             for ((rank, contenders) in entries.sortedByDescending { it.rank }.groupBy { it.rank }) {
@@ -122,7 +123,7 @@ internal object SubtitlePack {
             }
         } finally {
             for ((file, zip) in opened.asReversed()) {
-                runCatching { zip.close() }
+                recoverableResult { zip.close() }
                 file.delete()
             }
         }
@@ -131,7 +132,7 @@ internal object SubtitlePack {
 
     private fun readMember(zip: ZipFile, entry: ZipEntry, budget: Budget): ByteArray? {
         if (entry.size !in 1L..minOf(budget.bytes, TEXT_LIMIT).toLong()) return null
-        return runCatching {
+        return recoverableResult {
             var read = 0
             zip.getInputStream(entry).use { member ->
                 val bounded = object : FilterInputStream(member) {

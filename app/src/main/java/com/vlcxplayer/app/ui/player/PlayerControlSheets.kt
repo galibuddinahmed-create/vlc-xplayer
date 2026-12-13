@@ -30,6 +30,9 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import kotlinx.coroutines.flow.StateFlow
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -196,6 +199,8 @@ fun MoreOptionsSheet(
     state: PlayerUiState,
     onSelectAspectMode: (AspectMode) -> Unit,
     onSetSleepTimerMinutes: (Int?) -> Unit,
+    sleepRemaining: StateFlow<Int?>,
+    onToggleBackgroundAudio: (Boolean) -> Unit,
     onToggleHwDecoding: (Boolean) -> Unit,
     onResetBrightness: () -> Unit,
     onSeekChapter: (Long) -> Unit,
@@ -235,13 +240,14 @@ fun MoreOptionsSheet(
 
             HorizontalDivider(color = colors.border)
 
-            val sleepLabel = state.sleepTimerRemainingSec?.let {
+            val remaining by sleepRemaining.collectAsState()
+            val sleepLabel = remaining?.let {
                 "Sleep Timer (active: ${it / 60}m ${it % 60}s)"
             } ?: if (state.sleepAtEpisodeEnd) "Sleep Timer (end of video)" else "Sleep Timer"
             Text(sleepLabel, color = XTextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 listOf(null to "Off", 15 to "15m", 30 to "30m", 45 to "45m", 60 to "60m").forEach { (mins, lbl) ->
-                    val active = (mins == null && state.sleepTimerRemainingSec == null && !state.sleepAtEpisodeEnd)
+                    val active = !state.sleepAtEpisodeEnd && mins == state.sleepTimerSelectedMinutes
                     OptionChip(lbl, active, Modifier.weight(1f)) { onSetSleepTimerMinutes(mins) }
                 }
             }
@@ -277,6 +283,15 @@ fun MoreOptionsSheet(
                 Text("Chapters", color = XTextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 state.chapters.forEach { chapter ->
                     OptionChip(chapter.title, false, Modifier.fillMaxWidth()) { onSeekChapter(chapter.startMs) }
+                }
+            }
+            if (!state.isVaultSession) {
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Background audio", color = XTextPrimary, fontSize = 14.sp)
+                        Text("Keep this session playing with the screen off.", color = XTextSecondary, fontSize = 11.sp)
+                    }
+                    Switch(checked = state.backgroundAudio, onCheckedChange = onToggleBackgroundAudio)
                 }
             }
             OptionChip("Use system brightness", false, Modifier.fillMaxWidth(), onResetBrightness)

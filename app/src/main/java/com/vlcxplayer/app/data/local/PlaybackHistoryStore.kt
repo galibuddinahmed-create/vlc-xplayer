@@ -1,11 +1,21 @@
 package com.vlcxplayer.app.data.local
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import java.lang.ref.WeakReference
 
-internal class PlaybackHistoryToken internal constructor(internal val uriString: String)
+internal class PlaybackHistoryGeneration {
+    var visibility = 0L
+}
+
+internal class PlaybackHistoryToken internal constructor(
+    internal val uriString: String,
+    internal val generation: PlaybackHistoryGeneration,
+    internal val openedVisibility: Long,
+    internal var mayReveal: Boolean
+)
 
 /**
  * App-scoped so saves and explicit removals keep their order through Activity / PiP transitions.
@@ -15,21 +25,23 @@ internal class PlaybackHistoryStore(
     private val dao: PlaybackStateDao,
     private val scope: CoroutineScope
 ) {
-    private val tokens = mutableMapOf<String, WeakReference<PlaybackHistoryToken>>()
+    private val tokens = mutableMapOf<String, WeakReference<PlaybackHistoryGeneration>>()
     private var tail: Deferred<*>? = null
+    private var savesUntilPrune = 1
 
     @Synchronized
-    fun open(uriString: String): PlaybackHistoryToken {
+    fun open(uriString: String, intentionalReplay: Boolean = true): PlaybackHistoryToken {
         tokens.entries.removeAll { it.value.get() == null }
-        return tokens[uriString]?.get() ?: PlaybackHistoryToken(uriString).also {
+        val generation = tokens[uriString]?.get() ?: PlaybackHistoryGeneration().also {
             tokens[uriString] = WeakReference(it)
         }
+        return PlaybackHistoryToken(uriString, generation, generation.visibility, intentionalReplay)
     }
 
     /** Framework recreation can continue a persisted row, but cannot create a forgotten one. */
     @Synchronized
     fun resumeExisting(uriString: String): Deferred<Pair<PlaybackHistoryToken, PlaybackStateEntity>?> {
-        val candidate = open(uriString)
+        val candidate = open(uriString, intentionalReplay = false)
         return enqueue {
             val row = if (valid(candidate)) dao.getState(uriString) else null
             row?.takeIf { valid(candidate) }?.let { candidate to it }
@@ -51,12 +63,36 @@ internal class PlaybackHistoryStore(
             false
         } else {
             dao.recordPlayback(state, stream)
+            if (--savesUntilPrune <= 0) {
+                savesUntilPrune = 256
+                try {
+                    dao.pruneHistoryOnlyPeeks(System.currentTimeMillis() - 90L * 24 * 60 * 60 * 1000, 1000)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // Bounded best-effort maintenance cannot mark a successful write as failed.
+                }
+            }
             true
         }
     }
 
-    fun hideWatchHistory(uriString: String): Deferred<Unit> = enqueue {
-        if (dao.getState(uriString) != null) dao.hideWatchHistory(HiddenPlaybackHistoryEntity(uriString))
+    @Synchronized
+    fun hideWatchHistory(uriString: String): Deferred<Unit> {
+        // A subsequent late Playing event for a video opened before Hide must not undo it.
+        tokens[uriString]?.get()?.let { it.visibility++ }
+        return enqueue {
+            if (dao.getState(uriString) != null) dao.hideWatchHistory(HiddenPlaybackHistoryEntity(uriString))
+        }
+    }
+
+    fun markReplayStarted(token: PlaybackHistoryToken): Deferred<Unit> = enqueue {
+        val reveal = synchronized(this) {
+            val allowed = token.mayReveal && token.openedVisibility == token.generation.visibility && valid(token)
+            token.mayReveal = false
+            allowed
+        }
+        if (reveal) dao.unhideWatchHistory(listOf(token.uriString))
     }
 
     fun unhideWatchHistory(uris: Collection<String>): Deferred<Unit> = enqueue {
@@ -77,7 +113,7 @@ internal class PlaybackHistoryStore(
     }
 
     @Synchronized
-    private fun valid(token: PlaybackHistoryToken): Boolean = tokens[token.uriString]?.get() === token
+    private fun valid(token: PlaybackHistoryToken): Boolean = tokens[token.uriString]?.get() === token.generation
 
     @Synchronized
     private fun <T> enqueue(operation: suspend () -> T): Deferred<T> {

@@ -109,9 +109,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.core.content.ContextCompat
-import coil.compose.AsyncImage
-import coil.request.ImageRequest
-import coil.request.CachePolicy
+import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
+import coil3.request.crossfade
+import coil3.request.CachePolicy
 import com.vlcxplayer.app.data.local.AppSettings
 import com.vlcxplayer.app.data.local.LibraryTab
 import com.vlcxplayer.app.data.local.PlaybackStateEntity
@@ -120,7 +121,7 @@ import com.vlcxplayer.app.data.local.StreamHistoryEntity
 import com.vlcxplayer.app.data.local.VaultVideoEntity
 import com.vlcxplayer.app.data.media.Formatters
 import com.vlcxplayer.app.data.media.StreamAddress
-import com.vlcxplayer.app.data.media.VELO_THUMBNAIL_REVISION
+import com.vlcxplayer.app.data.media.VideoThumbRequest
 import com.vlcxplayer.app.data.media.VideoFolder
 import com.vlcxplayer.app.data.media.VideoItem
 import com.vlcxplayer.app.data.media.VideoRowUiModel
@@ -217,13 +218,19 @@ fun LibraryScreen(
     val inPublicSelection = state.selectedVideoIds.isNotEmpty()
     var vaultFilter by remember(state.isVaultUnlocked) { mutableStateOf(VaultFilter.ALL) }
     val inVaultSelection = state.selectedVaultIds.isNotEmpty()
+    var voluntaryVaultRecovery by remember(state.activeTab, state.isVaultUnlocked) { mutableStateOf(false) }
     val folderPlaylist = remember(state.selectedFolder?.videos) {
         naturalPlaylist(state.selectedFolder?.videos.orEmpty().map { it.video })
     }
     val searching = state.isSearchActive && state.searchQuery.isNotBlank()
-    fun playlistFor(video: VideoItem): List<VideoItem> {
-        val folder = state.folders.firstOrNull { it.bucketId == video.bucketId }
-        return naturalPlaylist(folder?.videos?.map { it.video }.orEmpty()).ifEmpty { listOf(video) }
+    val playbackQueue = remember(state.videos, searching, state.selectedFolder?.bucketId, folderPlaylist) {
+        if (state.selectedFolder != null && !searching) folderPlaylist else state.videos.map { it.video }
+    }
+    val queueScope = when {
+        searching && state.selectedFolder != null -> "Search results in this folder"
+        searching -> "Search results"
+        state.selectedFolder != null -> "This folder · episode order"
+        else -> "All videos · current sort"
     }
 
     BackHandler(enabled = inPublicSelection || inVaultSelection || state.selectedFolder != null || state.isSearchActive) {
@@ -274,6 +281,12 @@ fun LibraryScreen(
                 )
             }
 
+            if (state.usingSeparatePublicStorage && state.activeTab != LibraryTab.VAULT) {
+                Text("Some saved settings or history could not be read. They were kept; new activity can use separate storage.",
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                    color = XTextSecondary, fontSize = 12.sp)
+            }
+
             if (hasPartialMediaAccess && state.activeTab in setOf(LibraryTab.FOLDERS, LibraryTab.ALL_VIDEOS)) {
                 PartialMediaBanner(onRequestPermission, onOpenPermissionSettings)
             }
@@ -285,11 +298,14 @@ fun LibraryScreen(
             ) {
                 when {
                     state.activeTab == LibraryTab.VAULT -> {
-                        if (!state.settings.isVaultPinConfigured) {
+                        if (state.vaultRecoveryRequired || voluntaryVaultRecovery) {
+                            SameDeviceVaultRecovery(required = state.vaultRecoveryRequired, onBack = { voluntaryVaultRecovery = false })
+                        } else if (!state.isVaultPinConfigured) {
                             VaultPinPadScreen(
                                 isSetupMode = true,
                                 onSetupPin = onSetupVaultPin,
-                                onUnlockPin = onUnlockVault
+                                onUnlockPin = onUnlockVault,
+                                onStartSameDeviceRecovery = { voluntaryVaultRecovery = true }
                             )
                         } else if (!state.isVaultUnlocked) {
                             VaultPinPadScreen(
@@ -357,16 +373,21 @@ fun LibraryScreen(
                                     if (state.videos.isEmpty() && state.selectedFolder == null) {
                                         EmptyLibraryView(onRefresh = onRefresh, onPickSingleVideo = onPickSingleVideo)
                                     } else {
-                                        VideoCollectionView(
-                                            rows = state.videos,
-                                            isGrid = state.settings.isGridView,
-                                            selectedIds = state.selectedVideoIds,
-                                            onToggleSelect = onToggleVideoSelect,
-                                            onVideoClick = { video -> onPlayVideo(video, playlistFor(video)) },
-                                            onShareSingle = onShareSingle,
-                                            onEncryptSingle = onEncryptSingle,
-                                            onDeleteSingle = onDeleteSingle
-                                        )
+                                        Column(Modifier.fillMaxSize()) {
+                                            Text("Playback queue: $queueScope (${playbackQueue.size})",
+                                                modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 5.dp),
+                                                color = XTextSecondary, fontSize = 12.sp)
+                                            VideoCollectionView(
+                                                rows = state.videos,
+                                                isGrid = state.settings.isGridView,
+                                                selectedIds = state.selectedVideoIds,
+                                                onToggleSelect = onToggleVideoSelect,
+                                                onVideoClick = { video -> onPlayVideo(video, playbackQueue.ifEmpty { listOf(video) }) },
+                                                onShareSingle = onShareSingle,
+                                                onEncryptSingle = onEncryptSingle,
+                                                onDeleteSingle = onDeleteSingle
+                                            )
+                                        }
                                     }
                                 }
                                 else -> {
@@ -1781,12 +1802,11 @@ private fun FastThumbImage(uri: Uri, contentDescription: String, revision: Strin
     val context = LocalContext.current
     val request = remember(context, uri, revision, large) {
         ImageRequest.Builder(context)
-            .data(uri)
+            .data(VideoThumbRequest(uri, revision))
             .apply {
                 if (revision == null) memoryCachePolicy(CachePolicy.DISABLED)
                 else memoryCacheKey("$uri\n$revision\n$large")
             }
-            .setParameter(VELO_THUMBNAIL_REVISION, revision)
             .size(if (large) 640 else 320, if (large) 360 else 192)
             .crossfade(false)
             .build()

@@ -1,5 +1,6 @@
 package com.vlcxplayer.app
 
+import com.vlcxplayer.app.util.recoverableResult
 import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.Intent
@@ -27,6 +28,8 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import com.vlcxplayer.app.data.local.AppSettings
+import com.vlcxplayer.app.data.local.SeriesPlaybackKey
+import com.vlcxplayer.app.data.local.SeriesPlaybackDefaults
 import com.vlcxplayer.app.data.local.StorageArea
 import com.vlcxplayer.app.data.local.PlaybackStateEntity
 import com.vlcxplayer.app.data.local.PlaybackHistoryToken
@@ -45,7 +48,10 @@ import com.vlcxplayer.app.player.ActiveSheet
 import com.vlcxplayer.app.player.AspectMode
 import com.vlcxplayer.app.player.ManualSubtitleDelayEdits
 import com.vlcxplayer.app.player.PlayerUiState
+import com.vlcxplayer.app.player.TrackOption
 import com.vlcxplayer.app.player.PlayerAudioSession
+import com.vlcxplayer.app.player.EpisodeSpeed
+import com.vlcxplayer.app.player.mayPlayInBackground
 import com.vlcxplayer.app.player.SubtitleToolState
 import com.vlcxplayer.app.player.VlcPlayerController
 import com.vlcxplayer.app.player.VolumeGesture
@@ -86,6 +92,8 @@ class PlayerActivity : ComponentActivity() {
     private lateinit var audioSession: PlayerAudioSession
 
     private val uiState = MutableStateFlow(PlayerUiState())
+    private val playbackPosition = MutableStateFlow(0L)
+    private val sleepRemaining = MutableStateFlow<Int?>(null)
     private var appSettings = AppSettings()
 
     private var playlistUris: List<String> = emptyList()
@@ -113,11 +121,20 @@ class PlayerActivity : ComponentActivity() {
     private var historyToken: PlaybackHistoryToken? = null
     private var currentStream: StreamAddress? = null
     private var resumeOnAudioFocus = false
-    private var sessionSpeed: Float? = null
+    private var waitingForAudioFocus = false
+        set(value) {
+            field = value
+            uiState.update { it.copy(waitingForAudioFocus = value) }
+        }
+    private var backgroundAudioEnabled = false
+    private var pipActionSignature: String? = null
+    private val episodeSpeed = EpisodeSpeed()
     private var upNextJob: Job? = null
     private var sleepFadeMultiplier = 1f
     private var currentVlcVolume = 100
     private var autoSubtitleJob: Job? = null
+    private var activeSeriesKey: SeriesPlaybackKey? = null
+    private var pendingSeriesSubtitleDelay: Long? = null
     private var localScanFinished = false
     private var localMatchViable = false
     private var autoAttemptedRevision = -1L
@@ -204,18 +221,20 @@ class PlayerActivity : ComponentActivity() {
                 pauseForOtherAudio(resume)
             },
             onFocusReturned = {
-                if (resumeOnAudioFocus && mayUseAudio()) {
-                    resumeOnAudioFocus = false
-                    vlcController.play()
-                }
+                val shouldResume = waitingForAudioFocus || resumeOnAudioFocus
+                waitingForAudioFocus = false
+                resumeOnAudioFocus = false
+                if (shouldResume && mayUseAudio() && !switchingMedia) vlcController.play()
             },
             onNoisy = {
                 if (::vlcController.isInitialized) {
                     cancelUpNext()
+                    waitingForAudioFocus = false
                     pauseForOtherAudio(false)
                     audioSession.abandon()
                 }
             },
+            onTransportCommand = ::onTransportCommand,
             controls = object : MediaSession.Callback() {
                 override fun onPlay() { userPlay() }
                 override fun onPause() { userPause() }
@@ -230,19 +249,23 @@ class PlayerActivity : ComponentActivity() {
 
         vlcController = VlcPlayerController(
             context = this,
-            requestAudioFocus = { audioSession.request() },
-            onAudioFocusDenied = { showToast("Audio is busy. Tap Play to try again.") },
+            requestAudioFocus = {
+                val focus = audioSession.request()
+                waitingForAudioFocus = focus == PlayerAudioSession.Focus.WAITING
+                focus == PlayerAudioSession.Focus.GRANTED
+            },
+            onAudioFocusDenied = {
+                showToast(if (waitingForAudioFocus) "Waiting for audio focus…" else "Audio is busy. Tap Play to try again.")
+            },
             onBufferingProgress = { percent ->
                 if (!switchingMedia) uiState.update { it.copy(bufferingPercent = percent) }
             },
             onPositionUpdated = { pos, dur ->
-                if (!switchingMedia) uiState.update {
-                    it.copy(
-                        positionMs = pos,
-                        durationMs = if (dur > 0L) dur else it.durationMs
-                    )
+                if (!switchingMedia) {
+                    playbackPosition.value = pos
+                    if (dur > 0L) uiState.update { if (it.durationMs == dur) it else it.copy(durationMs = dur) }
                 }
-                if (!switchingMedia && uiState.value.sleepAtEpisodeEnd && dur > 0L) {
+                if (!switchingMedia && uiState.value.let { it.sleepAtEpisodeEnd && it.isPlaying && !it.isBuffering } && dur > 0L) {
                     val fade = ((dur - pos) / 4_000f).coerceIn(0f, 1f)
                     if (fade != sleepFadeMultiplier) applyVolumeFade(fade)
                 }
@@ -254,9 +277,15 @@ class PlayerActivity : ComponentActivity() {
             },
             onPlaybackStateChanged = { playing, buffering ->
                 updateScreenAwake(!switchingMedia && playing && !buffering)
+                if (!playing && sleepFadeMultiplier < 1f) applyVolumeFade(1f)
+                if (!switchingMedia && playing && foregroundResumed && backgroundAudioEnabled && !isVaultSession) {
+                    ensureBackgroundAudio()
+                }
                 if (!switchingMedia && playing && !openedForHistory) {
                     openedForHistory = true
                     finishedPlayback = false
+                    historyToken?.takeUnless { isVaultSession || (currentStream != null && !saveNetworkStream) }
+                        ?.let { app.playbackHistory.markReplayStarted(it) }
                     savePlaybackStateNow(includeStream = true)
                 }
                 if (!switchingMedia) uiState.update {
@@ -348,12 +377,14 @@ class PlayerActivity : ComponentActivity() {
             VlcXPlayerTheme(oledDarkMode = state.oledDarkMode, paletteId = state.paletteId) {
                 PlayerScreen(
                     state = state,
+                    playbackPosition = playbackPosition,
+                    sleepRemaining = sleepRemaining,
                     onAttachVlcLayout = { layout -> vlcController.attachVideoLayout(layout) },
                     onBack = ::handlePlayerBack,
                     onRetry = { reloadWithCurrentPosition(uiState.value.hwDecodingEnabled, retry = true) },
                     onToggleControls = { toggleControlsVisibility() },
                     onTogglePlayPause = {
-                        if (!switchingMedia && (vlcController.isPlaying ||
+                        if (!switchingMedia && (vlcController.isPlaying || waitingForAudioFocus ||
                             (uiState.value.isBuffering && vlcController.isPlayRequested()))) userPause()
                         else userPlay()
                     },
@@ -431,14 +462,17 @@ class PlayerActivity : ComponentActivity() {
                         searchRevision++
                         searchJob?.cancel()
                         uiState.update { it.copy(subtitleTool = it.subtitleTool.copy(languageIso3 = lang, candidates = emptyList(), titleMatches = emptyList(), isSearching = false, statusMessage = null)) }
-                        appSettings = appSettings.copy(subtitleLanguage = lang)
-                        lifecycleScope.launch {
+                        if (activeSeriesKey != null) rememberSeriesDefaults(perFile = true) { it.copy(language = lang) }
+                        else {
+                            appSettings = appSettings.copy(subtitleLanguage = lang)
+                            lifecycleScope.launch {
                             try {
                                 app.preferences.setSubtitleLanguage(lang)
                             } catch (cancelled: CancellationException) {
                                 throw cancelled
                             } catch (error: Exception) {
                                 app.reportStorageReadFailure(StorageArea.SETTINGS, error)
+                            }
                             }
                         }
                         val updated = uiState.value
@@ -461,7 +495,12 @@ class PlayerActivity : ComponentActivity() {
                             uiState.value.audioTracks.any { it.id == id }
                         ) {
                             if (calibrationInFlight) beginSubtitleChange()
-                            uiState.value.audioTracks.firstOrNull { it.id == id }?.let(vlcController::setAudioTrack)
+                            uiState.value.audioTracks.firstOrNull { it.id == id }?.let { track ->
+                                vlcController.setAudioTrack(track)
+                                if (track.id >= 0 && !track.name.matches(Regex("""(?i)(?:track|audio|audio track)\s*\d+"""))) {
+                                    rememberSeriesDefaults(perFile = true) { it.copy(audioTrackName = track.name) }
+                                }
+                            }
                             uiState.update { it.copy(
                                 currentAudioTrackId = id,
                                 subtitleTool = it.subtitleTool.copy(lastCalibration = null)
@@ -477,7 +516,8 @@ class PlayerActivity : ComponentActivity() {
                     },
                     onSelectSpeed = { spd ->
                         if (!switchingMedia) {
-                            sessionSpeed = spd
+                            episodeSpeed.setSessionSpeed(spd)
+                            rememberSeriesDefaults { it.copy(speed = spd) }
                             vlcController.setPlaybackSpeed(spd)
                             uiState.update { it.copy(playbackSpeed = spd, activeSheet = ActiveSheet.NONE) }
                             showToast("Speed ${spd}x")
@@ -485,6 +525,7 @@ class PlayerActivity : ComponentActivity() {
                     },
                     onSelectAspectMode = { mode -> applyAspectMode(mode) },
                     onSetSleepTimerMinutes = { mins -> setSleepTimer(mins) },
+                    onToggleBackgroundAudio = ::setBackgroundAudio,
                     onToggleHwDecoding = { enabled ->
                         uiState.update { it.copy(hwDecodingEnabled = enabled, errorMessage = null) }
                         lifecycleScope.launch {
@@ -513,7 +554,7 @@ class PlayerActivity : ComponentActivity() {
         if (rejectPinnedVaultIntent(intent)) return
         savePlaybackStateNow()
         setIntent(intent)
-        sessionSpeed = null
+        episodeSpeed.resetSession()
         frameworkRestore = false
         parseIntentPlaylist(intent)
         if (playlistUris.isEmpty()) {
@@ -551,7 +592,9 @@ class PlayerActivity : ComponentActivity() {
     private fun onPlayerResumed() {
         foregroundResumed = true
         hideSystemBars()
+        vlcController.setAudioWithoutVideoOutput(false)
         vlcController.setHostPlaybackActive(true)
+        if (backgroundAudioEnabled && !isVaultSession && uiState.value.uriString.isNotBlank()) ensureBackgroundAudio()
         updateScreenAwake(uiState.value.isPlaying && !uiState.value.isBuffering)
         resumeAfterSubtitlePicker()
         updateTransportControls()
@@ -567,9 +610,10 @@ class PlayerActivity : ComponentActivity() {
         foregroundResumed = false
         updateScreenAwake(false)
         savePlaybackStateNow()
-        if (::vlcController.isInitialized && (isVaultSession || (!isInPictureInPictureMode && !requestingPip))) {
+        if (::vlcController.isInitialized && !mayUseAudio()) {
             vlcController.setHostPlaybackActive(false)
             cancelUpNext()
+            waitingForAudioFocus = false
             resumeOnAudioFocus = false
             audioSession.abandon()
         }
@@ -578,12 +622,17 @@ class PlayerActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        val keepAudio = canKeepBackgroundAudio()
         if (::vlcController.isInitialized) {
-            vlcController.setHostPlaybackActive(false)
+            vlcController.setAudioWithoutVideoOutput(keepAudio)
+            if (!keepAudio) vlcController.setHostPlaybackActive(false)
             vlcController.stopVideoOutput()
         }
-        resumeOnAudioFocus = false
-        if (::audioSession.isInitialized) audioSession.abandon()
+        if (!keepAudio) {
+            waitingForAudioFocus = false
+            resumeOnAudioFocus = false
+            if (::audioSession.isInitialized) audioSession.abandon()
+        }
         updateTransportControls()
         super.onStop()
         if (isVaultSession && !isChangingConfigurations && !isFinishing && !pickingSubtitle) {
@@ -602,6 +651,7 @@ class PlayerActivity : ComponentActivity() {
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         requestingPip = false
+        pipActionSignature = null
         if (isInPictureInPictureMode && isVaultSession) {
             // Defensive backstop for a platform-driven PiP transition racing a new intent.
             switchingMedia = true
@@ -619,7 +669,7 @@ class PlayerActivity : ComponentActivity() {
         }
         uiState.update { it.copy(isInPipMode = isInPictureInPictureMode) }
         if (::vlcController.isInitialized) {
-            vlcController.setHostPlaybackActive(foregroundResumed || (isInPictureInPictureMode && !isVaultSession))
+            vlcController.setHostPlaybackActive(mayUseAudio())
         }
         updateScreenAwake(uiState.value.isPlaying && !uiState.value.isBuffering)
         updateTransportControls()
@@ -636,7 +686,7 @@ class PlayerActivity : ComponentActivity() {
         outState.putInt("velo.localIndex", local.indexOf(currentIndex))
         outState.putInt("velo.sessionIndex", currentIndex)
         if (::vlcController.isInitialized && !switchingMedia) {
-            outState.putBoolean("velo.localPaused", !vlcController.isPlayRequested() && !resumeOnAudioFocus)
+            outState.putBoolean("velo.localPaused", !vlcController.isPlayRequested() && !resumeOnAudioFocus && !waitingForAudioFocus)
         }
     }
 
@@ -685,6 +735,16 @@ class PlayerActivity : ComponentActivity() {
             uiState.update { it.copy(uriString = "", title = "", subtitleTool = SubtitleToolState()) }
         }
         isVaultSession = nextVaultSession
+        if (isVaultSession) {
+            // A public foreground service/transport may never outlive a switch to Vault.
+            waitingForAudioFocus = false
+            resumeOnAudioFocus = false
+            if (::audioSession.isInitialized) {
+                audioSession.stopBackground()
+                audioSession.abandon()
+            }
+            if (::vlcController.isInitialized) vlcController.setAudioWithoutVideoOutput(false)
+        }
         uiState.update { it.copy(isVaultSession = isVaultSession) }
         updateTransportControls()
         if (isVaultSession) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -729,17 +789,21 @@ class PlayerActivity : ComponentActivity() {
             !permitResume || duringRestore -> null
             automaticAdvance && uiState.value.uriString == uriStr -> historyToken
             automaticAdvance && stream != null -> null
-            else -> app.playbackHistory.open(uriStr)
+            else -> app.playbackHistory.open(uriStr, intentionalReplay = !automaticAdvance)
         }
         switchingMedia = true
         cancelUpNext()
         vlcController.clearInput()
+        if (waitingForAudioFocus) audioSession.abandon()
+        waitingForAudioFocus = false
         resumeOnAudioFocus = false
         // Keep an acquired grant during an intentional episode transition in PiP;
         // Android 15 can deny a new focus request to non-top windows.
         if (!mayUseAudio()) audioSession.abandon()
         if (uiState.value.sleepAtEpisodeEnd) sleepFadeMultiplier = 1f
         resetPerVideoBoost()
+        activeSeriesKey = null
+        pendingSeriesSubtitleDelay = null
         localScanFinished = false
         localMatchViable = false
         updateScreenAwake(false)
@@ -752,10 +816,11 @@ class PlayerActivity : ComponentActivity() {
         autoEligibleSubtitleRevision = beginSubtitleChange()
         val revision = ++mediaRevision
         searchRevision++
+        playbackPosition.value = 0L
         uiState.update { it.copy(
             isPlaying = false, isBuffering = true, bufferingPercent = null, isSeekable = false,
             title = "", uriString = "", errorMessage = null,
-            positionMs = 0L, durationMs = 0L,
+            durationMs = 0L,
             hasPrevious = currentIndex > 0, hasNext = currentIndex < playlistUris.lastIndex,
             mediaToken = it.mediaToken + 1, activeSheet = ActiveSheet.NONE,
             audioTracks = emptyList(), subtitleTracks = emptyList(), chapters = emptyList(),
@@ -791,6 +856,17 @@ class PlayerActivity : ComponentActivity() {
             null
         }
         val parsed = MediaFilenameParser.parse(title)
+        val scopedSeries = if (appSettings.useSeriesPlaybackDefaults && !isVaultSession && stream == null)
+            SeriesPlaybackKey.fromFilename(title) else null
+        val (series, preferredTracks) = if (scopedSeries == null) null to null else try {
+            withTimeoutOrNull(400L) {
+                app.preferences.seriesPlaybackDefaults(scopedSeries) to app.preferences.fileTrackDefaults(uriStr)
+            } ?: (null to null)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null to null
+        }
 
         val validSubPath = saved?.externalSubtitlePath?.takeUnless { it.startsWith("track:") }
             ?.takeIf { File(it).isFile }
@@ -813,18 +889,20 @@ class PlayerActivity : ComponentActivity() {
             else -> null
         }
         pendingRestoredTrack = savedTrack?.takeIf { it >= 0 }
+        activeSeriesKey = scopedSeries
+        pendingSeriesSubtitleDelay = series?.subtitleDelayMs.takeIf { saved == null && trackChoice != "track:-1" }
         val savedSubtitleDelay = if ((savedTrack != null && savedTrack >= 0) || validSubPath != null) {
             saved?.subtitleDelayMs ?: 0L
-        } else 0L
+        } else pendingSeriesSubtitleDelay ?: 0L
         finishedPlayback = saved?.completed == true
-        val nextSpeed = sessionSpeed ?: (saved?.playbackSpeed ?: 1.0f).also { sessionSpeed = it }
+        val nextSpeed = episodeSpeed.startEpisode(saved?.playbackSpeed, series?.speed)
+        playbackPosition.value = saved?.positionMs ?: 0L
         switchingMedia = false
 
         uiState.update {
             it.copy(
                 title = title,
                 uriString = uriStr,
-                positionMs = saved?.positionMs ?: 0L,
                 durationMs = saved?.durationMs ?: 0L,
                 subtitleDelayMs = savedSubtitleDelay,
                 audioDelayMs = saved?.audioDelayMs ?: 0L,
@@ -837,7 +915,7 @@ class PlayerActivity : ComponentActivity() {
                     query = parsed.cleanTitle,
                     seasonInput = parsed.season?.toString().orEmpty(),
                     episodeInput = parsed.episode?.toString().orEmpty(),
-                    languageIso3 = it.subtitleTool.languageIso3.ifBlank { appSettings.subtitleLanguage },
+                    languageIso3 = preferredTracks?.language ?: series?.language ?: appSettings.subtitleLanguage,
                     activeExternalSrtPath = validSubPath,
                     activeExternalSrtName = validSubPath?.let { p -> File(p).name },
                     activeSrtCues = existingCues
@@ -854,6 +932,7 @@ class PlayerActivity : ComponentActivity() {
             audioDelayMs = saved?.audioDelayMs ?: 0L,
             playbackSpeed = nextSpeed,
             paused = startPaused,
+            audioTrack = (preferredTracks?.audioTrackName ?: series?.audioTrackName)?.let { TrackOption(-1, it) },
             subtitleOptions = appSettings.subtitleAppearance.vlcOptions()
         )
 
@@ -874,7 +953,7 @@ class PlayerActivity : ComponentActivity() {
         val initialMedia = mediaRevision
         val initialLanguage = uiState.value.subtitleTool.languageIso3
         localSubScanJob = lifecycleScope.launch {
-            val matches = runCatching {
+            val matches = recoverableResult {
                 LocalSubtitleMatcher.findMatchingSubtitles(
                     context = this@PlayerActivity,
                     videoUri = videoUri,
@@ -934,9 +1013,9 @@ class PlayerActivity : ComponentActivity() {
             delay(750L)
             if (!stillEligible()) return@launch
             autoAttemptedRevision = media
-            val result = runCatching {
+            val result = recoverableResult {
                 withTimeoutOrNull(10_000L) {
-                    subtitleRepo.findAutomaticSubtitle(uri, state.subtitleTool.languageIso3, appSettings)
+                    subtitleRepo.findAutomaticSubtitle(uri, state.subtitleTool.languageIso3, appSettings, state.title)
                 }
             }.getOrNull()
             currentCoroutineContext().ensureActive()
@@ -966,7 +1045,7 @@ class PlayerActivity : ComponentActivity() {
 
             val cues = withContext(Dispatchers.IO) { SrtParser.parse(cachedFile) }
             if (revision != subtitleRevision || !attachChecked(cachedFile)) return@launch
-            val delayMs = manualDelayEdits.delayForNewSubtitle(delayRevision, uiState.value.subtitleDelayMs)
+            val delayMs = selectedSubtitleDelay(delayRevision)
             vlcController.setSubtitleDelayMs(delayMs)
 
             uiState.update {
@@ -1129,7 +1208,7 @@ class PlayerActivity : ComponentActivity() {
                 )
             }
 
-            val bundle = runCatching {
+            val bundle = recoverableResult {
                 subtitleRepo.searchSubtitles(
                     videoUri = state.uriString.takeIf { it.isNotBlank() && currentStream == null }?.let { Uri.parse(it) },
                     rawFilename = state.title,
@@ -1205,7 +1284,7 @@ class PlayerActivity : ComponentActivity() {
                 }
                 if (!attachChecked(srtFile)) return@launch
                 val delayChanged = manualDelayEdits.changedSince(delayRevision)
-                val delayMs = manualDelayEdits.delayForNewSubtitle(delayRevision, uiState.value.subtitleDelayMs)
+                val delayMs = selectedSubtitleDelay(delayRevision)
                 vlcController.setSubtitleDelayMs(delayMs)
 
                 uiState.update {
@@ -1219,13 +1298,13 @@ class PlayerActivity : ComponentActivity() {
                             activeSrtCues = cues,
                             activeSubtitleFpsHint = candidate.fps,
                             lastCalibration = null,
-                            statusMessage = if (automatic) "Attached an exact online subtitle match."
+                            statusMessage = if (automatic) "Matching subtitle attached."
                                 else "Subtitle loaded (${cues.size} cues)."
                         )
                     )
                 }
                 savePlaybackStateNow()
-                if (!automatic) showToast("Subtitle applied!")
+                showToast(if (automatic) "Matching subtitle attached" else "Subtitle applied!")
 
                 if (!delayChanged && appSettings.autoSyncOnDownload && !candidate.isHashMatch) {
                     runAutoCalibrationNow()
@@ -1271,14 +1350,14 @@ class PlayerActivity : ComponentActivity() {
                 )
             }
 
-            val cal = runCatching {
+            val cal = recoverableResult {
                 SubtitleAutoCalibrator.autoCalibrate(
                     context = this@PlayerActivity,
                     videoUri = Uri.parse(state.uriString),
                     srtFile = srtFile,
                     videoFps = state.videoFps,
                     subtitleFpsHint = state.subtitleTool.activeSubtitleFpsHint,
-                    currentPositionMs = state.positionMs,
+                    currentPositionMs = playbackPosition.value,
                     durationMs = state.durationMs,
                     playingAudioOrdinal = audioOrdinal,
                     onProgress = { msg ->
@@ -1367,6 +1446,32 @@ class PlayerActivity : ComponentActivity() {
         showToast("Synced! Delay ${sign}${offset} ms")
     }
 
+    private fun selectedSubtitleDelay(delayRevision: Long): Long {
+        val inherited = pendingSeriesSubtitleDelay
+        pendingSeriesSubtitleDelay = null
+        return if (inherited != null && !manualDelayEdits.changedSince(delayRevision)) inherited
+            else manualDelayEdits.delayForNewSubtitle(delayRevision, uiState.value.subtitleDelayMs)
+    }
+
+    private fun rememberSeriesDefaults(
+        perFile: Boolean = false,
+        change: (SeriesPlaybackDefaults) -> SeriesPlaybackDefaults
+    ) {
+        val key = activeSeriesKey ?: return
+        val uri = uiState.value.uriString.takeIf(String::isNotBlank) ?: return
+        if (switchingMedia || isVaultSession) return
+        lifecycleScope.launch {
+            try {
+                if (perFile) app.preferences.updateFileTrackDefaults(uri, change)
+                app.preferences.updateSeriesPlaybackDefaults(key, change)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                app.reportStorageReadFailure(StorageArea.SETTINGS, error)
+            }
+        }
+    }
+
     private fun adjustSubtitleDelay(deltaMs: Long) {
         setSubtitleDelay(uiState.value.subtitleDelayMs + deltaMs)
     }
@@ -1374,6 +1479,8 @@ class PlayerActivity : ComponentActivity() {
     private fun setSubtitleDelay(delayMs: Long) {
         if (switchingMedia) return
         manualDelayEdits.recordEdit()
+        pendingSeriesSubtitleDelay = null
+        rememberSeriesDefaults { it.copy(subtitleDelayMs = delayMs) }
         vlcController.setSubtitleDelayMs(delayMs)
         uiState.update { it.copy(
             subtitleDelayMs = delayMs, subtitleTool = it.subtitleTool.copy(lastCalibration = null)
@@ -1452,23 +1559,22 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
+    private fun pipParams(): PictureInPictureParams {
+        val state = uiState.value
+        val w = state.videoWidth.takeIf { it > 0 } ?: 16
+        val h = state.videoHeight.takeIf { it > 0 } ?: 9
+        val aspect = (w.toDouble() / h).coerceIn(1.0 / 2.39, 2.39)
+        return PictureInPictureParams.Builder()
+            .setAspectRatio(Rational((aspect * 1000).toInt(), 1000))
+            .setActions(audioSession.pipActions(state).take(maxNumPictureInPictureActions))
+            .build()
+    }
+
     private fun enterPipIfSupported() {
         if (isVaultSession || switchingMedia || isFinishing || isDestroyed) return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val w = uiState.value.videoWidth.takeIf { it > 0 } ?: 16
-            val h = uiState.value.videoHeight.takeIf { it > 0 } ?: 9
-            val ratio = Rational(w, h)
-            val clampedRatio = when {
-                ratio.toFloat() < 0.5f -> Rational(1, 2)
-                ratio.toFloat() > 2.3f -> Rational(23, 10)
-                else -> ratio
-            }
-            val params = PictureInPictureParams.Builder()
-                .setAspectRatio(clampedRatio)
-                .build()
-            requestingPip = true
-            if (!runCatching { enterPictureInPictureMode(params) }.getOrDefault(false)) requestingPip = false
-        }
+        requestingPip = true
+        val entered = runCatching { enterPictureInPictureMode(pipParams()) }.getOrDefault(false)
+        if (!entered) requestingPip = false
     }
 
     private fun updateScreenAwake(playbackActive: Boolean) {
@@ -1531,22 +1637,82 @@ class PlayerActivity : ComponentActivity() {
         return target.displayPercent
     }
 
-    private fun mayUseAudio(): Boolean =
-        foregroundResumed || (!isVaultSession && (isInPictureInPictureMode || requestingPip))
+    private fun canKeepBackgroundAudio(): Boolean = ::audioSession.isInitialized && mayPlayInBackground(
+        vault = isVaultSession, enabled = backgroundAudioEnabled, serviceRunning = audioSession.hasBackground()
+    )
+
+    private fun mayUseAudio(): Boolean = foregroundResumed ||
+        (!isVaultSession && (isInPictureInPictureMode || requestingPip || canKeepBackgroundAudio()))
+
+    private fun ensureBackgroundAudio(): Boolean {
+        if (isVaultSession || !foregroundResumed || !backgroundAudioEnabled) return false
+        if (!audioSession.startBackground()) {
+            backgroundAudioEnabled = false
+            uiState.update { it.copy(backgroundAudio = false) }
+            showToast("Android could not start background audio.")
+            return false
+        }
+        return true
+    }
+
+    private fun setBackgroundAudio(enabled: Boolean) {
+        if (isVaultSession || !foregroundResumed) return
+        backgroundAudioEnabled = enabled
+        uiState.update { it.copy(backgroundAudio = enabled) }
+        if (enabled) ensureBackgroundAudio() else audioSession.stopBackground()
+    }
+
+    private fun onTransportCommand(command: String) {
+        if (isVaultSession || !::vlcController.isInitialized) return
+        when (command) {
+            PlayerAudioSession.BACKGROUND_ENDED -> {
+                if (!foregroundResumed && !isInPictureInPictureMode) {
+                    userPause()
+                    vlcController.setAudioWithoutVideoOutput(false)
+                    vlcController.setHostPlaybackActive(false)
+                    updateTransportControls()
+                }
+            }
+            PlayerAudioSession.STOP_BACKGROUND -> {
+                userPause()
+                backgroundAudioEnabled = false
+                uiState.update { it.copy(backgroundAudio = false) }
+                audioSession.stopBackground()
+            }
+            else -> if (mayUseAudio()) when (command) {
+                PlayerAudioSession.PLAY -> userPlay()
+                PlayerAudioSession.PAUSE -> userPause()
+                PlayerAudioSession.PREVIOUS -> previousOrRestart()
+                PlayerAudioSession.NEXT -> nextNow()
+            }
+        }
+    }
 
     private fun updateTransportControls() {
-        if (::audioSession.isInitialized) audioSession.update(uiState.value, mayUseAudio())
+        if (!::audioSession.isInitialized) return
+        val state = uiState.value
+        audioSession.update(state, mayUseAudio(), playbackPosition.value)
+        if (isInPictureInPictureMode && !isVaultSession) {
+            val signature = "${state.isPlaying}:${state.waitingForAudioFocus}:${state.isBuffering}:${state.isPlayRequested}:${state.hasPrevious}:${state.hasNext}:${state.isSeekable}:${state.videoWidth}:${state.videoHeight}"
+            if (signature != pipActionSignature) {
+                pipActionSignature = signature
+                runCatching { setPictureInPictureParams(pipParams()) }
+            }
+        }
     }
 
     private fun pauseForOtherAudio(resume: Boolean) {
         val intended = !switchingMedia && (vlcController.isPlaying ||
             (uiState.value.isBuffering && vlcController.isPlayRequested()))
         resumeOnAudioFocus = resume && (intended || resumeOnAudioFocus) && mayUseAudio()
+        if (!resume) waitingForAudioFocus = false
         if (intended) vlcController.pause()
+        if (sleepFadeMultiplier < 1f) applyVolumeFade(1f)
     }
 
     private fun userPlay() {
         if (switchingMedia || !mayUseAudio() || uiState.value.uriString.isBlank()) return
+        waitingForAudioFocus = false
         resumeOnAudioFocus = false
         if (finishedPlayback) {
             cancelUpNext()
@@ -1555,9 +1721,11 @@ class PlayerActivity : ComponentActivity() {
     }
 
     private fun userPause() {
+        waitingForAudioFocus = false
         resumeOnAudioFocus = false
         cancelUpNext()
         vlcController.pause()
+        if (sleepFadeMultiplier < 1f) applyVolumeFade(1f)
         audioSession.abandon()
         updateScreenAwake(false)
     }
@@ -1583,6 +1751,10 @@ class PlayerActivity : ComponentActivity() {
 
     private fun nextNow() {
         cancelUpNext()
+        if (uiState.value.sleepAtEpisodeEnd) {
+            uiState.update { it.copy(sleepAtEpisodeEnd = false) }
+            if (sleepFadeMultiplier < 1f) applyVolumeFade(1f)
+        }
         playIndex(currentIndex + 1)
     }
 
@@ -1629,7 +1801,8 @@ class PlayerActivity : ComponentActivity() {
         sleepTimerJob?.cancel()
         if (sleepFadeMultiplier < 1f) applyVolumeFade(1f)
         val atEnd = minutes == 0
-        uiState.update { it.copy(sleepAtEpisodeEnd = atEnd, sleepTimerRemainingSec = null) }
+        sleepRemaining.value = null
+        uiState.update { it.copy(sleepAtEpisodeEnd = atEnd, sleepTimerSelectedMinutes = minutes?.takeIf { it > 0 }) }
         if (minutes == null || atEnd) {
             if (atEnd) cancelUpNext()
             showToast(if (atEnd) "Sleep timer: end of video" else "Sleep timer off")
@@ -1640,15 +1813,17 @@ class PlayerActivity : ComponentActivity() {
             var remaining = minutes * 60_000L
             var lastTick = SystemClock.elapsedRealtime()
             while (remaining > 0L) {
-                uiState.update { it.copy(sleepTimerRemainingSec = ((remaining + 999L) / 1_000L).toInt()) }
+                sleepRemaining.value = ((remaining + 999L) / 1_000L).toInt()
                 delay(250L)
                 val now = SystemClock.elapsedRealtime()
-                if (uiState.value.let { it.isPlaying && !it.isBuffering }) remaining -= now - lastTick
+                val active = uiState.value.let { it.isPlaying && !it.isBuffering }
+                if (active) remaining -= now - lastTick
                 lastTick = now
-                val fade = (remaining / 4_000f).coerceIn(0f, 1f)
+                val fade = if (active) (remaining / 4_000f).coerceIn(0f, 1f) else 1f
                 if (fade != sleepFadeMultiplier) applyVolumeFade(fade)
             }
-            uiState.update { it.copy(sleepTimerRemainingSec = null) }
+            sleepRemaining.value = null
+            uiState.update { it.copy(sleepTimerSelectedMinutes = null) }
             userPause()
             applyVolumeFade(1f)
             showToast("Sleep timer paused playback")
@@ -1715,7 +1890,7 @@ class PlayerActivity : ComponentActivity() {
                 externalSubtitlePath = selection,
                 subtitleDelayMs = state.subtitleDelayMs,
                 audioDelayMs = state.audioDelayMs,
-                playbackSpeed = state.playbackSpeed,
+                playbackSpeed = episodeSpeed.checkpointSpeed,
                 completed = completed,
                 hasPlayed = true,
                 lastPlayedAt = System.currentTimeMillis()

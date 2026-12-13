@@ -59,6 +59,20 @@ class VaultBackupSwitchTest {
         } finally { dir.deleteRecursively() }
     }
 
+    @Test fun interruptedOwnStagesCanRetryWithoutTreatingFinishedArchivesAsEmpty() {
+        val standard = checkNotNull(VaultBackupDocuments.classify("copy.veLO"))
+        val stage = checkNotNull(VaultBackupDocuments.classify("Velo-99111111-1111-1111-1111-111111111111.velo-pending"))
+        assertNull(VaultBackupDocuments.classify("just-a-name.velo-pending"))
+        assertEquals(standard, VaultBackupDocuments.classify("document.velo.bin"))
+        assertTrue(VaultBackupDocuments.needsExistingCode(standard, 0L))
+        assertTrue(VaultBackupDocuments.needsExistingCode(stage, null))
+        assertTrue(VaultBackupDocuments.needsExistingCode(stage, 40L))
+        assertFalse(VaultBackupDocuments.needsExistingCode(stage, 0L))
+        assertTrue(VaultBackupDocuments.canSkipTruncation(stage, false))
+        assertTrue(VaultBackupDocuments.canSkipTruncation(standard, true))
+        assertFalse(VaultBackupDocuments.canSkipTruncation(standard, false))
+    }
+
     @Test fun unknownLegacyVideoWildcardCanStillBeBackedUpWithoutInventingAFormat() {
         val data = byteArrayOf(0, 0, 0, 24) + "ftypisom".toByteArray() + ByteArray(300)
         val source = File.createTempFile("vault_legacy", ".vlt")

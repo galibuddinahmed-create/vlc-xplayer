@@ -3,6 +3,7 @@ package com.vlcxplayer.app.data.local
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertNotNull
 import org.junit.Test
 
 class PortableBackupTest {
@@ -23,6 +24,30 @@ class PortableBackupTest {
         assertEquals(sample, PortableBackupCodec.decode(payload.inputStream()))
     }
 
+    @Test fun readsV1AndFullV2AndNeverAcceptsInvalidStreamSchemes() {
+        val v1 = sample.copy(version = 1)
+        assertEquals(v1, PortableBackupCodec.decode(PortableBackupCodec.encode(v1).inputStream()))
+        val validStream = StreamHistoryEntity("https://example.invalid/watch?token=test", "ignored title", 42L)
+        val full = sample.copy(extras = PortableExtras("owner-key", "subdl-key",
+            "content://provider/tree/subs", listOf(validStream)))
+        val extras = assertNotNullAndGet(PortableBackupCodec.decode(PortableBackupCodec.encode(full).inputStream()).extras)
+        assertEquals("owner-key", extras.openSubtitlesKey)
+        assertEquals("content://provider/tree/subs", extras.subtitleFolderUri)
+        assertEquals(validStream.url, extras.streams.single().url)
+        assertEquals("https://example.invalid", extras.streams.single().title)
+        assertFalse(extras.toString().contains("owner-key"))
+        val unsafe = sample.copy(extras = PortableExtras(streams =
+            listOf(validStream.copy(url = "file:///private/data"))))
+        assertThrows(IllegalArgumentException::class.java) {
+            PortableBackupCodec.decode(PortableBackupCodec.encode(unsafe).inputStream())
+        }
+    }
+
+    private fun <T : Any> assertNotNullAndGet(value: T?): T {
+        assertNotNull(value)
+        return requireNotNull(value)
+    }
+
     @Test fun rejectsDuplicateMediaAndExcessiveFileSize() {
         assertThrows(IllegalArgumentException::class.java) {
             PortableBackupCodec.decode(PortableBackupCodec.encode(sample.copy(history = listOf(row, row))).inputStream())
@@ -34,7 +59,7 @@ class PortableBackupTest {
 
     @Test fun rejectsUnsupportedVersionsAndInvalidPosition() {
         assertThrows(IllegalArgumentException::class.java) {
-            PortableBackupCodec.decode(PortableBackupCodec.encode(sample.copy(version = 2)).inputStream())
+            PortableBackupCodec.decode(PortableBackupCodec.encode(sample.copy(version = 3)).inputStream())
         }
         assertThrows(IllegalArgumentException::class.java) {
             val invalid = sample.copy(history = listOf(row.copy(position = 500000L)))

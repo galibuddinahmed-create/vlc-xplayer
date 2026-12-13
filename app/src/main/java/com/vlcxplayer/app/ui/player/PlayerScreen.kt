@@ -54,6 +54,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -76,6 +77,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.zIndex
 import com.vlcxplayer.app.data.media.Formatters
 import com.vlcxplayer.app.data.subtitle.LocalSubtitleCandidate
 import com.vlcxplayer.app.data.subtitle.OnlineSubtitleCandidate
@@ -93,6 +95,7 @@ import com.vlcxplayer.app.ui.theme.AccentText
 import com.vlcxplayer.app.ui.theme.XTextPrimary
 import com.vlcxplayer.app.ui.theme.XTextSecondary
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import org.videolan.libvlc.util.VLCVideoLayout
 import kotlin.math.abs
 
@@ -101,6 +104,8 @@ private enum class GestureMode { NONE, BRIGHTNESS, VOLUME, SEEK }
 @Composable
 fun PlayerScreen(
     state: PlayerUiState,
+    playbackPosition: StateFlow<Long>,
+    sleepRemaining: StateFlow<Int?>,
     onAttachVlcLayout: (VLCVideoLayout) -> Unit,
     onBack: () -> Unit,
     onRetry: () -> Unit,
@@ -140,6 +145,7 @@ fun PlayerScreen(
     onSelectSpeed: (Float) -> Unit,
     onSelectAspectMode: (AspectMode) -> Unit,
     onSetSleepTimerMinutes: (Int?) -> Unit,
+    onToggleBackgroundAudio: (Boolean) -> Unit,
     onToggleHwDecoding: (Boolean) -> Unit
 ) {
     var containerSize by remember { mutableStateOf(IntSize.Zero) }
@@ -231,7 +237,7 @@ fun PlayerScreen(
                                     gestureMode = GestureMode.NONE
                                     return@detectDragGestures
                                 }
-                                seekStartPositionMs = latestState.positionMs
+                                seekStartPositionMs = playbackPosition.value
                                 seekDeltaMs = 0L
                                 pendingGestureX = 0f
                                 pendingGestureY = 0f
@@ -533,8 +539,8 @@ fun PlayerScreen(
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = if (state.isPlaying || (state.isBuffering && state.isPlayRequested)) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                contentDescription = if (state.isPlaying || (state.isBuffering && state.isPlayRequested)) "Pause" else "Play",
+                                imageVector = if (state.isPlaying || state.waitingForAudioFocus || (state.isBuffering && state.isPlayRequested)) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                contentDescription = if (state.isPlaying || state.waitingForAudioFocus || (state.isBuffering && state.isPlayRequested)) "Pause" else "Play",
                                 tint = Color.White,
                                 modifier = Modifier.size(38.dp)
                             )
@@ -553,7 +559,8 @@ fun PlayerScreen(
                         .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xE0000000))))
                         .padding(horizontal = 16.dp, vertical = 12.dp)
                 ) {
-                    val effectivePos = if (isScrubbingSlider) sliderPositionMs.toLong() else state.positionMs
+                    val positionMs by playbackPosition.collectAsState()
+                    val effectivePos = if (isScrubbingSlider) sliderPositionMs.toLong() else positionMs
                     val maxDuration = state.durationMs.coerceAtLeast(1L)
 
                     Row(
@@ -611,7 +618,7 @@ fun PlayerScreen(
                         }
 
                         Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                            if (state.hasPrevious || (canSeek && state.positionMs > 5_000L)) {
+                            if (state.hasPrevious || (canSeek && positionMs > 5_000L)) {
                                 GlassCircleButton(onClick = onPrevious, size = 38.dp) {
                                     Icon(Icons.Default.SkipPrevious, contentDescription = "Previous", tint = Color.White, modifier = Modifier.size(20.dp))
                                 }
@@ -637,28 +644,8 @@ fun PlayerScreen(
         }
 
         if (!state.isInPipMode && !state.isLocked && state.activeSheet == ActiveSheet.NONE) {
-            state.upNextInSeconds?.let { seconds ->
-                Column(
-                    modifier = Modifier.align(Alignment.Center).padding(16.dp).clip(RoundedCornerShape(10.dp))
-                        .background(XHudScrim).padding(14.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Text("Up next in ${seconds}s", fontWeight = FontWeight.SemiBold, color = Color.White)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = onCancelUpNext) { Text("Cancel") }
-                        Button(onClick = onNext) { Text("Play next") }
-                    }
-                }
-            }
-            if (state.controlsVisible || (state.sleepTimerRemainingSec ?: Int.MAX_VALUE) <= 15) {
-                val sleep = state.sleepTimerRemainingSec?.let { "Sleep: ${it / 60}m ${it % 60}s" }
-                    ?: if (state.sleepAtEpisodeEnd) "Sleep: end of video" else null
-                sleep?.let {
-                    Text(it, color = Color.White, fontSize = 12.sp,
-                        modifier = Modifier.align(Alignment.TopCenter).padding(top = 62.dp)
-                            .clip(RoundedCornerShape(5.dp)).background(XHudScrim).padding(6.dp))
-                }
-            }
+            SleepNotice(sleepRemaining, state.sleepAtEpisodeEnd, state.controlsVisible,
+                Modifier.align(Alignment.TopCenter).padding(top = 62.dp))
         }
 
         // 8. Bottom Sheets
@@ -682,6 +669,7 @@ fun PlayerScreen(
                     when (state.activeSheet) {
                         ActiveSheet.SUBTITLES -> SubtitleSearchAndSyncSheet(
                             state = state,
+                            currentPlaybackPosition = { playbackPosition.value },
                             onClose = { onOpenSheet(ActiveSheet.NONE) },
                             onSelectSubtitleTrack = onSelectSubtitleTrack,
                             onSelectLocalSubtitle = onSelectLocalSubtitle,
@@ -713,6 +701,8 @@ fun PlayerScreen(
                             state = state,
                             onSelectAspectMode = onSelectAspectMode,
                             onSetSleepTimerMinutes = onSetSleepTimerMinutes,
+                            sleepRemaining = sleepRemaining,
+                            onToggleBackgroundAudio = onToggleBackgroundAudio,
                             onToggleHwDecoding = onToggleHwDecoding,
                             onResetBrightness = onResetBrightness,
                             onSeekChapter = { onSeekTo(it, state.mediaToken); onOpenSheet(ActiveSheet.NONE) },
@@ -723,7 +713,31 @@ fun PlayerScreen(
                 }
             }
         }
+        if (!state.isInPipMode) state.upNextInSeconds?.let { seconds ->
+            val compact = state.isLocked || state.activeSheet != ActiveSheet.NONE
+            Row(
+                modifier = Modifier.align(if (compact) Alignment.TopCenter else Alignment.Center)
+                    .zIndex(10f).padding(12.dp).clip(RoundedCornerShape(10.dp))
+                    .background(XHudScrim).padding(horizontal = 12.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("Up next in ${seconds}s", fontWeight = FontWeight.SemiBold, color = Color.White)
+                OutlinedButton(onClick = onCancelUpNext) { Text("Cancel") }
+                if (!compact) Button(onClick = onNext) { Text("Play next") }
+            }
+        }
     }
+}
+
+@Composable
+private fun SleepNotice(remaining: StateFlow<Int?>, atEnd: Boolean, controlsVisible: Boolean, modifier: Modifier) {
+    val seconds by remaining.collectAsState()
+    if (!controlsVisible && (seconds ?: Int.MAX_VALUE) > 15) return
+    val label = seconds?.let { "Sleep: ${it / 60}m ${it % 60}s" }
+        ?: if (atEnd) "Sleep: end of video" else return
+    Text(label, color = Color.White, fontSize = 12.sp,
+        modifier = modifier.clip(RoundedCornerShape(5.dp)).background(XHudScrim).padding(6.dp))
 }
 
 @Composable

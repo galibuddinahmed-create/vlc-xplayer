@@ -15,10 +15,10 @@ class SubtitleDailyUseTest {
     @Test fun settingsDefaultToNoOnlineRequestsAndAppearanceRemainsBounded() {
         assertFalse(AppSettings().autoFetchOnlineSubtitles)
         assertEquals(
-            listOf("--sub-text-scale=160", "--freetype-background-color=0", "--freetype-background-opacity=128", "--sub-margin=0"),
+            listOf("--sub-text-scale=160", "--freetype-color=16777215", "--freetype-background-color=0", "--freetype-background-opacity=128", "--sub-margin=0"),
             SubtitleAppearance(1000, 50, -10).vlcOptions()
         )
-        assertEquals("--freetype-background-opacity=255", SubtitleAppearance(backgroundOpacityPct = 200).vlcOptions()[2])
+        assertEquals("--freetype-background-opacity=255", SubtitleAppearance(backgroundOpacityPct = 200).vlcOptions()[3])
     }
 
     @Test fun automaticSelectionRequiresAnUnambiguousExactHashAndExpectedLanguage() {

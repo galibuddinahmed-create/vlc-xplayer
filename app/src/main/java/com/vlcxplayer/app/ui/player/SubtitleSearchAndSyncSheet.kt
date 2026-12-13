@@ -96,6 +96,7 @@ import kotlinx.coroutines.withContext
 @Composable
 fun SubtitleSearchAndSyncSheet(
     state: PlayerUiState,
+    currentPlaybackPosition: () -> Long,
     onClose: () -> Unit,
     onSelectSubtitleTrack: (Int) -> Unit,
     onSelectLocalSubtitle: (LocalSubtitleCandidate) -> Unit,
@@ -190,6 +191,7 @@ fun SubtitleSearchAndSyncSheet(
                     )
                     2 -> AutoCalibrateTab(
                         state = state,
+                        currentPlaybackPosition = currentPlaybackPosition,
                         onRunAutoCalibration = onRunAutoCalibration,
                         onAdjustDelayBy = onAdjustDelayBy,
                         onResetDelay = onResetDelay,
@@ -549,6 +551,7 @@ private fun OnlineSearchTab(
 @Composable
 private fun AutoCalibrateTab(
     state: PlayerUiState,
+    currentPlaybackPosition: () -> Long,
     onRunAutoCalibration: () -> Unit,
     onAdjustDelayBy: (Long) -> Unit,
     onResetDelay: () -> Unit,
@@ -562,7 +565,7 @@ private fun AutoCalibrateTab(
     val path = subState.activeExternalSrtPath
     val isSrt = path?.substringAfterLast('.')?.equals("srt", ignoreCase = true) == true
     val canAnalyze = path != null && cues.isNotEmpty()
-    var capturedPosition by remember(state.uriString, path, cues) { mutableStateOf(state.positionMs) }
+    var capturedPosition by remember(state.uriString, path, cues) { mutableStateOf(currentPlaybackPosition()) }
     var capturedDelay by remember(state.uriString, path, cues) { mutableStateOf(state.subtitleDelayMs) }
     val nearbyCues = remember(cues, capturedPosition, capturedDelay) {
         nearbyDialogue(cues, capturedPosition, capturedDelay)
@@ -685,7 +688,7 @@ private fun AutoCalibrateTab(
                 )
                 if (nearbyCues.isNotEmpty()) {
                     SmallChipButton("Capture now", {
-                        capturedPosition = state.positionMs
+                        capturedPosition = currentPlaybackPosition()
                         capturedDelay = state.subtitleDelayMs
                     })
                 }

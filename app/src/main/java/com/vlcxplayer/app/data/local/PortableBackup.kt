@@ -2,6 +2,7 @@ package com.vlcxplayer.app.data.local
 
 import android.content.Context
 import android.net.Uri
+import android.provider.DocumentsContract
 import com.google.gson.Strictness
 import com.google.gson.stream.JsonReader
 import com.google.gson.stream.JsonToken
@@ -9,12 +10,16 @@ import com.google.gson.JsonObject
 import com.google.gson.JsonArray
 import com.google.gson.JsonParser
 import com.vlcxplayer.app.data.media.MediaStoreRepository
+import com.vlcxplayer.app.data.media.StreamAddress
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.InputStream
 
 private const val MAX_ROWS = 500
+private const val MAX_STREAMS = 20
 private const val MAX_BYTES = 2 * 1024 * 1024
 private const val MAX_OFFSET_MS = 3_600_000L
 
@@ -56,9 +61,31 @@ internal data class PortablePlayback(
     )
 }
 
-internal data class PortableBackup(val version: Int = 1, val settings: PortableSettings, val history: List<PortablePlayback>)
+/** Kept out of toString and never logged: provider tokens and URLs can both carry credentials. */
+internal class PortableExtras(
+    val openSubtitlesKey: String? = null,
+    val subDlKey: String? = null,
+    val subtitleFolderUri: String? = null,
+    val streams: List<StreamHistoryEntity> = emptyList()
+) {
+    val includesSecrets: Boolean get() = openSubtitlesKey != null || subDlKey != null || streams.isNotEmpty()
+}
 
-/** Explicit allowlist: no credentials, source URIs, stream URLs, document grants, or Vault records. */
+internal data class PortableBackup(
+    val version: Int = 2,
+    val settings: PortableSettings,
+    val history: List<PortablePlayback>,
+    val extras: PortableExtras? = null
+)
+
+internal class PortableImportResult(
+    val addedVideos: Int, val totalVideos: Int, val addedStreams: Int,
+    val needsFolderGrant: Boolean
+)
+
+internal class PortableImportPending : IllegalStateException()
+
+/** Explicit allowlist; even full export never contains Vault data, grants, or private subtitle files. */
 internal object PortableBackupCodec {
     fun encode(backup: PortableBackup): ByteArray = JsonObject().apply {
         addProperty("version", backup.version)
@@ -76,9 +103,25 @@ internal object PortableBackupCodec {
                     addProperty("textScalePct", subtitleAppearance.textScalePct)
                     addProperty("backgroundOpacityPct", subtitleAppearance.backgroundOpacityPct)
                     addProperty("bottomMarginPx", subtitleAppearance.bottomMarginPx)
+                    addProperty("textColor", subtitleAppearance.textColor.name)
                 })
             }
         })
+        backup.extras?.let { extras ->
+            add("extras", JsonObject().apply {
+                extras.openSubtitlesKey?.let { addProperty("openSubtitlesKey", it) }
+                extras.subDlKey?.let { addProperty("subDlKey", it) }
+                extras.subtitleFolderUri?.let { addProperty("subtitleFolderUri", it) }
+                add("streams", JsonArray().apply {
+                    extras.streams.forEach { stream ->
+                        add(JsonObject().apply {
+                            addProperty("url", stream.url)
+                            addProperty("addedAt", stream.addedAt)
+                        })
+                    }
+                })
+            })
+        }
         add("history", JsonArray().apply {
             backup.history.forEach { row ->
                 add(JsonObject().apply {
@@ -107,7 +150,9 @@ internal object PortableBackupCodec {
             reader.strictness = Strictness.STRICT
             JsonParser.parseReader(reader).asJsonObject.also { require(reader.peek() == JsonToken.END_DOCUMENT) }
         }
-        require(root.number("version") == 1L)
+        val version = root.number("version")
+        require(version == 1L || version == 2L)
+        require(version == 2L || !root.has("extras"))
         val s = root.getAsJsonObject("settings")
         val settings = PortableSettings(s.flag("oledDarkMode"), s.string("paletteId", 32)
             .also { require(it.matches(Regex("[A-Z0-9_]+"))) },
@@ -119,7 +164,8 @@ internal object PortableBackupCodec {
                 SubtitleAppearance(
                     style.number("textScalePct").also { require(it in 75..160) }.toInt(),
                     style.number("backgroundOpacityPct").also { require(it in 0..100) }.toInt(),
-                    style.number("bottomMarginPx").also { require(it in 0..160) }.toInt()
+                    style.number("bottomMarginPx").also { require(it in 0..160) }.toInt(),
+                    style.optionalString("textColor", 20)?.let(SubtitleTextColor::valueOf) ?: SubtitleTextColor.WHITE
                 )
             } ?: SubtitleAppearance())
         val history = root.getAsJsonArray("history")
@@ -142,7 +188,21 @@ internal object PortableBackupCodec {
             )
         }
         require(rows.distinctBy { it.media }.size == rows.size)
-        return PortableBackup(settings = settings, history = rows)
+        val extras = root.getAsJsonObject("extras")?.let { values ->
+            val streams = values.getAsJsonArray("streams") ?: JsonArray()
+            require(streams.size() <= MAX_STREAMS)
+            val parsed = streams.map { entry ->
+                val stream = entry.asJsonObject
+                val address = requireNotNull(StreamAddress.parse(stream.string("url", 4096)))
+                StreamHistoryEntity(address.url, address.label, stream.number("addedAt").also { require(it >= 0L) })
+            }
+            require(parsed.distinctBy { it.url }.size == parsed.size)
+            val folder = values.optionalString("subtitleFolderUri", 2048)
+            require(folder == null || folder.startsWith("content://", ignoreCase = false))
+            PortableExtras(values.optionalString("openSubtitlesKey", 1024),
+                values.optionalString("subDlKey", 1024), folder, parsed)
+        }
+        return PortableBackup(version = version.toInt(), settings = settings, history = rows, extras = extras)
     }
 
     private fun requireShallowJson(text: String) {
@@ -180,6 +240,9 @@ internal object PortableBackupCodec {
         require(it.isString)
         it.asString.also { value -> require(value.isNotBlank() && value.length <= limit && value.none { char -> char.isISOControl() }) }
     }
+    private fun JsonObject.optionalString(key: String, limit: Int): String? =
+        if (has(key)) string(key, limit) else null
+
     private fun JsonObject.number(key: String): Long = getAsJsonPrimitive(key).let {
         require(it.isNumber)
         it.asString.toLong()
@@ -208,7 +271,7 @@ internal class PortableBackupRepository(
         .groupBy { PortableMediaKey(it.displayName, it.sizeBytes) }
         .mapNotNull { (key, entries) -> entries.singleOrNull()?.let { key to it } }.toMap()
 
-    suspend fun exportTo(uri: Uri): Int = withContext(Dispatchers.IO) {
+    suspend fun exportTo(uri: Uri, includePrivateSettings: Boolean): Pair<Int, Int> = withContext(Dispatchers.IO) {
         val saved = preferences.settings.first()
         val byUri = availableMedia().entries.associateBy { it.value.uri.toString() }
         val history = dao.recentForPortableBackup(MAX_ROWS).mapNotNull { state ->
@@ -220,16 +283,61 @@ internal class PortableBackupRepository(
                 state.playbackSpeed.takeIf { it in 0.25f..4f } ?: 1f, state.lastPlayedAt.coerceAtLeast(0),
                 state.completed, state.hasPlayed)
         }
-        val bytes = PortableBackupCodec.encode(PortableBackup(settings = PortableSettings.from(saved), history = history))
+        val extras = if (includePrivateSettings) PortableExtras(
+            saved.openSubtitlesApiKey.ifBlank { null }, saved.subDlApiKey.ifBlank { null },
+            saved.localSubtitleFolderUri.ifBlank { null },
+            dao.streamsForPortableBackup(MAX_STREAMS).filter { it.url.length <= 4096 && StreamAddress.parse(it.url) != null }
+        ) else null
+        val bytes = PortableBackupCodec.encode(PortableBackup(settings = PortableSettings.from(saved), history = history, extras = extras))
         // Do not write a backup the same version of Velo cannot validate.
         PortableBackupCodec.decode(bytes.inputStream())
         checkNotNull(appContext.contentResolver.openOutputStream(uri, "wt")).use { it.write(bytes) }
-        history.size
+        history.size to (extras?.streams?.size ?: 0)
     }
 
-    suspend fun importFrom(uri: Uri): Pair<Int, Int> = withContext(Dispatchers.IO) {
-        val backup = checkNotNull(appContext.contentResolver.openInputStream(uri)).use(PortableBackupCodec::decode)
-        val available = availableMedia()
+    suspend fun preview(uri: Uri): PortableBackup = withContext(Dispatchers.IO) {
+        checkNotNull(appContext.contentResolver.openInputStream(uri)).use(PortableBackupCodec::decode)
+    }
+
+    suspend fun applyConfirmed(backup: PortableBackup, importExtras: Boolean): PortableImportResult =
+        withContext(Dispatchers.IO) {
+            importLock.withLock {
+                if (preferences.pendingPortableImport() != null) finishPendingImport()
+                val extras = backup.extras.takeIf { importExtras }
+                val requestedFolder = extras?.subtitleFolderUri
+                val grantedFolder = requestedFolder?.takeIf(::canReadFolder)
+                val historyOnly = backup.copy(extras = extras?.let { PortableExtras(streams = it.streams) })
+                val pending = PortableBackupCodec.encode(historyOnly).toString(Charsets.UTF_8)
+                // The settings and idempotent Room-import intent commit in one DataStore edit.
+                // If killed after that commit, startup or the next import can finish the same intent.
+                preferences.stagePortableImport(backup.settings, extras, grantedFolder, pending)
+                val added = try {
+                    finishPendingImport()
+                } catch (cancel: kotlinx.coroutines.CancellationException) {
+                    throw cancel
+                } catch (_: Exception) {
+                    throw PortableImportPending()
+                }
+                PortableImportResult(added.first, backup.history.size, added.second,
+                    requestedFolder != null && grantedFolder == null)
+            }
+        }
+
+    suspend fun resumePendingImport() = withContext(Dispatchers.IO) {
+        importLock.withLock { finishPendingImport() }
+    }
+
+    private fun canReadFolder(raw: String): Boolean = runCatching {
+        val uri = Uri.parse(raw)
+        DocumentsContract.isTreeUri(uri) && appContext.contentResolver.persistedUriPermissions.any {
+            it.uri == uri && it.isReadPermission
+        }
+    }.getOrDefault(false)
+
+    private suspend fun finishPendingImport(): Pair<Int, Int> {
+        val pending = preferences.pendingPortableImport() ?: return 0 to 0
+        val backup = PortableBackupCodec.decode(pending.byteInputStream(Charsets.UTF_8))
+        val available = if (backup.history.isEmpty()) emptyMap() else availableMedia()
         val matches = backup.history.mapNotNull { row ->
             val video = available[row.media] ?: return@mapNotNull null
             if (row.duration > 0 && video.durationMs > 0 && kotlin.math.abs(row.duration - video.durationMs) > 2_000)
@@ -237,8 +345,12 @@ internal class PortableBackupRepository(
             row.toEntity(video.uri.toString(), video.title)
         }
         // Never overwrite the local row, including one created while Android's file picker was open.
-        val added = dao.insertRestoredPlayback(matches).count { it != -1L }
-        preferences.applyPortableSettings(backup.settings)
-        added to backup.history.size
+        val result = dao.mergePortableHistory(matches, backup.extras?.streams.orEmpty())
+        preferences.completePortableImport(pending)
+        return result
+    }
+
+    private companion object {
+        val importLock = Mutex()
     }
 }

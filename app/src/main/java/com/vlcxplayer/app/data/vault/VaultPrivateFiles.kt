@@ -26,3 +26,30 @@ internal fun removePrivateVaultFile(vaultDir: File, file: File): Boolean {
         true
     }
 }
+
+internal data class VaultOrphanInventory(val count: Int, val encryptedBytes: Long)
+
+/** A read-only, count/bytes-only audit. Never follows links or removes any bytes. */
+internal fun auditUnreferencedVaultMedia(
+    directory: File,
+    referencedMedia: Set<String>,
+    checkActive: () -> Unit = {}
+): VaultOrphanInventory {
+    val canonical = directory.canonicalFile
+    var count = 0
+    var bytes = 0L
+    for (file in canonical.listFiles().orEmpty()) {
+        checkActive()
+        if (!file.name.endsWith(".vlt", ignoreCase = true) || file.path in referencedMedia) continue
+        val attributes = try {
+            Files.readAttributes(file.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        } catch (_: NoSuchFileException) {
+            continue
+        }
+        if (attributes.isRegularFile) {
+            count++
+            bytes += attributes.size().coerceAtMost(Long.MAX_VALUE - bytes)
+        }
+    }
+    return VaultOrphanInventory(count, bytes)
+}

@@ -2,6 +2,7 @@ package com.vlcxplayer.app.ui.library
 
 import kotlinx.coroutines.flow.asStateFlow
 import com.vlcxplayer.app.data.vault.VaultArchive
+import com.vlcxplayer.app.data.vault.VaultFolderProbe
 import android.app.Application
 import android.graphics.Bitmap
 import android.net.Uri
@@ -12,6 +13,7 @@ import com.vlcxplayer.app.XPlayerApplication
 import com.vlcxplayer.app.data.local.AppSettings
 import com.vlcxplayer.app.data.local.LibraryTab
 import com.vlcxplayer.app.data.local.PlaybackStateEntity
+import com.vlcxplayer.app.data.local.PlaybackBadge
 import com.vlcxplayer.app.data.local.SortOrder
 import com.vlcxplayer.app.data.local.StorageArea
 import com.vlcxplayer.app.data.local.StreamHistoryEntity
@@ -22,15 +24,19 @@ import com.vlcxplayer.app.data.media.VideoFolder
 import com.vlcxplayer.app.data.media.VideoItem
 import com.vlcxplayer.app.data.media.VideoRowUiModel
 import com.vlcxplayer.app.data.vault.SharedEncryptOutcome
+import com.vlcxplayer.app.data.vault.VaultOrphanInventory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -42,15 +48,17 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.UUID
 
 sealed interface LibraryOneShotEvent {
-    data class RequestOsDelete(val uris: List<Uri>) : LibraryOneShotEvent
+    data class RequestOsDelete(val videos: List<VideoItem>) : LibraryOneShotEvent
     data class ShareVideos(val uris: List<Uri>) : LibraryOneShotEvent
     data class PlayVaultVideo(val streamUrl: String, val title: String) : LibraryOneShotEvent
 }
@@ -79,70 +87,123 @@ data class LibraryUiState(
     val vaultVideos: List<VaultVideoEntity> = emptyList(),
     val selectedVaultIds: Set<String> = emptySet(),
     val isVaultUnlocked: Boolean = false,
+    val isVaultPinConfigured: Boolean = false,
+    val vaultRecoveryRequired: Boolean = false,
+    val usingSeparatePublicStorage: Boolean = false,
     val vaultBusyMessage: String? = null,
     val showPinSetupModal: Boolean = false,
     val importNotice: VaultImportNotice? = null
 )
 
-@OptIn(FlowPreview::class)
+@OptIn(FlowPreview::class, ExperimentalCoroutinesApi::class)
 class LibraryViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as XPlayerApplication
     private val mediaRepo = MediaStoreRepository(application)
     private val dao = app.database.playbackStateDao()
-    private val vaultDao = app.database.vaultDao()
+    private val vaultDao = app.vaultDao
     private val vaultRepo = app.vaultRepository
     private val prefs = app.preferences
     private val preferencesFlow = app.monitorStorageReads(prefs.settings, StorageArea.SETTINGS)
     private fun <T> watchedStorage(flow: Flow<T>): Flow<T> = app.monitorStorageReads(flow, StorageArea.DATABASE)
     internal val backups = vaultRepo.backups
-    private val bin = application.getSharedPreferences("vault_bin", 0)
+    private val vaultRows = app.monitorStorageReads(vaultDao.observeAll(), StorageArea.VAULT).onStart { emit(emptyList()) }
+    private val vaultPinState = app.monitorStorageReads(vaultRepo.pinState, StorageArea.VAULT).onStart { emit(false) }
+    private val bin = application.getSharedPreferences(app.vaultTrashPreferencesName, 0)
     private val removed = MutableStateFlow(bin.getStringSet("ids", emptySet()).orEmpty().toSet())
-    internal val trash = combine(watchedStorage(vaultDao.observeAll()), removed, vaultRepo.unlockState) { items, ids, open ->
+    internal val trash = combine(vaultRows, removed, vaultRepo.unlockState) { items, ids, open ->
         if (open) items.filter { it.id in ids } else emptyList()
     }
 
-    internal data class PendingVaultBackupSetup(val folder: Uri, val code: String)
+    internal class PendingVaultBackupSetup(
+        val folder: Uri,
+        val probe: VaultFolderProbe? = null,
+        val code: String? = null
+    )
 
     private val setupCandidate = MutableStateFlow<PendingVaultBackupSetup?>(null)
     internal val pendingVaultBackupSetup = setupCandidate.asStateFlow()
+    private var folderProbeJob: Job? = null
 
     internal fun prepareBackupSetup(folder: Uri) {
-        // Process memory only. Locking hides the code; unlocking resumes this candidate.
-        if (setupCandidate.value?.folder != folder) {
-            setupCandidate.value = PendingVaultBackupSetup(folder, VaultArchive.newCode())
+        // Keep the exact code for a reopened folder even after auto-lock. A probe
+        // never generates secrets, and the code never enters SavedState or prefs.
+        val existing = setupCandidate.value
+        if (existing != null && backups.sameFolder(existing.folder, folder) && existing.probe?.readable != false) return
+        folderProbeJob?.cancel()
+        val candidate = PendingVaultBackupSetup(folder)
+        setupCandidate.value = candidate
+        folderProbeJob = viewModelScope.launch {
+            val probe = backups.probeFolder(folder)
+            if (setupCandidate.value === candidate) setupCandidate.value = PendingVaultBackupSetup(folder, probe)
         }
     }
 
-    internal fun clearPendingBackupSetup() { setupCandidate.value = null }
+    internal fun generateBackupSetupCode() {
+        val active = setupCandidate.value ?: return
+        if (active.code != null || active.probe?.readable != true || active.probe.containsBackups) return
+        setupCandidate.value = PendingVaultBackupSetup(active.folder, active.probe, VaultArchive.newCode())
+    }
+
+    internal fun clearPendingBackupSetup() {
+        folderProbeJob?.cancel()
+        setupCandidate.value = null
+    }
+
+    private val orphanInventory = MutableStateFlow<VaultOrphanInventory?>(null)
+    internal val vaultOrphanInventory = orphanInventory.asStateFlow()
+
+    internal fun auditVaultOnOpen() {
+        orphanInventory.value = null
+        viewModelScope.launch { orphanInventory.value = vaultRepo.auditUnreferencedVaultMedia() }
+    }
 
     internal fun checkBackupFolderHealth() {
         viewModelScope.launch { backups.refreshHealth() }
     }
 
     fun disconnectBackup() {
-        if (vaultRepo.isUnlocked()) viewModelScope.launch { backups.disconnect() }
+        if (vaultRepo.isUnlocked()) viewModelScope.launch { vaultRepo.disconnectBackups() }
     }
 
     fun manageBackups(folder: Uri?, code: String?, recover: Boolean) {
         if (!vaultRepo.isUnlocked() || backups.progress.value != null) return
-        viewModelScope.launch { vaultRepo.manageBackups(folder, code, recover, trashedIds = removed.value) }
+        viewModelScope.launch {
+            try {
+                vaultRepo.manageBackups(folder, code, recover, trashedIds = removed.value)
+            } finally {
+                val candidate = setupCandidate.value
+                if (!recover && folder != null && candidate != null && backups.sameFolder(folder, candidate.folder) &&
+                    backups.configuredFolderMatches(folder)) clearPendingBackupSetup()
+            }
+        }
     }
 
-    private fun updateTrash(ids: Set<String>) {
-        bin.edit().putStringSet("ids", ids).apply()
-        removed.value = ids
-        selectedVaultIds.value = emptySet()
+    private val trashWrite = Mutex()
+
+    private suspend fun updateTrash(change: (Set<String>) -> Set<String>): Boolean = trashWrite.withLock {
+        withContext(Dispatchers.IO) {
+            val ids = change(removed.value)
+            if (!bin.edit().putStringSet("ids", ids).commit()) return@withContext false
+            removed.value = ids
+            selectedVaultIds.value = emptySet()
+            true
+        }
     }
 
     fun undoRemoval(item: VaultVideoEntity) {
-        if (vaultRepo.isUnlocked()) updateTrash(removed.value - item.id)
+        if (!vaultRepo.isUnlocked()) return
+        viewModelScope.launch {
+            if (vaultRepo.isUnlocked() && !updateTrash { it - item.id }) {
+                showBanner("Could not update Vault trash. The encrypted file was kept.")
+            }
+        }
     }
 
     fun eraseRemoved(item: VaultVideoEntity) {
         if (item.id !in removed.value || !vaultRepo.isUnlocked()) return
         viewModelScope.launch {
             val outcome = vaultRepo.deleteVaultItemsPermanently(listOf(item))
-            if (outcome.erasedIds.isNotEmpty()) updateTrash(removed.value - outcome.erasedIds.toSet())
+            if (outcome.erasedIds.isNotEmpty()) updateTrash { it - outcome.erasedIds.toSet() }
             backups.message.value = if (outcome.failedCount > 0) {
                 "Could not erase the local copy. Retry from Vault trash."
             } else {
@@ -224,9 +285,19 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private val playbackBadges = rawVideos
+        .map { videos -> videos.map { it.uri.toString() }.distinct().sorted() }
+        .distinctUntilChanged()
+        .flatMapLatest { uris ->
+            if (uris.isEmpty()) flowOf(emptyMap<String, PlaybackBadge>())
+            else combine(uris.chunked(500).map { watchedStorage(dao.observeBadges(it)) }) { chunks ->
+                chunks.asSequence().flatten().associateBy { it.uriString }
+            }
+        }
+
     private val mediaProjection = combine(
         orderedVideos,
-        watchedStorage(dao.observeAllStates()).map { rows -> rows.associateBy { it.uriString } },
+        playbackBadges,
         searchQuery.debounce { if (it.isBlank()) 0L else 180L },
         selectedFolderId
     ) { indexed, statesMap, query, folderId ->
@@ -246,7 +317,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 dimensionsText = if (video.width > 0 && video.height > 0) "${video.width}×${video.height}" else "",
                 resolutionBadge = video.resolutionBadge,
                 progress = progress,
-                hasSubtitle = st?.externalSubtitlePath != null && st.externalSubtitlePath != "track:-1",
+                hasSubtitle = st?.hasSubtitle == true,
                 hasResume = st != null && !st.completed && st.positionMs > 5_000L
             )
         }
@@ -285,11 +356,13 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         combine(watchedStorage(dao.observeRecentlyWatched()), watchedStorage(dao.observeStreams()), preferencesFlow, watchedStorage(dao.observeResumable())) { recent, streams, settings, resume ->
             Quad(recent, streams, settings, resume)
         },
-        combine(combine(watchedStorage(vaultDao.observeAll()), removed) { all, ids -> all.filterNot { it.id in ids } }, selectedVaultIds, isVaultUnlocked, vaultBusyMessage, showPinSetupModal) { vList, vSel, unlocked, busy, pinModal ->
+        combine(combine(vaultRows, removed) { all, ids -> all.filterNot { it.id in ids } }, selectedVaultIds, isVaultUnlocked, vaultBusyMessage, showPinSetupModal) { vList, vSel, unlocked, busy, pinModal ->
             Quint(vList, vSel, unlocked, busy, pinModal)
         },
-        importNotices
-    ) { core, flags, persisted, vaultState, notices ->
+        combine(importNotices, app.vaultRecoveryRequired, vaultPinState) { notices, recovery, configured ->
+            Triple(notices, recovery, configured)
+        }
+    ) { core, flags, persisted, vaultState, vaultStatus ->
         LibraryUiState(
             isInitialLoading = core.second,
             isRefreshing = core.third,
@@ -309,10 +382,13 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             selectedVideoIds = flags.fourth,
             vaultVideos = if (vaultState.third) vaultState.first else emptyList(),
             selectedVaultIds = if (vaultState.third) vaultState.second else emptySet(),
-            isVaultUnlocked = vaultState.third,
+            isVaultUnlocked = vaultState.third && !vaultStatus.second,
+            vaultRecoveryRequired = vaultStatus.second,
+            isVaultPinConfigured = vaultStatus.third,
+            usingSeparatePublicStorage = app.usingSeparatePublicStorage,
             vaultBusyMessage = vaultState.fourth,
-            showPinSetupModal = vaultState.fifth,
-            importNotice = notices.firstOrNull()
+            showPinSetupModal = vaultState.fifth && !vaultStatus.second,
+            importNotice = vaultStatus.first.firstOrNull()
         )
     }
         .flowOn(Dispatchers.Default)
@@ -466,7 +542,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
 
     fun requestDeleteVideos(videos: List<VideoItem>) {
         if (videos.isEmpty()) return
-        _events.tryEmit(LibraryOneShotEvent.RequestOsDelete(videos.map { it.uri }))
+        _events.tryEmit(LibraryOneShotEvent.RequestOsDelete(videos))
     }
 
     fun requestDeleteSelectedVideos() {
@@ -474,15 +550,18 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         requestDeleteVideos(selected)
     }
 
-    fun onOsDeleteCompleted(deletedUris: List<Uri>) {
+    fun onOsDeleteCompleted(deletedUris: List<Uri>, movedToTrash: Boolean = false) {
         val deleted = deletedUris.toSet()
         if (deleted.isEmpty()) return
         val deletedIds = rawVideos.value.filter { it.uri in deleted }.map { it.id }.toSet()
         selectedVideoIds.value = selectedVideoIds.value - deletedIds
-        val removal = app.playbackHistory.removeHistory(deleted.map(Uri::toString))
+        val removal = if (movedToTrash) {
+            // Android trash may be undone in Gallery. Hide the history while keeping its resume state.
+            deleted.map { app.playbackHistory.hideWatchHistory(it.toString()) }
+        } else listOf(app.playbackHistory.removeHistory(deleted.map(Uri::toString)))
         viewModelScope.launch {
             try {
-                removal.await()
+                removal.forEach { it.await() }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -522,6 +601,11 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     private fun enqueueImport(uris: List<Uri>, mime: String?) {
         val files = uris.distinct()
         if (files.isEmpty()) return
+        if (app.vaultRecoveryRequired.value) {
+            activeTab.value = LibraryTab.VAULT
+            showBanner("Recover the Vault before importing. Original files were not changed.")
+            return
+        }
         if (!imports.offer(VaultImportBatch(files, mime), files.size, importNotices.value.size)) {
             showBanner("Import not queued. Try a smaller batch or finish pending imports first. Originals kept.")
             return
@@ -531,7 +615,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         clearSelection()
         viewModelScope.launch {
             val configured = try {
-                preferencesFlow.first().isVaultPinConfigured
+                vaultRepo.hasConfiguredPin()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -650,7 +734,28 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private var sameDeviceRecoveryJob: Job? = null
+    internal fun recoverVaultOnDevice(folder: Uri, pin: String, code: String, onDone: (Int, Int) -> Unit) {
+        if (sameDeviceRecoveryJob?.isActive == true) return
+        sameDeviceRecoveryJob = viewModelScope.launch {
+            try {
+                val result = app.recoverVaultOnDevice(folder, pin, code)
+                onDone(result?.restored ?: 0, result?.unreadable ?: 0)
+            } catch (cancelled: CancellationException) {
+                onDone(0, 0)
+                throw cancelled
+            }
+        }
+    }
+
+    internal fun openRecoveredVault(restored: Int, unreadable: Int) {
+        activeTab.value = LibraryTab.VAULT
+        val skipped = if (unreadable > 0) " $unreadable unreadable." else ""
+        showBanner("$restored files restored.$skipped Unlock with your new PIN, then re-enable automatic backup.")
+    }
+
     fun lockVault() {
+        sameDeviceRecoveryJob?.cancel()
         vaultRepo.lock()
         importJob?.cancel()
         selectedVaultIds.value = emptySet()
@@ -687,15 +792,15 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                     val outcome = vaultRepo.restoreItemsToGallery(active) { index, total, _ ->
                         vaultBusyMessage.value = "Exporting $index of $total…"
                     }
-                    if (outcome.restoredIds.isNotEmpty()) {
-                        updateTrash(removed.value + outcome.restoredIds)
-                        refreshLibrary(silent = true)
-                    }
+                    val movedToTrash = if (outcome.restoredIds.isNotEmpty()) {
+                        updateTrash { it + outcome.restoredIds }.also { refreshLibrary(silent = true) }
+                    } else false
                     val count = outcome.restoredIds.size
                     val failed = outcome.failures.size
                     val reasons = outcome.failures.values.distinct().joinToString(" ") { it.message }
                     val message = when {
                         count == 0 -> "No files exported. $reasons"
+                        !movedToTrash -> "Exported $count. The encrypted copies were kept in Vault because trash could not be saved."
                         failed > 0 -> "Exported $count. $failed failed. $reasons"
                         else -> "Exported $count file(s) to Gallery. Encrypted copies kept in Vault trash."
                     }
@@ -713,8 +818,11 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
 
     fun deleteVaultVideos(items: List<VaultVideoEntity>) {
         if (items.isEmpty() || !vaultRepo.isUnlocked()) return
-        updateTrash(removed.value + items.map { it.id })
-        showBanner("Moved to vault trash")
+        viewModelScope.launch {
+            if (!vaultRepo.isUnlocked()) return@launch
+            val success = updateTrash { current -> current + items.map { it.id } }
+            showBanner(if (success) "Moved to Vault trash" else "Could not update Vault trash. Encrypted files were kept.")
+        }
     }
 
     fun deleteSelectedVaultVideos() {

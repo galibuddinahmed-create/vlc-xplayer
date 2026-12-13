@@ -41,3 +41,25 @@ internal class SeekCheckpoint {
 
     fun clear() { target = null }
 }
+
+
+/** Viewing preferences and a session override must never share the persisted value. */
+internal class EpisodeSpeed {
+    var checkpointSpeed: Float = 1f
+        private set
+    private var sessionSpeed: Float? = null
+
+    fun startEpisode(savedSpeed: Float?, seriesSpeed: Float? = null): Float {
+        checkpointSpeed = savedSpeed ?: seriesSpeed ?: 1f
+        return sessionSpeed ?: checkpointSpeed.also { sessionSpeed = it }
+    }
+
+    fun setSessionSpeed(speed: Float) { sessionSpeed = speed }
+    fun resetSession() { sessionSpeed = null }
+}
+
+internal fun mayPlayInBackground(vault: Boolean, enabled: Boolean, serviceRunning: Boolean): Boolean =
+    !vault && enabled && serviceRunning
+
+internal fun embeddedIdsFromSource(baseline: Set<Int>, sourceTextTrackIds: Iterable<Int>): Set<Int> =
+    baseline + sourceTextTrackIds.filter { it >= 0 }

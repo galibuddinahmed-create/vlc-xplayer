@@ -12,6 +12,27 @@ interface PlaybackStateDao {
     @Query("SELECT * FROM playback_states")
     fun observeAllStates(): Flow<List<PlaybackStateEntity>>
 
+    @Query("""
+        SELECT uriString, positionMs, durationMs, completed,
+            (externalSubtitlePath IS NOT NULL AND externalSubtitlePath != 'track:-1') AS hasSubtitle
+        FROM playback_states WHERE uriString IN (:uris)
+    """)
+    fun observeBadges(uris: List<String>): Flow<List<PlaybackBadge>>
+
+    // Bound stale history-only peeks without destroying resume, completion, hidden choices,
+    // subtitle settings, or any remembered stream. Older useful records are intentionally kept.
+    @Query("""
+        DELETE FROM playback_states
+        WHERE lastPlayedAt < :olderThan AND positionMs = 0 AND completed = 0
+            AND externalSubtitlePath IS NULL AND subtitleDelayMs = 0 AND audioDelayMs = 0
+            AND playbackSpeed = 1.0 AND uriString LIKE 'content://media/%'
+            AND uriString NOT IN (SELECT uriString FROM hidden_playback_history)
+            AND uriString NOT IN (
+                SELECT uriString FROM playback_states ORDER BY lastPlayedAt DESC, uriString ASC LIMIT :keepRecent
+            )
+    """)
+    suspend fun pruneHistoryOnlyPeeks(olderThan: Long, keepRecent: Int)
+
     @Query("SELECT DISTINCT externalSubtitlePath FROM playback_states WHERE externalSubtitlePath IS NOT NULL")
     suspend fun savedSubtitlePaths(): List<String>
 
@@ -67,6 +88,16 @@ interface PlaybackStateDao {
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertRestoredPlayback(states: List<PlaybackStateEntity>): List<Long>
+
+    @Query("SELECT * FROM stream_history ORDER BY addedAt DESC, url ASC LIMIT :limit")
+    suspend fun streamsForPortableBackup(limit: Int): List<StreamHistoryEntity>
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertRestoredStreams(streams: List<StreamHistoryEntity>): List<Long>
+
+    @Transaction
+    suspend fun mergePortableHistory(states: List<PlaybackStateEntity>, streams: List<StreamHistoryEntity>): Pair<Int, Int> =
+        insertRestoredPlayback(states).count { it != -1L } to insertRestoredStreams(streams).count { it != -1L }
 
     @Query("DELETE FROM stream_history WHERE url = :url")
     suspend fun deleteStream(url: String)

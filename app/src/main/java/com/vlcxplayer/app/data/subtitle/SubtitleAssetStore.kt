@@ -14,18 +14,25 @@ internal class SubtitleAssetStore(private val filesDir: File) {
     private val working = File(filesDir, "subtitles")
     private val downloads = File(filesDir, "subtitle_downloads")
 
-    fun saveDownload(text: String, extension: String, persistent: Boolean): File =
+    fun saveDownload(text: String, extension: String, persistent: Boolean, automaticKey: String? = null): File =
         synchronized(writeLock) {
             val ext = extension.removePrefix(".").lowercase(Locale.ROOT)
             require(ext in extensions)
             val bytes = text.toByteArray(Charsets.UTF_8)
             require(bytes.size <= 8 * 1024 * 1024) { "Subtitle is too large" }
-            val parent = (if (persistent) downloads else working).apply {
+            val parent = (if (persistent || automaticKey != null) downloads else working).apply {
                 check(isDirectory || mkdirs()) { "Could not create subtitle storage" }
             }
             check(parent.canonicalFile.parentFile == filesDir.canonicalFile)
             val hash = digest(bytes)
-            val name = if (persistent) "download_$hash.$ext" else "auto_$hash.$ext"
+            val name = when {
+                automaticKey != null -> {
+                    require(matchKeyPattern.matches(automaticKey))
+                    "matched_$automaticKey.$ext"
+                }
+                persistent -> "download_$hash.$ext"
+                else -> "auto_$hash.$ext"
+            }
             val destination = File(parent, name)
             val existing = Files.isRegularFile(destination.toPath(), LinkOption.NOFOLLOW_LINKS) &&
                 destination.length() == bytes.size.toLong() && digest(destination.readBytes()) == hash
@@ -34,7 +41,7 @@ internal class SubtitleAssetStore(private val filesDir: File) {
                 try {
                     FileOutputStream(stage).use {
                         it.write(bytes)
-                        if (persistent) it.fd.sync()
+                        if (persistent || automaticKey != null) it.fd.sync()
                     }
                     Files.move(stage.toPath(), destination.toPath(), StandardCopyOption.ATOMIC_MOVE,
                         StandardCopyOption.REPLACE_EXISTING)
@@ -45,6 +52,13 @@ internal class SubtitleAssetStore(private val filesDir: File) {
             destination.setLastModified(System.currentTimeMillis())
             destination
         }
+
+    fun reuseAutomatic(key: String): File? = synchronized(writeLock) {
+        if (!matchKeyPattern.matches(key)) return@synchronized null
+        extensions.mapNotNull { ext ->
+            exportSource(File(downloads, "matched_$key.$ext").absolutePath)
+        }.singleOrNull()?.also { it.setLastModified(System.currentTimeMillis()) }
+    }
 
     fun exportSource(path: String): File? {
         val source = File(path)
@@ -100,6 +114,10 @@ internal class SubtitleAssetStore(private val filesDir: File) {
         private const val WORKING_BUDGET = 64L * 1024 * 1024
         private val writeLock = Any()
         private val extensions = setOf("srt", "ass", "ssa", "vtt", "sbv", "sub", "ttml", "dfxp")
+        private val matchKeyPattern = Regex("[0-9a-f]{64}")
+        fun automaticMatchKey(hash: String, language: String): String =
+            digest("$hash:$language".toByteArray(Charsets.UTF_8))
+
         private val generated = Regex("""(?:local|online|synced|shift)_\d+\.(?:srt|ass|ssa|vtt|sbv|sub|ttml|dfxp)""")
         private val automatic = Regex("""auto_[0-9a-f]{64}\.(?:srt|ass|ssa|vtt|sbv|sub|ttml|dfxp)""")
         private val stageName = Regex("""subtitle_stage_\d+\.partial""")
