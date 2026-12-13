@@ -1,0 +1,36 @@
+name: Verify Velo 2.3.2
+on:
+  push:
+    branches: [build/velo-232]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a985fe787c87bd110f1dc48833563e72a0cbe5ba
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build unsigned universal APK and run tests
+        run: |
+          echo 'allprojects { p -> p.pluginManager.withPlugin("com.android.application") { p.androidComponents.finalizeDsl { d -> d.buildTypes.release.signingConfig = null } } }' > "$RUNNER_TEMP/unsigned.gradle"
+          bash gradlew --no-daemon --max-workers=2 -I "$RUNNER_TEMP/unsigned.gradle" :app:testDebugUnitTest :app:assembleRelease
+          python3 - <<'PY'
+          import glob, xml.etree.ElementTree as ET
+          suites=[ET.parse(f).getroot() for f in glob.glob('app/build/test-results/testDebugUnitTest/TEST-*.xml')]
+          print({k:sum(int(s.get(k,0)) for s in suites) for k in ('tests','skipped','errors','failures')})
+          PY
+          sha256sum app/build/outputs/apk/release/*unsigned.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: velo-232-unsigned
+          path: app/build/outputs/apk/release/*unsigned.apk
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
