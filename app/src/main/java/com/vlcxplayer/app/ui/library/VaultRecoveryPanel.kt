@@ -61,6 +61,7 @@ internal fun VaultRecoveryPanel(items: List<VaultVideoEntity>, vm: LibraryViewMo
     var folder by remember { mutableStateOf<Uri?>(null) }
     var input by remember { mutableStateOf("") }
     var code by remember { mutableStateOf("") }
+    var useExistingCode by remember { mutableStateOf(false) }
     // Keep the non-secret operation kind across recreation, never the recovery code or PIN.
     var pickerMode by rememberSaveable { mutableStateOf<String?>(null) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
@@ -73,6 +74,7 @@ internal fun VaultRecoveryPanel(items: List<VaultVideoEntity>, vm: LibraryViewMo
             } else {
                 folder = uri
                 input = ""
+                useExistingCode = false
                 code = if (operation == "recover") "" else VaultArchive.newCode()
                 page = if (operation == "recover") RecoveryPage.RECOVER else RecoveryPage.SETUP
             }
@@ -88,6 +90,7 @@ internal fun VaultRecoveryPanel(items: List<VaultVideoEntity>, vm: LibraryViewMo
         page = null
         code = ""
         input = ""
+        useExistingCode = false
         folder = null
         pending = null
     }
@@ -139,12 +142,15 @@ internal fun VaultRecoveryPanel(items: List<VaultVideoEntity>, vm: LibraryViewMo
         return
     }
     val current = page ?: return
-    val ready = runCatching { VaultArchive.parseCode(input) }.isSuccess &&
-        (current == RecoveryPage.RECOVER || input.filter { it.isLetterOrDigit() }.equals(code.replace("-", ""), true))
+    val validCode = current in setOf(RecoveryPage.SETUP, RecoveryPage.RECOVER) &&
+        remember(input) { runCatching { VaultArchive.parseCode(input).fill(0) }.isSuccess }
+    val ready = validCode && folder != null &&
+        (current == RecoveryPage.RECOVER || useExistingCode ||
+            input.filter { it.isLetterOrDigit() }.equals(code.replace("-", ""), true))
     AlertDialog(onDismissRequest = ::close, properties = secure, containerColor = surface,
         title = { Text(when (current) {
             RecoveryPage.HOME -> "Backup & recovery"
-            RecoveryPage.SETUP -> "Save your recovery code"
+            RecoveryPage.SETUP -> "Connect backup folder"
             RecoveryPage.RECOVER -> "Recover your vault"
             RecoveryPage.TRASH -> "Vault trash"
             RecoveryPage.ERASE -> "Erase local copy?"
@@ -171,7 +177,7 @@ internal fun VaultRecoveryPanel(items: List<VaultVideoEntity>, vm: LibraryViewMo
                         if (enabled) {
                             Button(onClick = { close(); vm.manageBackups(null, null, false) }, modifier = Modifier.fillMaxWidth()) { Text("Back up & verify") }
                             TextButton(onClick = { close(); vm.disconnectBackup() }) { Text("Turn off automatic backup") }
-                            Text("Changing folders generates a new code. Old backups still need the old code.", color = XTextSecondary)
+                            Text("Your current folder stays active until the new folder verifies. Old backups still need their original code.", color = XTextSecondary)
                         }
                         OutlinedButton(onClick = { pick(false) }, modifier = Modifier.fillMaxWidth()) {
                             Text(if (enabled) "Change backup folder" else "Set up automatic backup")
@@ -180,9 +186,23 @@ internal fun VaultRecoveryPanel(items: List<VaultVideoEntity>, vm: LibraryViewMo
                     }
                     RecoveryPage.SETUP, RecoveryPage.RECOVER -> {
                         if (current == RecoveryPage.SETUP) {
-                            Text("Save this code in a password manager. Anyone with the code and backup can open your files. Your PIN cannot replace it.", color = XTextSecondary)
-                            SelectionContainer { Text(code, color = SecondaryAccent, fontFamily = FontFamily.Monospace, fontSize = 17.sp) }
-                            Text("Enter the saved code below to confirm. It will not be shown again.", color = XTextPrimary)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.fillMaxWidth().clickable {
+                                    useExistingCode = !useExistingCode
+                                    input = ""
+                                }
+                            ) {
+                                Checkbox(checked = useExistingCode, onCheckedChange = null)
+                                Text("This folder already has a recovery code", color = XTextPrimary)
+                            }
+                            if (useExistingCode) {
+                                Text("Enter the folder’s original code. Velo checks existing encrypted copies and verifies the current Vault before switching. It does not erase or restore existing backup files.", color = XTextSecondary)
+                            } else {
+                                Text("For a new folder, save this code in a password manager. Anyone with the code and backup can open your files. Your PIN cannot replace it.", color = XTextSecondary)
+                                SelectionContainer { Text(code, color = SecondaryAccent, fontFamily = FontFamily.Monospace, fontSize = 17.sp) }
+                                Text("Enter the saved code below to confirm. Keep it even if the first verification fails; you can retry this folder with that same code.", color = XTextPrimary)
+                            }
                         } else {
                             Text("Enter the recovery code for this folder. Files are added to the current vault. Existing items are kept. Set up automatic backup separately on a new phone.", color = XTextSecondary)
                         }

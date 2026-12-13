@@ -283,7 +283,7 @@ class SubtitleEngineTest {
         val data = pack(listOf("Show.S02E01.en.srt", "Show.S02E03.fr.srt", target))
         assertEquals(target, SubtitlePack.extract(data, "Show.S02E03.mkv", "eng").decodeToString())
         org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
-            SubtitlePack.extract(pack(List(129) { "$it.srt" }), "Movie.mkv", "eng")
+            SubtitlePack.extract(pack(List(1025) { "$it.srt" }), "Movie.mkv", "eng")
         }
     }
 }

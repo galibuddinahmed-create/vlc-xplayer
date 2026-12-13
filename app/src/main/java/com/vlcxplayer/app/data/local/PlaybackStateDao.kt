@@ -24,6 +24,14 @@ interface PlaybackStateDao {
     @Query("DELETE FROM playback_states WHERE uriString = :uriString")
     suspend fun deleteState(uriString: String)
 
+    @Query("DELETE FROM playback_states WHERE uriString IN (:uriStrings)")
+    suspend fun deleteStateChunk(uriStrings: List<String>)
+
+    @Transaction
+    suspend fun deleteStates(uriStrings: List<String>) {
+        uriStrings.chunked(500).forEach { deleteStateChunk(it) }
+    }
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(state: PlaybackStateEntity)
 
@@ -32,6 +40,15 @@ interface PlaybackStateDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertStream(stream: StreamHistoryEntity)
+
+    @Query("SELECT EXISTS(SELECT 1 FROM stream_history WHERE url = :url)")
+    suspend fun containsStream(url: String): Boolean
+
+    @Transaction
+    suspend fun recordPlayback(state: PlaybackStateEntity, stream: StreamHistoryEntity?) {
+        upsert(state)
+        if (stream != null) upsertStream(stream)
+    }
 
     @Query("DELETE FROM stream_history WHERE url = :url")
     suspend fun deleteStream(url: String)

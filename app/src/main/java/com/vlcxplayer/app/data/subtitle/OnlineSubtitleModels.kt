@@ -25,7 +25,8 @@ data class OnlineSubtitleCandidate(
     val hearingImpaired: Boolean = false,
     val forced: Boolean = false,
     val aiTranslated: Boolean = false,
-    val nameInferred: Boolean = false
+    val nameInferred: Boolean = false,
+    val archiveVideoName: String? = null
 )
 
 data class SubtitleSearchBundle(

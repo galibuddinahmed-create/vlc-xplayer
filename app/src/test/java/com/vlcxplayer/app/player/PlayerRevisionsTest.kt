@@ -32,4 +32,29 @@ class PlayerRevisionsTest {
         assertTrue(edits.changedSince(calibration))
         assertEquals(0L, edits.delayForNewSubtitle(calibration, 0L))
     }
+
+    @Test fun seekThenExitUsesRequestedTimeUntilVlcCatchesUp() {
+        val seek = SeekCheckpoint()
+        seek.request(120_000L, 1_000L)
+        seek.onNativePosition(59_800L, 1_100L)
+        assertEquals(120_000L, seek.position(59_800L, 1_101L))
+        seek.onNativePosition(120_200L, 1_300L)
+        assertEquals(120_200L, seek.position(120_200L, 1_301L))
+    }
+
+    @Test fun repeatSeekUsesLatestTargetAndNeverLeaksIntoNextMedia() {
+        val seek = SeekCheckpoint()
+        seek.request(20_000L, 500L)
+        seek.request(seek.position(10_000L, 525L) + 10_000L, 525L)
+        seek.onNativePosition(20_000L, 550L)
+        assertEquals(30_000L, seek.position(20_000L, 550L))
+        seek.clear()
+        assertEquals(7_000L, seek.position(7_000L, 575L))
+    }
+
+    @Test fun oldUnconfirmedSeekDoesNotOverrideReportedPlaybackForever() {
+        val seek = SeekCheckpoint()
+        seek.request(120_000L, 0L)
+        assertEquals(65_000L, seek.position(65_000L, 10_001L))
+    }
 }

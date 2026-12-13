@@ -166,175 +166,162 @@ class VaultRepository(
         VaultStreamServer.clearRegistrations()
     }
 
+    private data class ImportSession(val reference: ByteArray, val key: ByteArray)
+
     @Synchronized
-    private fun resolveMasterKey(): ByteArray? = unlockedMasterKey?.copyOf()
+    private fun captureImportSession(): ImportSession? =
+        unlockedMasterKey?.let { ImportSession(it, it.copyOf()) }
 
     /**
-     * Encrypts library videos into private app storage (AES-256-CTR).
+     * Encrypts library videos into private app storage. Gallery originals stay untouched.
      */
     suspend fun encryptVideosToVault(
         videos: List<VideoItem>,
         onProgress: (index: Int, total: Int, name: String) -> Unit
     ): SharedEncryptOutcome = withContext(Dispatchers.IO) {
-        val masterKey = resolveMasterKey() ?: return@withContext SharedEncryptOutcome(0, emptyList(), 0)
-        var count = 0
-        val succeededOriginalUris = mutableListOf<Uri>()
-
-        videos.forEachIndexed { idx, video ->
-            onProgress(idx + 1, videos.size, video.displayName)
-            val id = UUID.randomUUID().toString()
-            val encVideoFile = File(vaultDir, "$id.vlt")
-            val encThumbFile = File(vaultDir, "$id.tmb")
-
-            val mime = VaultMediaType.resolve(video.displayName, video.mimeType)
-                ?.takeIf { it.startsWith("video/") } ?: return@forEachIndexed
-            val digest = MessageDigest.getInstance("SHA-256")
-            val encryptedOk = runCatching {
-                val input = context.contentResolver.openInputStream(video.uri) ?: return@runCatching false
-                val bytesWritten = input.use { stream ->
-                    VaultCrypto.encryptStreamToFile(DigestInputStream(stream, digest), encVideoFile, masterKey, video.sizeBytes)
+        vaultFileOperations.withLock {
+            val session = captureImportSession() ?: return@withLock SharedEncryptOutcome(0, emptyList(), 0)
+            val job = coroutineContext
+            fun checkActive() {
+                job.ensureActive()
+                if (unlockedMasterKey !== session.reference) throw CancellationException("Vault locked")
+            }
+            try {
+                var count = 0
+                var unprotected = 0
+                videos.forEachIndexed { idx, video ->
+                    checkActive()
+                    val mime = VaultMediaType.forArchive(video.displayName, video.mimeType)
+                        ?.takeIf { it.startsWith("video/") } ?: return@forEachIndexed
+                    onProgress(idx + 1, videos.size, video.displayName)
+                    val result = importOne(video.uri, video.sizeBytes, session.key, ::checkActive) { id, file, thumb, size ->
+                        val thumbPath = storeThumb(extractVideoThumbnail(video.uri), thumb, session.key, 78, ::checkActive)
+                        VaultVideoEntity(
+                            id, video.displayName, video.durationMs, size, video.width, video.height,
+                            mime, file.absolutePath, thumbPath, video.folderName
+                        )
+                    }
+                    if (result != null) {
+                        count++
+                        checkActive()
+                        if (backups.enabled.value) onProgress(idx + 1, videos.size, "Verifying backup")
+                        if (!backups.onImport(result.first, session.key, result.second) { checkActive() }) unprotected++
+                    }
                 }
-
-                val thumbPath = runCatching {
-                    val bmp = extractVideoThumbnail(video.uri)
-                    if (bmp != null) {
-                        val baos = ByteArrayOutputStream()
-                        bmp.compress(Bitmap.CompressFormat.JPEG, 78, baos)
-                        bmp.recycle()
-                        encThumbFile.writeBytes(VaultCrypto.encryptBytes(baos.toByteArray(), masterKey))
-                        encThumbFile.absolutePath
-                    } else null
-                }.getOrNull()
-
-                vaultDao.insert(
-                    VaultVideoEntity(
-                        id = id,
-                        displayName = video.displayName,
-                        durationMs = video.durationMs,
-                        sizeBytes = bytesWritten,
-                        width = video.width,
-                        height = video.height,
-                        mimeType = mime,
-                        encryptedFilePath = encVideoFile.absolutePath,
-                        encryptedThumbPath = thumbPath,
-                        originalFolderName = video.folderName,
-                        addedAt = System.currentTimeMillis()
-                    )
-                )
-                true
-            }.getOrDefault(false)
-
-            if (encryptedOk) {
-                count++
-                if (backups.enabled.value) onProgress(idx + 1, videos.size, "Verifying backup")
-                if (backups.onImport(id, masterKey, digest.digest()) && video.sizeBytes > 0) succeededOriginalUris.add(video.uri)
-            } else {
-                runCatching { encVideoFile.delete() }
-                runCatching { encThumbFile.delete() }
+                SharedEncryptOutcome(count, emptyList(), unprotected)
+            } finally {
+                session.key.fill(0)
             }
         }
-        masterKey.fill(0)
-        SharedEncryptOutcome(count, succeededOriginalUris, count - succeededOriginalUris.size)
     }
 
-    /**
-     * Encrypts externally shared or imported Pictures and Videos directly
-     * into the AES-256 Vault. Supports Android Share Sheet (Gallery, Google Photos, Chrome, etc.)
-     * and the in-Vault "+ Import" picker.
-     */
+    /** Encrypts shared or selected photos and videos, stopping cooperatively on Vault lock. */
     suspend fun encryptSharedUrisToVault(
         uris: List<Uri>,
         hintMimeType: String? = null,
         onProgress: (index: Int, total: Int, name: String) -> Unit
     ): SharedEncryptOutcome = withContext(Dispatchers.IO) {
-        val masterKey = resolveMasterKey() ?: return@withContext SharedEncryptOutcome(0, emptyList(), 0)
-        var count = 0
-        var unprotected = 0
-        val deletableMediaStore = mutableListOf<Uri>()
-
-        uris.forEachIndexed { idx, uri ->
-            val meta = runCatching { queryUriMeta(uri, hintMimeType) }.getOrNull() ?: return@forEachIndexed
-            onProgress(idx + 1, uris.size, meta.displayName)
-            val id = UUID.randomUUID().toString()
-            val encFile = File(vaultDir, "$id.vlt")
-            val encThumbFile = File(vaultDir, "$id.tmb")
-
-            val digest = MessageDigest.getInstance("SHA-256")
-            val ok = runCatching {
-                val input = context.contentResolver.openInputStream(uri) ?: return@runCatching false
-                val bytesWritten = input.use { stream ->
-                    VaultCrypto.encryptStreamToFile(DigestInputStream(stream, digest), encFile, masterKey, meta.sizeBytes)
+        vaultFileOperations.withLock {
+            val session = captureImportSession() ?: return@withLock SharedEncryptOutcome(0, emptyList(), 0)
+            val job = coroutineContext
+            fun checkActive() {
+                job.ensureActive()
+                if (unlockedMasterKey !== session.reference) throw CancellationException("Vault locked")
+            }
+            try {
+                var count = 0
+                var unprotected = 0
+                uris.forEachIndexed { idx, uri ->
+                    checkActive()
+                    val meta = runCatching { queryUriMeta(uri, hintMimeType) }.getOrNull() ?: return@forEachIndexed
+                    checkActive()
+                    onProgress(idx + 1, uris.size, meta.displayName)
+                    val result = importOne(uri, meta.sizeBytes, session.key, ::checkActive) { id, file, thumb, size ->
+                        val isImage = meta.mimeType.startsWith("image/")
+                        val dimensions = if (isImage) {
+                            val (bitmap, sizePx) = extractImageThumbnailAndSize(uri)
+                            VideoMetaAndThumb(0L, sizePx.first, sizePx.second, bitmap)
+                        } else extractVideoMetaAndThumb(uri)
+                        val thumbPath = storeThumb(dimensions.thumb, thumb, session.key, if (isImage) 80 else 78, ::checkActive)
+                        VaultVideoEntity(
+                            id, meta.displayName, dimensions.durationMs, size, dimensions.width, dimensions.height,
+                            meta.mimeType, file.absolutePath, thumbPath, if (isImage) "Shared Photo" else "Shared Video"
+                        )
+                    }
+                    if (result != null) {
+                        count++
+                        checkActive()
+                        if (backups.enabled.value) onProgress(idx + 1, uris.size, "Verifying backup")
+                        if (!backups.onImport(result.first, session.key, result.second) { checkActive() }) unprotected++
+                    }
                 }
-                if (bytesWritten <= 0L) return@runCatching false
-
-                val isImage = meta.mimeType.startsWith("image/", ignoreCase = true)
-                var durationMs = 0L
-                var width = 0
-                var height = 0
-
-                val thumbPath = if (isImage) {
-                    runCatching {
-                        val (bmp, dims) = extractImageThumbnailAndSize(uri)
-                        width = dims.first
-                        height = dims.second
-                        if (bmp != null) {
-                            val baos = ByteArrayOutputStream()
-                            bmp.compress(Bitmap.CompressFormat.JPEG, 80, baos)
-                            bmp.recycle()
-                            encThumbFile.writeBytes(VaultCrypto.encryptBytes(baos.toByteArray(), masterKey))
-                            encThumbFile.absolutePath
-                        } else null
-                    }.getOrNull()
-                } else {
-                    val vMeta = extractVideoMetaAndThumb(uri)
-                    durationMs = vMeta.durationMs
-                    width = vMeta.width
-                    height = vMeta.height
-                    runCatching {
-                        val bmp = vMeta.thumb
-                        if (bmp != null) {
-                            val baos = ByteArrayOutputStream()
-                            bmp.compress(Bitmap.CompressFormat.JPEG, 78, baos)
-                            bmp.recycle()
-                            encThumbFile.writeBytes(VaultCrypto.encryptBytes(baos.toByteArray(), masterKey))
-                            encThumbFile.absolutePath
-                        } else null
-                    }.getOrNull()
-                }
-
-                vaultDao.insert(
-                    VaultVideoEntity(
-                        id = id,
-                        displayName = meta.displayName,
-                        durationMs = durationMs,
-                        sizeBytes = bytesWritten,
-                        width = width,
-                        height = height,
-                        mimeType = meta.mimeType,
-                        encryptedFilePath = encFile.absolutePath,
-                        encryptedThumbPath = thumbPath,
-                        originalFolderName = if (isImage) "Shared Photo" else "Shared Video",
-                        addedAt = System.currentTimeMillis()
-                    )
-                )
-                true
-            }.getOrDefault(false)
-
-            if (ok) {
-                count++
-                if (backups.enabled.value) onProgress(idx + 1, uris.size, "Verifying backup")
-                if (!backups.onImport(id, masterKey, digest.digest()) || meta.sizeBytes <= 0) {
-                    unprotected++
-                } else if (uri.authority == MediaStore.AUTHORITY) {
-                    deletableMediaStore.add(uri)
-                }
-            } else {
-                runCatching { encFile.delete() }
-                runCatching { encThumbFile.delete() }
+                SharedEncryptOutcome(count, emptyList(), unprotected)
+            } finally {
+                session.key.fill(0)
             }
         }
-        masterKey.fill(0)
-        SharedEncryptOutcome(count, deletableMediaStore, unprotected)
+    }
+
+    private suspend fun importOne(
+        uri: Uri,
+        size: Long,
+        key: ByteArray,
+        checkActive: () -> Unit,
+        makeRecord: (String, File, File, Long) -> VaultVideoEntity
+    ): Pair<String, ByteArray>? {
+        val id = UUID.randomUUID().toString()
+        val media = File(vaultDir, "$id.vlt")
+        val thumb = File(vaultDir, "$id.tmb")
+        val digest = MessageDigest.getInstance("SHA-256")
+        var publishing = false
+        try {
+            val input = context.contentResolver.openInputStream(uri) ?: return null
+            val written = input.use { stream ->
+                checkActive()
+                VaultCrypto.encryptStreamToFile(DigestInputStream(stream, digest), media, key, size) { checkActive() }
+            }
+            checkActive()
+            val item = makeRecord(id, media, thumb, written)
+            checkActive()
+            // After Room accepts the transaction, cancellation is not evidence it rolled back.
+            publishing = true
+            vaultDao.insert(item)
+            return id to digest.digest()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return null
+        } finally {
+            if (!publishing) {
+                media.delete()
+                thumb.delete()
+            }
+        }
+    }
+
+    private fun storeThumb(
+        bitmap: Bitmap?,
+        target: File,
+        key: ByteArray,
+        quality: Int,
+        checkActive: () -> Unit
+    ): String? {
+        if (bitmap == null) return null
+        return try {
+            checkActive()
+            val encoded = ByteArrayOutputStream()
+            if (!bitmap.compress(Bitmap.CompressFormat.JPEG, quality, encoded)) return null
+            checkActive()
+            target.writeBytes(VaultCrypto.encryptBytes(encoded.toByteArray(), key))
+            target.absolutePath
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            target.delete()
+            null
+        } finally {
+            bitmap.recycle()
+        }
     }
 
     /**
@@ -369,8 +356,13 @@ class VaultRepository(
                 failures[item.id] = VaultGalleryRestoreFailure.LOCKED
                 return@forEachIndexed
             }
+            if (item.sizeBytes <= 0 || srcFile.length() - VaultCrypto.HEADER_SIZE != item.sizeBytes) {
+                failures[item.id] = VaultGalleryRestoreFailure.SOURCE_MISSING_OR_INVALID
+                return@forEachIndexed
+            }
             val mime = VaultMediaType.resolve(item.displayName, item.mimeType)
-            if (mime == null || item.sizeBytes <= 0 || srcFile.length() - VaultCrypto.HEADER_SIZE != item.sizeBytes) {
+                ?: sniffLegacyMime(srcFile, session, item.mimeType)
+            if (mime == null) {
                 failures[item.id] = VaultGalleryRestoreFailure.SOURCE_MISSING_OR_INVALID
                 return@forEachIndexed
             }
@@ -483,6 +475,20 @@ class VaultRepository(
                 VaultEraseOutcome(erasedIds, uniqueItems.size - erasedIds.size)
             }
         }
+
+    private fun sniffLegacyMime(file: File, key: ByteArray, mimeType: String): String? =
+        runCatching {
+            VaultCrypto.withDecryptedStream(file, key) { input ->
+                val header = ByteArray(512)
+                var count = 0
+                while (count < header.size) {
+                    val read = input.read(header, count, header.size - count)
+                    if (read <= 0) break
+                    count += read
+                }
+                VaultMediaType.sniffLegacy(mimeType, header.copyOf(count))
+            }
+        }.getOrNull()
 
     @Synchronized
     fun getPlayableStreamUrl(item: VaultVideoEntity): String? {

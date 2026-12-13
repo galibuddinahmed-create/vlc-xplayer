@@ -199,8 +199,23 @@ class MainActivity : ComponentActivity() {
                         launchPlayer(video.uri, video.displayName, uris, titles, index, isVaultVideo = false)
                     },
                     onResumeWatched = { item ->
+                        val stream = StreamAddress.parse(item.uriString)
                         val uri = Uri.parse(item.uriString)
-                        launchPlayer(uri, item.title, listOf(item.uriString), listOf(item.title), 0, isVaultVideo = false)
+                        if (stream == null) {
+                            launchPlayer(uri, item.title, listOf(item.uriString), listOf(item.title), 0, isVaultVideo = false)
+                        } else {
+                            lifecycleScope.launch {
+                                val remembered = try {
+                                    (application as XPlayerApplication).playbackHistory.isRemembered(stream.url).await()
+                                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                    throw cancelled
+                                } catch (_: Exception) {
+                                    false
+                                }
+                                launchPlayer(uri, stream.label, listOf(stream.url), listOf(stream.label),
+                                    0, isVaultVideo = false, saveNetworkStream = remembered, resumeExistingHistory = true)
+                            }
+                        }
                     },
                     onRemoveHistoryItem = viewModel::removeHistoryItem,
                     onToggleVideoSelect = viewModel::toggleVideoSelection,
@@ -498,7 +513,8 @@ class MainActivity : ComponentActivity() {
         playlistTitles: List<String>,
         startIndex: Int,
         isVaultVideo: Boolean,
-        saveNetworkStream: Boolean = false
+        saveNetworkStream: Boolean = false,
+        resumeExistingHistory: Boolean = false
     ) {
         val intent = Intent(this, PlayerActivity::class.java).apply {
             data = uri
@@ -510,6 +526,7 @@ class MainActivity : ComponentActivity() {
             putExtra(PlayerActivity.EXTRA_START_INDEX, startIndex)
             putExtra(PlayerActivity.EXTRA_IS_VAULT_VIDEO, isVaultVideo)
             putExtra(PlayerActivity.EXTRA_SAVE_NETWORK_STREAM, saveNetworkStream)
+            putExtra(PlayerActivity.EXTRA_RESUME_EXISTING_HISTORY, resumeExistingHistory)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         startActivity(intent)

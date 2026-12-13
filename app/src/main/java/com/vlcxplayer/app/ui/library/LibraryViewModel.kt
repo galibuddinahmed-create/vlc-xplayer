@@ -20,6 +20,7 @@ import com.vlcxplayer.app.data.media.VideoItem
 import com.vlcxplayer.app.data.media.VideoRowUiModel
 import com.vlcxplayer.app.data.vault.SharedEncryptOutcome
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
@@ -139,6 +140,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     private data class VaultImportBatch(val uris: List<Uri>, val mime: String?)
     private val imports = VaultImportQueue<VaultImportBatch>()
     private var importJob: Job? = null
+    private var runningImport = false
     private val vaultOperation = Mutex()
     private val noticePrefs = application.getSharedPreferences("vault_import_notices", 0)
     private val importNotices = MutableStateFlow(
@@ -263,6 +265,19 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     }
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), LibraryUiState())
+
+    init {
+        if (noticePrefs.getInt("pending_import_batches", 0) > 0) {
+            // A share's temporary URI permission may have expired when the process stopped.
+            // Persist only that the work was interrupted, not the private URIs or expired grants.
+            addImportNotice("Vault imports were interrupted when Velo closed. Original files were kept. Select or share any missing files again.")
+        }
+        viewModelScope.launch {
+            isVaultUnlocked.collect { open ->
+                if (open) drainImports() else importJob?.cancel()
+            }
+        }
+    }
 
     fun startAutoRefreshObserver() {
         if (observerStarted) return
@@ -409,15 +424,14 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         if (deleted.isEmpty()) return
         val deletedIds = rawVideos.value.filter { it.uri in deleted }.map { it.id }.toSet()
         selectedVideoIds.value = selectedVideoIds.value - deletedIds
-        viewModelScope.launch(Dispatchers.IO) {
-            deleted.forEach { uri ->
-                try {
-                    dao.deleteState(uri.toString())
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    // Do not claim an unconfirmed filesystem result based on history cleanup.
-                }
+        val removal = app.playbackHistory.removeHistory(deleted.map(Uri::toString))
+        viewModelScope.launch {
+            try {
+                removal.await()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                showBanner("Files removed, but playback history could not be cleared.")
             }
         }
         refreshLibrary(silent = true)
@@ -431,7 +445,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     fun dismissPinSetupModal() {
         if (!imports.isEmpty) {
             imports.clear()
-            showBanner("Queued imports cancelled. Original files kept.")
+            addImportNotice("Queued imports cancelled. Original files kept.")
         }
         showPinSetupModal.value = false
     }
@@ -457,6 +471,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             showBanner("Import not queued. Try a smaller batch or finish pending imports first. Originals kept.")
             return
         }
+        persistImportStatus()
         activeTab.value = LibraryTab.VAULT
         clearSelection()
         viewModelScope.launch {
@@ -477,29 +492,43 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun drainImports() {
-        if (importJob?.isActive == true || !vaultRepo.isUnlocked() || imports.isEmpty) return
-        importJob = viewModelScope.launch {
-            while (!imports.isEmpty && vaultRepo.isUnlocked()) {
-                vaultOperation.withLock {
-                    if (!vaultRepo.isUnlocked()) return@withLock
-                    val batch = imports.next() ?: return@withLock
-                    val total = batch.uris.size
-                    vaultBusyMessage.value = "Importing $total file(s)…"
-                    try {
-                        val outcome = vaultRepo.encryptSharedUrisToVault(batch.uris, batch.mime) { index, count, _ ->
-                            vaultBusyMessage.value = "Importing $index of $count…"
+        if (importJob != null || !vaultRepo.isUnlocked() || imports.isEmpty) return
+        // Assign before starting so fast lock/unlock cannot mistake a cancelling job for an idle queue.
+        importJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                while (!imports.isEmpty && vaultRepo.isUnlocked()) {
+                    vaultOperation.withLock {
+                        if (!vaultRepo.isUnlocked()) return@withLock
+                        val batch = imports.next() ?: return@withLock
+                        runningImport = true
+                        val total = batch.uris.size
+                        vaultBusyMessage.value = "Importing $total file(s)…"
+                        try {
+                            val outcome = vaultRepo.encryptSharedUrisToVault(batch.uris, batch.mime) { index, count, _ ->
+                                vaultBusyMessage.value = "Importing $index of $count…"
+                            }
+                            runningImport = false
+                            finishImport(outcome, total)
+                        } catch (cancelled: CancellationException) {
+                            runningImport = false
+                            addImportNotice("Import interrupted. Original files were kept. Check Vault before importing missing files again.")
+                            throw cancelled
+                        } catch (_: Exception) {
+                            runningImport = false
+                            addImportNotice("Import interrupted. Original files were kept. Check Vault before importing missing files again.")
+                        } finally {
+                            vaultBusyMessage.value = null
                         }
-                        finishImport(outcome, total)
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Exception) {
-                        addImportNotice("Import interrupted. Original files kept. Check Vault before trying again.")
-                    } finally {
-                        vaultBusyMessage.value = null
                     }
+                }
+            } finally {
+                importJob = null
+                if (kotlinx.coroutines.currentCoroutineContext().isActive || viewModelScope.coroutineContext.isActive) {
+                    drainImports()
                 }
             }
         }
+        importJob?.start()
     }
 
     private fun finishImport(outcome: SharedEncryptOutcome, total: Int) {
@@ -522,7 +551,15 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
 
     private fun storeNotices(notices: List<VaultImportNotice>) {
         importNotices.value = notices
-        noticePrefs.edit().putString("records", notices.joinToString("\n") { "${it.id}|${it.message}" }).apply()
+        persistImportStatus()
+    }
+
+    private fun persistImportStatus() {
+        val pending = imports.size + if (runningImport) 1 else 0
+        noticePrefs.edit()
+            .putString("records", importNotices.value.joinToString("\n") { "${it.id}|${it.message}" })
+            .putInt("pending_import_batches", pending)
+            .apply()
     }
 
     fun unlockVault(pin: String, onResult: (Boolean) -> Unit) {
@@ -543,6 +580,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
 
     fun lockVault() {
         vaultRepo.lock()
+        importJob?.cancel()
         selectedVaultIds.value = emptySet()
     }
 
@@ -618,13 +656,23 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     suspend fun loadVaultFullPhoto(item: VaultVideoEntity): Bitmap? = vaultRepo.loadDecryptedFullPhoto(item)
 
     fun removeHistoryItem(uriString: String) {
-        viewModelScope.launch { dao.deleteState(uriString) }
+        val removal = app.playbackHistory.removeHistory(listOf(uriString))
+        viewModelScope.launch {
+            try {
+                removal.await()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                showBanner("Could not remove the history entry. Try again.")
+            }
+        }
     }
 
     fun deleteStream(url: String) {
+        val removal = app.playbackHistory.forgetStream(url)
         viewModelScope.launch {
             try {
-                dao.forgetStream(url)
+                removal.await()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {

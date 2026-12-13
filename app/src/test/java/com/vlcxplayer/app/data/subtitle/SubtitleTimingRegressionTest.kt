@@ -63,6 +63,32 @@ class SubtitleTimingRegressionTest {
         assertEquals("Hi, there!\nNew line", cue.text)
     }
 
+    @Test fun assKeepsTextInMiddleColumnsAndHeaderlessEvents() {
+        val reordered = "[Events]\nFormat: Start, Text, End, Style\n" +
+            "Dialogue: 0:00:01.00,Hello, world!,0:00:02.00,Default"
+        val headerless = "Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,Hey"
+        assertEquals("Hello, world!", SrtParser.parseText(reordered).single().text)
+        assertEquals("Hey", SrtParser.parseText(headerless).single().text)
+        assertEquals("Hey", SrtParser.parseText("[Script Info]\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize\n" + headerless).single().text)
+        val srt = "1\n00:00:01,000 --> 00:00:02,000\nDialogue: Not an ASS event."
+        assertEquals("Dialogue: Not an ASS event.", SrtParser.parseText(srt).single().text)
+    }
+
+    @Test fun srtSoftBreakDisplaysAsNewlineButBakesWithoutChangingSourceText() {
+        val source = File.createTempFile("original_break_", ".srt")
+        val output = File.createTempFile("adjusted_break_", ".srt")
+        try {
+            source.writeText("1\n00:00:01,000 --> 00:00:02,000\nFirst\\NSecond")
+            val cues = SrtParser.parseForRewrite(source)
+            assertEquals("First\nSecond", cues.single().text)
+            SrtParser.writeCalibratedSrt(cues, 100, outputFile = output)
+            assertTrue(output.readText().contains("First\\NSecond"))
+        } finally {
+            source.delete()
+            output.delete()
+        }
+    }
+
     @Test fun vttKeepsCueTextButOmitsIdentifiersAndComments() {
         val text = """
             WEBVTT
@@ -107,6 +133,7 @@ class SubtitleTimingRegressionTest {
         assertFalse(SubtitleAutoCalibrator.needsScaling(23.976, 24.0))
         assertFalse(SubtitleAutoCalibrator.needsScaling(29.97, 30.0))
         assertFalse(SubtitleAutoCalibrator.needsScaling(60.0, 59.94))
+        assertFalse(SubtitleAutoCalibrator.needsScaling(48.0, 47.952))
         assertTrue(SubtitleAutoCalibrator.needsScaling(23.976, 25.0))
     }
 }

@@ -557,15 +557,16 @@ private fun AutoCalibrateTab(
         }
 
         subState.lastCalibration?.let { cal ->
+            val applied = cal.confidencePercent > 0 || cal.calibratedFile != null
             item {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(4.dp))
-                        .background(Color(0x2234D399))
+                        .background(if (applied) Color(0x2234D399) else colors.border)
                         .padding(horizontal = 10.dp, vertical = 7.dp)
                 ) {
-                    Text(cal.summary, color = XGreenSuccess, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Text(cal.summary, color = if (applied) XGreenSuccess else XTextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
         }

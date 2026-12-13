@@ -9,6 +9,20 @@ internal object OnlineSubtitleSupport {
     fun stremioId(title: String, season: Int?, episode: Int?): String =
         if (season != null && episode != null) "$title:$season:$episode" else title
 
+    fun needsEpisodeNumbers(isSeries: Boolean, season: Int?, episode: Int?): Boolean =
+        isSeries && (season == null || season < 0 || episode == null || episode <= 0)
+
+    internal data class ProviderPage(val order: String, val page: Int)
+    val openSubtitlesPages: List<ProviderPage> = (1..4).flatMap { page ->
+        listOf(ProviderPage("download_count", page), ProviderPage("upload_date", page))
+    }
+
+    private val isoLanguageAliases by lazy {
+        Locale.getISOLanguages().mapNotNull { iso2 ->
+            runCatching { Locale.forLanguageTag(iso2).isO3Language to iso2 }.getOrNull()
+        }.toMap()
+    }
+
     fun languageKey(language: String): String {
         val normalized = language.trim().lowercase(Locale.ROOT).replace('_', '-')
         return when (normalized) {
@@ -29,7 +43,10 @@ internal object OnlineSubtitleSupport {
             "dut", "nld", "nl", "dutch" -> "nl"
             "pol", "pl", "polish" -> "pl"
             "ind", "id", "indonesian" -> "id"
-            else -> normalized
+            else -> {
+                val prefix = normalized.substringBefore('-')
+                (isoLanguageAliases[prefix] ?: prefix) + normalized.removePrefix(prefix)
+            }
         }
     }
 

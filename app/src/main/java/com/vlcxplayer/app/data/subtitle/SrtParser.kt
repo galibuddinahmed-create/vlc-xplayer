@@ -73,7 +73,12 @@ object SrtParser {
         return String(bytes, Charset.forName(legacy))
     }
 
-    private fun readText(file: File): String = file.inputStream().use { decodeBytesToUtf8(readSubtitle(it)) }
+    private fun readText(file: File): String {
+        // Styled files may embed fonts. Keep the larger limit local to ASS/SSA parsing.
+        val limit = if (file.extension.equals("ass", true) || file.extension.equals("ssa", true))
+            32 * 1024 * 1024 else 8 * 1024 * 1024
+        return file.inputStream().use { decodeBytesToUtf8(readSubtitle(it, limit)) }
+    }
     private fun normalize(raw: String): String = raw.removePrefix("\uFEFF")
         .replace("\r\n", "\n").replace("\r", "\n")
 
@@ -104,7 +109,10 @@ object SrtParser {
         ?.trimStart()?.let { it == "WEBVTT" || it.startsWith("WEBVTT ") || it.startsWith("WEBVTT\t") } == true
     private fun isAss(text: String) = text.lineSequence().any {
         val line = it.trim()
-        line.equals("[Script Info]", true) || line.equals("[Events]", true)
+        line.equals("[Script Info]", true) || line.equals("[Events]", true) ||
+            (line.startsWith("Dialogue:", true) && assTimestampRegex.matches(
+                line.substringAfter(':').split(',', limit = 3).getOrNull(1).orEmpty()
+            ))
     }
 
     private data class Timing(val start: Long, val end: Long, val settings: String)
@@ -129,7 +137,7 @@ object SrtParser {
                         "This SRT contains unsupported timing settings. The current subtitle was kept."
                     }
                 }
-                addCue(cues, t, raw)
+                addCue(cues, t, raw, displayRaw = raw.replace("\\N", "\n"))
             }
             body.clear()
         }
@@ -171,7 +179,8 @@ object SrtParser {
 
     private fun parseAss(text: String): List<SubtitleCue> {
         val cues = mutableListOf<SubtitleCue>()
-        var inEvents = false
+        val hasExplicitEvents = text.lineSequence().any { it.trim().equals("[Events]", true) }
+        var inEvents = !hasExplicitEvents
         var fields = defaultAssFields
         fun assTime(value: String): Long? {
             val m = assTimestampRegex.matchEntire(value) ?: return null
@@ -180,21 +189,42 @@ object SrtParser {
         for (raw in text.lineSequence()) {
             val line = raw.trim()
             if (line.startsWith("[")) {
-                inEvents = line.equals("[Events]", true)
+                inEvents = !hasExplicitEvents || line.equals("[Events]", true)
                 continue
             }
             if (!inEvents) continue
             if (line.startsWith("Format:", true)) {
-                fields = line.substringAfter(':').split(',').map { it.trim().lowercase(java.util.Locale.ROOT) }
+                val format = line.substringAfter(':').split(',', limit = 31)
+                    .map { it.trim().lowercase(java.util.Locale.ROOT) }
+                if (format.size in 3..30 && listOf("start", "end", "text").all { it in format }) fields = format
             } else if (line.startsWith("Dialogue:", true)) {
-                // ASS defines Text last so it may contain arbitrary commas.
-                if (fields.lastOrNull() != "text" || fields.size < 3) continue
-                val values = line.substringAfter(':').split(',', limit = fields.size)
-                if (values.size != fields.size) continue
+                val textIndex = fields.indexOf("text")
+                if (textIndex < 0 || fields.size !in 3..30) continue
+                // Read non-text columns from both ends so commas inside Text survive.
+                val payload = line.substringAfter(':')
+                val values = MutableList(fields.size) { "" }
+                var left = 0
+                var right = payload.length
+                var malformed = false
+                for (i in 0 until textIndex) {
+                    val comma = payload.indexOf(',', left)
+                    if (comma < 0 || comma >= right) { malformed = true; break }
+                    values[i] = payload.substring(left, comma)
+                    left = comma + 1
+                }
+                if (malformed) continue
+                for (i in fields.lastIndex downTo textIndex + 1) {
+                    val comma = payload.lastIndexOf(',', right - 1)
+                    if (comma < left) { malformed = true; break }
+                    values[i] = payload.substring(comma + 1, right)
+                    right = comma
+                }
+                if (malformed) continue
+                values[textIndex] = payload.substring(left, right)
                 val start = values.getOrNull(fields.indexOf("start"))?.let(::assTime) ?: continue
                 val end = values.getOrNull(fields.indexOf("end"))?.let(::assTime) ?: continue
                 if (end <= start) continue
-                val dialogue = values.last()
+                val dialogue = values[textIndex]
                 // Power-of-two drawing mode is not dialogue, regardless of the number of drawing commands.
                 if (assDrawingRegex.containsMatchIn(dialogue)) continue
                 addCue(cues, Timing(start, end, ""), dialogue.replace("\\N", "\n")
@@ -204,8 +234,8 @@ object SrtParser {
         return cues
     }
 
-    private fun addCue(cues: MutableList<SubtitleCue>, t: Timing, raw: String) {
-        val plain = entitiesRegex.replace(raw.replace(htmlTagRegex, "").replace(assOverrideTagRegex, "")) { m ->
+    private fun addCue(cues: MutableList<SubtitleCue>, t: Timing, raw: String, displayRaw: String = raw) {
+        val plain = entitiesRegex.replace(displayRaw.replace(htmlTagRegex, "").replace(assOverrideTagRegex, "")) { m ->
             when (val entity = m.value.removePrefix("&").removeSuffix(";")) {
                 "amp" -> "&"
                 "lt" -> "<"

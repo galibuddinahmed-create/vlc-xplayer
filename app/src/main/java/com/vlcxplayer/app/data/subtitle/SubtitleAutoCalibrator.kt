@@ -190,7 +190,7 @@ object SubtitleAutoCalibrator {
 
     // Use each rate's nearest standard representation for real conversions, but don't
     // manufacture drift from a rounded hint when the two rates are in the same NTSC family.
-    private val rateFamilies = listOf(24.0, 30.0, 60.0)
+    private val rateFamilies = listOf(24.0, 30.0, 48.0, 60.0)
     private const val FPS_TOLERANCE = 0.003
     private fun normalizedFps(fps: Double): Double {
         for (whole in rateFamilies) {
@@ -219,7 +219,8 @@ object SubtitleAutoCalibrator {
     internal fun findBestLag(audio: FloatArray, sub: FloatArray): Pair<Int, Int> {
         val n = minOf(audio.size, sub.size)
         if (n < 100) return 0 to 0
-        val radius = minOf(MAX_LAG_BINS, n / 4)
+        val radius = minOf(MAX_LAG_BINS, if (n < 300) n / 10 else n / 4)
+        val samePeakRadius = minOf(10, maxOf(3, radius / 2))
         val scores = DoubleArray(2 * radius + 1)
         var best = 0
         var peak = 0.0
@@ -250,7 +251,7 @@ object SubtitleAutoCalibrator {
             }
         }
         // Neighbouring bins belong to the same peak. Reject flat or repeated matches.
-        val second = scores.indices.filter { abs(it - radius - best) > 10 }.maxOf { scores[it] }
+        val second = scores.indices.filter { abs(it - radius - best) > samePeakRadius }.maxOfOrNull { scores[it] } ?: return 0 to 0
         if (peak < 0.30 || peak - second < 0.05) return 0 to 0
         return best to (100 * peak).toInt().coerceIn(1, 100)
     }

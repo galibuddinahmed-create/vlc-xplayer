@@ -19,3 +19,25 @@ internal class ManualSubtitleDelayEdits {
     fun delayForNewSubtitle(snapshot: Long, manualDelayMs: Long): Long =
         if (changedSince(snapshot)) manualDelayMs else 0L
 }
+
+
+/** VLC reports seeking asynchronously; a late progress event must not erase a new checkpoint. */
+internal class SeekCheckpoint {
+    private var target: Long? = null
+    private var requestedAt = 0L
+
+    fun request(positionMs: Long, now: Long) {
+        target = positionMs
+        requestedAt = now
+    }
+
+    fun onNativePosition(positionMs: Long, now: Long) {
+        val requested = target ?: return
+        if (now - requestedAt >= 10_000L || kotlin.math.abs(positionMs - requested) <= 300L) clear()
+    }
+
+    fun position(nativePositionMs: Long, now: Long): Long =
+        target?.takeIf { now - requestedAt < 10_000L } ?: nativePositionMs
+
+    fun clear() { target = null }
+}

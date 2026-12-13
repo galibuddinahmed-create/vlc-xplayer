@@ -1,12 +1,12 @@
 package com.vlcxplayer.app
 
 import android.app.Application
-import kotlinx.coroutines.launch
 import android.graphics.Bitmap
 import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.memory.MemoryCache
 import com.vlcxplayer.app.data.local.AppDatabase
+import com.vlcxplayer.app.data.local.PlaybackHistoryStore
 import com.vlcxplayer.app.data.local.UserPreferences
 import com.vlcxplayer.app.data.media.FastVideoThumbFetcher
 import com.vlcxplayer.app.data.vault.VaultRepository
@@ -24,16 +24,8 @@ class XPlayerApplication : Application(), ImageLoaderFactory {
     fun playlist(token: String) = playlists.get(token)
 
     private val writes = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
-    private var lastSave: kotlinx.coroutines.Job? = null
-
-    @Synchronized
-    fun enqueuePlaybackSave(save: suspend () -> Unit) {
-        val previous = lastSave
-        lastSave = writes.launch {
-            previous?.join()
-            save()
-        }
-    }
+    internal lateinit var playbackHistory: PlaybackHistoryStore
+        private set
 
     lateinit var database: AppDatabase
         private set
@@ -47,6 +39,7 @@ class XPlayerApplication : Application(), ImageLoaderFactory {
     override fun onCreate() {
         super.onCreate()
         database = AppDatabase.getInstance(this)
+        playbackHistory = PlaybackHistoryStore(database.playbackStateDao(), writes)
         preferences = UserPreferences(this)
         vaultRepository = VaultRepository(this, database.vaultDao(), preferences)
     }

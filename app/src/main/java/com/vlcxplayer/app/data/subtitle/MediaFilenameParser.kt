@@ -22,14 +22,16 @@ object MediaFilenameParser {
 
     private val seasonEpisodeRegexes = listOf(
         Regex("""(?i)\bS(\d{1,2})[\s._-]*EP?(\d{1,4})(?=E\d|\b)"""),
-        Regex("""(?i)\b(?!4x3\b|16x9\b|16x10\b|21x9\b|32x9\b)(\d{1,2})x(\d{1,4})\b"""),
+        Regex("""(?i)\b(?!4x3\b|3x4\b|9x16\b|16x9\b|16x10\b|10x16\b|21x9\b|9x21\b|32x9\b|9x32\b)(\d{1,2})x(\d{1,4})\b"""),
         Regex("""(?i)\bSeason[\s._-]*(\d{1,2})[\s._-]*Ep(?:isode)?[\s._-]*(\d{1,4})\b""")
     )
-    private val episodeRegex = Regex("""(?i)(?:\bEp(?:isode)?[\s._-]*|\s+-\s+)(\d{1,4})(?:v\d+)?\b""")
+    private val explicitEpisodeRegex = Regex("""(?i)\bEp(?:isode)?[\s._-]*(\d{1,4})(?:v\d+)?\b""")
+    private val animeEpisodeRegex = Regex("""(?i)\s+-\s+(\d{1,4})(v\d+)?\b""")
+    private val decimalRatioPrefix = Regex("""\b\d[.,]$""")
     private val roundRegex = Regex("""(?i)\bRound[\s._-]*0*(\d{1,3})\b""")
     private val airDateRegex = Regex("""(?<!\d)((?:19|20)\d{2})[. _-](\d{1,2})[. _-](\d{1,2})(?!\d)""")
     private val partRegex = Regex("""(?i)\b(part|cd|disc|disk)[. _-]*(\d{1,2}|[ivx]{1,5}|one|two|three|four|five|six|seven|eight|nine|ten)\b""")
-    private val editionRegex = Regex("""(?i)\b(extended(?:[. _-]+cut)?|unrated|director['’]?s[. _-]+cut|theatrical(?:[. _-]+cut)?)\b""")
+    private val editionRegex = Regex("""(?i)\b(extended(?:[. _-]+cut)?|unrated|director['’]?s[. _-]+cut|theatrical(?:[. _-]+cut)?|(?:ultimate|final|special|restored|original)[. _-]+(?:cut|edition)|remaster(?:ed)?|criterion(?:[. _-]+collection)?)\b""")
     private val numberWords = listOf("one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten")
     private val romanNumbers = listOf("i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x")
 
@@ -38,6 +40,9 @@ object MediaFilenameParser {
         ?: romanNumbers.indexOf(value.lowercase()).takeIf { it >= 0 }?.plus(1)?.toString() ?: value.lowercase()
 
     private val leadingBracketRegex = Regex("""^\s*\[[^\]]+\]\s*""")
+    private val bracketFollowedByMetadata = Regex(
+        """(?i)^\s*[._ -]*\(?(?:S\d{1,2}[._ -]*EP?\d|\d{1,2}x\d{1,4}\b|Season\b|Ep(?:isode)?[. _-]*\d|Round[. _-]*\d|\d{3,4}p\b|4k\b)"""
+    )
     private val anyBracketRegex = Regex("""\[[^\]]+\]""")
     private val releaseGroupRegex = Regex("""-([A-Za-z0-9]{2,14})(?:\[.*\])?$""")
     private val nonGroupTokenRegex = Regex("""(?i)(dl|ray|rip|bit|hd|cam|x264|x265|hevc)""")
@@ -48,17 +53,17 @@ object MediaFilenameParser {
     private val resolutionRegex = Regex("""(?i)\b(2160p|1080p|720p|480p|4k|uhd)\b""")
     private val sourceRegex = Regex("""(?i)\b(remux|blu-?ray|bdrip|brrip|web-?dl|webrip|hdtv|dvdrip|cam|ts|hdcam|amzn|nf|dsnp|atvp)\b""")
     private val junkTokensRegex = Regex(
-        """(?i)(?<=\s)(2160p|1080p|720p|480p|4k|uhd|hdr10\+?|hdr|dv|dolby|atmos|remux|blu-?ray|bdrip|brrip|web-?dl|webrip|web|hdtv|dvdrip|cam|hdcam|x264|x265|h\.?264|h\.?265|hevc|av1|xvid|divx|10bit|8bit|aac|ac3|eac3|ddp5\.?1|dd5\.?1|dts(?:-hd)?|truehd|flac|mp3|dual[\s._-]?audio|multi|proper|repack|extended|unrated|directors[\s._-]?cut|amzn|nf|dsnp|hmax|atvp|yify|yts|rarbg|evo|sparks|flux|ntb|galaxyrg|pahe|psa|subsplease)\b.*"""
+        """(?i)(?<=\s)(2160p|1080p|720p|480p|4k|uhd|hdr10\+?|hdr|dv|dolby|atmos|remux|blu-?ray|bdrip|brrip|web-?dl|webrip|web|hdtv|dvdrip|cam|hdcam|ts|telesync|x264|x265|h\.?264|h\.?265|hevc|av1|xvid|divx|10bit|8bit|aac|ac3|eac3|ddp5\.?1|dd5\.?1|dts(?:-hd)?|truehd|flac|mp3|dual[\s._-]?audio|multi|proper|repack|extended|unrated|directors[\s._-]?cut|amzn|nf|dsnp|hmax|atvp|yify|yts|rarbg|evo|sparks|flux|ntb|galaxyrg|pahe|psa|subsplease)\b.*"""
     )
 
     fun parse(filename: String): ParsedMediaQuery {
-        val noExt = filename.substringBeforeLast('.').replace('_', ' ')
+        val noExt = filename.substringBeforeLast('.').replace('_', ' ').trim()
         // A bracketed word can be the title ([REC].2007), not always an anime release group.
         val leading = leadingBracketRegex.find(noExt)
         val firstYear = yearRegex.find(noExt)
         val bracketIsTitle = leading?.let { bracket ->
             val after = bracket.range.last + 1
-            after == noExt.length || firstYear?.let { year ->
+            after == noExt.length || bracketFollowedByMetadata.containsMatchIn(noExt.substring(after)) || firstYear?.let { year ->
                 year.range.first >= after && noExt.substring(after, year.range.first).none(Char::isLetterOrDigit)
             } == true
         } == true
@@ -79,8 +84,10 @@ object MediaFilenameParser {
         }
         if (dateMatch != null) titleCutIndex = minOf(titleCutIndex, dateMatch.first.range.first)
 
-        for (regex in seasonEpisodeRegexes) {
-            val match = regex.find(strippedBrackets)
+        for ((index, regex) in seasonEpisodeRegexes.withIndex()) {
+            val match = regex.findAll(strippedBrackets).firstOrNull { hit ->
+                index != 1 || !decimalRatioPrefix.containsMatchIn(strippedBrackets.substring(0, hit.range.first))
+            }
             if (match != null) {
                 season = match.groupValues[1].toIntOrNull()
                 episode = match.groupValues[2].toIntOrNull()
@@ -89,7 +96,15 @@ object MediaFilenameParser {
             }
         }
         if (episodeIndex == null && dateMatch == null) {
-            val match = episodeRegex.find(strippedBrackets)?.takeUnless { it.groupValues[1].toIntOrNull() in 1880..2039 }
+            val match = explicitEpisodeRegex.find(strippedBrackets) ?: animeEpisodeRegex.findAll(strippedBrackets)
+                .firstOrNull { hit ->
+                    val digits = hit.groupValues[1]
+                    // A plain "Movie - 2" can be a sequel. Anime patterns usually add a
+                    // revision, pad the number, or have a bracketed release group.
+                    digits.toIntOrNull() !in 1880..2039 &&
+                        (hit.groupValues[2].isNotEmpty() || (digits.length > 1 && digits[0] == '0') ||
+                            (leading != null && !bracketIsTitle))
+                }
             episode = match?.groupValues?.get(1)?.toIntOrNull()
             episodeIndex = match?.range?.first
         }
@@ -105,7 +120,9 @@ object MediaFilenameParser {
                 it.startsWith("extended") -> "extended"
                 it.startsWith("director") -> "director"
                 it.startsWith("theatrical") -> "theatrical"
-                else -> it
+                it.startsWith("remaster") -> "remastered"
+                it.startsWith("criterion") -> "criterion"
+                else -> it.replace(Regex("[. _-]+"), " ")
             }
         }
 

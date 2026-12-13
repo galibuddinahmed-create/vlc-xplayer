@@ -13,6 +13,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import org.videolan.libvlc.LibVLC
 import org.videolan.libvlc.Media
 import org.videolan.libvlc.MediaPlayer
@@ -64,10 +65,11 @@ class VlcPlayerController(
     private var embeddedSubtitleIds: Set<Int>? = null
     private var externalSubtitleActive = false
     private var pendingSeekMs: Long = 0L
+    private val seekCheckpoint = SeekCheckpoint()
     private var pendingSubPath: String? = null
     private var pendingSubDelayMs: Long? = null
     private var pendingAudioDelayMs: Long? = null
-    private var pendingSpeed: Float = 1.0f
+    private var pendingSpeed: Float? = null
 
     private var trackRefreshRunnable: Runnable? = null
 
@@ -156,9 +158,9 @@ class VlcPlayerController(
                     val len = mediaPlayer.length
                     if (len > 0L) durationMs = len
                     applyPendingSeek()
-                    if (pendingSpeed != 1.0f) {
-                        mediaPlayer.rate = pendingSpeed
-                        pendingSpeed = 1.0f
+                    pendingSpeed?.let {
+                        pendingSpeed = null
+                        mediaPlayer.rate = it
                     }
                     pendingAudioDelayMs?.let {
                         mediaPlayer.setAudioDelay(it * 1000L)
@@ -198,6 +200,7 @@ class VlcPlayerController(
             }
             MediaPlayer.Event.TimeChanged -> {
                 positionMs = timeVal.coerceAtLeast(0L)
+                seekCheckpoint.onNativePosition(positionMs, SystemClock.elapsedRealtime())
                 if (isBuffering) {
                     isBuffering = false
                     onPlaybackStateChanged(isPlaying, false)
@@ -332,24 +335,12 @@ class VlcPlayerController(
         if (released.get()) return
         val req = PlayRequest(uri, hwAccel, resumePositionMs, externalSubtitlePath,
             subtitleDelayMs, audioDelayMs, playbackSpeed, audioTrack)
-        val revision = mediaEvents.advance()
-        mediaPlayer.setEventListener(null)
-        trackRefreshRunnable?.let { mainHandler.removeCallbacks(it) }
-        openJob?.cancel()
-        closeAsset(readyAsset)
-        readyAsset = null
+        clearInput()
+        val revision = mediaEvents.current()
         pendingPlayRequest = req
-        runCatching { mediaPlayer.stop() }
-        runCatching { mediaPlayer.media = null }
-        closeAsset(currentAsset)
-        currentAsset = null
-        playbackReady = false
-        nativeInputStarted = false
-        resumeOpeningInput = false
+        positionMs = resumePositionMs.coerceAtLeast(0L)
         pauseWhenReady = paused
-        isPlaying = false
         isBuffering = true
-        seekable = false
         onSeekabilityChanged(false)
         onPlaybackStateChanged(false, true)
         resolvingContent = uri.scheme.equals("content", ignoreCase = true)
@@ -375,6 +366,33 @@ class VlcPlayerController(
             readyAsset = asset
             bindOutput()
         }
+    }
+
+    /** Stop the old input immediately, before the title/database/provider for the next one is ready. */
+    fun clearInput() {
+        if (released.get()) return
+        mediaEvents.advance()
+        mediaPlayer.setEventListener(null)
+        trackRefreshRunnable?.let { mainHandler.removeCallbacks(it) }
+        openJob?.cancel()
+        openJob = null
+        resolvingContent = false
+        pendingPlayRequest = null
+        closeAsset(readyAsset)
+        readyAsset = null
+        runCatching { mediaPlayer.stop() }
+        runCatching { mediaPlayer.media = null }
+        closeAsset(currentAsset)
+        currentAsset = null
+        nativeInputStarted = false
+        playbackReady = false
+        resumeOpeningInput = false
+        isPlaying = false
+        seekable = false
+        seekCheckpoint.clear()
+        pendingSeekMs = 0L
+        positionMs = 0L
+        durationMs = 0L
     }
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
@@ -502,16 +520,27 @@ class VlcPlayerController(
         ) return false
         pendingSeekMs = 0L
         return runCatching {
-            mediaPlayer.time = ms.coerceIn(0L, durationMs)
+            val target = ms.coerceIn(0L, durationMs)
+            if (mediaPlayer.setTime(target) < 0L) return false
+            seekCheckpoint.request(target, SystemClock.elapsedRealtime())
             true
         }.getOrDefault(false)
     }
 
-    fun seekBy(deltaMs: Long): Boolean = seekTo(positionMs + deltaMs)
+    fun positionForCheckpoint(): Long =
+        seekCheckpoint.position(positionMs, SystemClock.elapsedRealtime())
+
+    fun seekBy(deltaMs: Long): Boolean = seekTo(positionForCheckpoint() + deltaMs)
 
     fun setPlaybackSpeed(speed: Float) {
         if (released.get()) return
-        runCatching { mediaPlayer.rate = speed.coerceIn(0.25f, 3.0f) }
+        val bounded = speed.coerceIn(0.25f, 3.0f)
+        pendingPlayRequest?.let {
+            pendingPlayRequest = it.copy(playbackSpeed = bounded)
+            return
+        }
+        if (!playbackReady) pendingSpeed = bounded
+        else runCatching { mediaPlayer.rate = bounded }
     }
 
     fun setAspectMode(mode: AspectMode) {
@@ -545,10 +574,14 @@ class VlcPlayerController(
         return runCatching { mediaPlayer.audioTrack }.getOrDefault(-1)
     }
 
-    fun setAudioTrack(id: Int) {
+    fun setAudioTrack(track: TrackOption) {
         if (released.get()) return
-        pendingAudioTrack = null
-        runCatching { mediaPlayer.setAudioTrack(id) }
+        pendingPlayRequest?.let {
+            pendingPlayRequest = it.copy(audioTrack = track)
+            return
+        }
+        pendingAudioTrack = track
+        if (playbackReady) restoreAudioTrack()
     }
 
     private fun restoreAudioTrack() {
@@ -646,7 +679,12 @@ class VlcPlayerController(
 
     fun setAudioDelayMs(delayMs: Long) {
         if (released.get()) return
-        runCatching { mediaPlayer.setAudioDelay(delayMs * 1000L) }
+        pendingPlayRequest?.let {
+            pendingPlayRequest = it.copy(audioDelayMs = delayMs)
+            return
+        }
+        if (!playbackReady) pendingAudioDelayMs = delayMs
+        else runCatching { mediaPlayer.setAudioDelay(delayMs * 1000L) }
     }
 
     fun getVideoMetadata(): Triple<Int, Int, Double?> {
