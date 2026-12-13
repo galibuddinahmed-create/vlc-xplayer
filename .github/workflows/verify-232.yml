@@ -19,7 +19,8 @@ jobs:
           java-version: '17'
       - name: Build unsigned universal APK and run tests
         run: |
-          echo 'allprojects { p -> p.pluginManager.withPlugin("com.android.application") { p.androidComponents.finalizeDsl { d -> d.buildTypes.release.signingConfig = null } } }' > "$RUNNER_TEMP/unsigned.gradle"
+          git rev-parse HEAD
+          echo 'allprojects { p -> p.pluginManager.withPlugin("com.android.application") { p.androidComponents.finalizeDsl { d -> d.buildTypes.getByName("release").signingConfig = null } } }' > "$RUNNER_TEMP/unsigned.gradle"
           bash gradlew --no-daemon --max-workers=2 -I "$RUNNER_TEMP/unsigned.gradle" :app:testDebugUnitTest :app:assembleRelease
           python3 - <<'PY'
           import glob, xml.etree.ElementTree as ET
