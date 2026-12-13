@@ -26,6 +26,16 @@ internal class PlaybackHistoryStore(
         }
     }
 
+    /** Framework recreation can continue a persisted row, but cannot create a forgotten one. */
+    @Synchronized
+    fun resumeExisting(uriString: String): Deferred<Pair<PlaybackHistoryToken, PlaybackStateEntity>?> {
+        val candidate = open(uriString)
+        return enqueue {
+            val row = if (valid(candidate)) dao.getState(uriString) else null
+            row?.takeIf { valid(candidate) }?.let { candidate to it }
+        }
+    }
+
     fun load(token: PlaybackHistoryToken): Deferred<PlaybackStateEntity?> = enqueue {
         if (valid(token)) dao.getState(token.uriString)?.takeIf { valid(token) } else null
     }
@@ -43,6 +53,14 @@ internal class PlaybackHistoryStore(
             dao.recordPlayback(state, stream)
             true
         }
+    }
+
+    fun hideWatchHistory(uriString: String): Deferred<Unit> = enqueue {
+        if (dao.getState(uriString) != null) dao.hideWatchHistory(HiddenPlaybackHistoryEntity(uriString))
+    }
+
+    fun unhideWatchHistory(uris: Collection<String>): Deferred<Unit> = enqueue {
+        dao.unhideWatchHistory(uris.distinct())
     }
 
     @Synchronized

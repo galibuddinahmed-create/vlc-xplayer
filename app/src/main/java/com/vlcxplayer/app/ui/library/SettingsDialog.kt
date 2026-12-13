@@ -36,6 +36,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -54,6 +55,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.vlcxplayer.app.data.local.AppSettings
+import com.vlcxplayer.app.data.local.SubtitleAppearance
+import kotlin.math.roundToInt
 import com.vlcxplayer.app.ui.theme.LocalXColors
 import com.vlcxplayer.app.ui.theme.XGreenSuccess
 import com.vlcxplayer.app.ui.theme.AccentFill
@@ -94,17 +97,22 @@ fun SettingsDialog(
     var osApiKey by remember { mutableStateOf(settings.openSubtitlesApiKey) }
     var subDlKey by remember { mutableStateOf(settings.subDlApiKey) }
     var autoSync by remember { mutableStateOf(settings.autoSyncOnDownload) }
+    var autoFetch by rememberSaveable { mutableStateOf(settings.autoFetchOnlineSubtitles) }
+    var subtitleScale by rememberSaveable { mutableStateOf(settings.subtitleAppearance.textScalePct) }
+    var subtitleBackground by rememberSaveable { mutableStateOf(settings.subtitleAppearance.backgroundOpacityPct) }
+    var subtitleMargin by rememberSaveable { mutableStateOf(settings.subtitleAppearance.bottomMarginPx) }
     var hwAccel by remember { mutableStateOf(settings.hardwareAcceleration) }
     var langExpanded by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
     var saveFailed by remember { mutableStateOf(false) }
+    var backupBusy by remember { mutableStateOf(false) }
 
     val selectedLangLabel = SUPPORTED_SUBTITLE_LANGUAGES.firstOrNull { it.first == selectedLang }?.second ?: "English"
 
     VlcXPlayerTheme(oledDarkMode, paletteId) {
         val colors = LocalXColors.current
         AlertDialog(
-            onDismissRequest = { if (!saving) onDismiss() },
+            onDismissRequest = { if (!saving && !backupBusy) onDismiss() },
             containerColor = colors.surface,
             shape = RoundedCornerShape(10.dp),
             title = {
@@ -208,6 +216,20 @@ fun SettingsDialog(
                     }
 
                     SettingsSwitchRow(
+                        title = "Find Missing Subtitles Online",
+                        subtitle = "Uses only the non-Vault video's fingerprint and language when no local or embedded track is available. Requires an OpenSubtitles API key. Never runs in Vault.",
+                        checked = autoFetch,
+                        onCheckedChange = { autoFetch = it }
+                    )
+
+                    Text("Subtitle Appearance", color = AccentText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Applies when the player opens a video. Bitmap tracks and some styled subtitles can keep their original appearance.",
+                        color = XTextSecondary, fontSize = 11.sp)
+                    SubtitleAppearanceSlider("Text size", "$subtitleScale%", subtitleScale, 75..160, 5) { subtitleScale = it }
+                    SubtitleAppearanceSlider("Black background", "$subtitleBackground%", subtitleBackground, 0..100, 10) { subtitleBackground = it }
+                    SubtitleAppearanceSlider("Raise above bottom", "$subtitleMargin px", subtitleMargin, 0..160, 10) { subtitleMargin = it }
+
+                    SettingsSwitchRow(
                         title = "Auto-Calibrate on Download",
                         subtitle = "Align downloaded SRT timing with video FPS & audio speech automatically",
                         checked = autoSync,
@@ -276,12 +298,18 @@ fun SettingsDialog(
                     )
                     if (saveFailed) Text("Could not save settings. Your previous settings are unchanged.",
                         color = XTextPrimary, fontSize = 12.sp)
+                    HorizontalDivider(color = colors.border)
+                    PortableBackupActions(
+                        enabled = !saving && !backupBusy,
+                        onBusy = { backupBusy = it },
+                        onRestored = onDismiss
+                    )
                     Spacer(Modifier.height(2.dp))
                 }
             },
             confirmButton = {
                 Button(
-                    enabled = !saving,
+                    enabled = !saving && !backupBusy,
                     onClick = {
                         saving = true
                         saveFailed = false
@@ -293,6 +321,8 @@ fun SettingsDialog(
                             openSubtitlesApiKey = osApiKey,
                             subDlApiKey = subDlKey,
                             autoSyncOnDownload = autoSync,
+                            autoFetchOnlineSubtitles = autoFetch,
+                            subtitleAppearance = SubtitleAppearance(subtitleScale, subtitleBackground, subtitleMargin),
                             hardwareAcceleration = hwAccel
                         )) { saved ->
                             saving = false
@@ -308,10 +338,28 @@ fun SettingsDialog(
                 }
             },
             dismissButton = {
-                TextButton(onClick = onDismiss, enabled = !saving) {
+                TextButton(onClick = onDismiss, enabled = !saving && !backupBusy) {
                     Text("Cancel", color = XTextSecondary)
                 }
             }
+        )
+    }
+}
+
+@Composable
+private fun SubtitleAppearanceSlider(
+    label: String, valueLabel: String, value: Int, range: IntRange, step: Int, onChange: (Int) -> Unit
+) {
+    Column {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(label, color = XTextPrimary, fontSize = 12.sp)
+            Text(valueLabel, color = AccentText, fontSize = 12.sp)
+        }
+        Slider(
+            value = value.coerceIn(range).toFloat(),
+            valueRange = range.first.toFloat()..range.last.toFloat(),
+            steps = (range.last - range.first) / step - 1,
+            onValueChange = { onChange(it.roundToInt()) }
         )
     }
 }

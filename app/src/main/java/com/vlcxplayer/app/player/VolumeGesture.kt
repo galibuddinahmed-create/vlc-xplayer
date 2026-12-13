@@ -13,6 +13,11 @@ internal class VolumeGesture {
         }
     }
 
+    fun reset(systemStep: Int, max: Int) {
+        percent = 100f
+        begin(systemStep, max)
+    }
+
     fun adjust(delta: Float, max: Int): Target {
         percent = (percent + delta * 160f).coerceIn(0f, 200f)
         return Target(

@@ -10,15 +10,22 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.Response
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
+import java.io.IOException
 import java.net.URLEncoder
-import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
+import kotlin.coroutines.resume
 
 class OnlineSubtitleRepository(private val context: Context) {
 
@@ -143,10 +150,55 @@ class OnlineSubtitleRepository(private val context: Context) {
         )
     }
 
+    /**
+     * Opt-in automatic matching shares only a local media fingerprint and requested language.
+     * Do not call for a Vault session, or when the player already has a selected/local/embedded track.
+     */
+    suspend fun findAutomaticSubtitle(
+        videoUri: Uri,
+        preferredLanguage: String,
+        settings: AppSettings
+    ): OnlineSubtitleCandidate? {
+        if (!settings.autoFetchOnlineSubtitles || videoUri.scheme?.lowercase() !in setOf("content", "file")) return null
+        val key = settings.openSubtitlesApiKey.trim().takeIf { it.isNotEmpty() && it.all { char -> char in '!'..'~' } } ?: return null
+        val language = OnlineSubtitleSupport.languageKey(preferredLanguage)
+        if (language.isBlank() || language == "all") return null
+        val hash = OpenSubtitlesHasher.compute(context, videoUri)?.openSubtitlesHash ?: return null
+        currentCoroutineContext().ensureActive()
+        val request = Request.Builder()
+            .url("https://api.opensubtitles.com/api/v1/subtitles?moviehash=$hash&languages=${URLEncoder.encode(language, "UTF-8")}")
+            .header("Api-Key", key)
+            .header("User-Agent", userAgent)
+            .header("Accept", "application/json")
+            .build()
+        return suspendCancellableCoroutine { result ->
+            val call = client.newCall(request)
+            call.timeout().timeout(9, TimeUnit.SECONDS)
+            result.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) { result.resume(null) }
+                override fun onResponse(call: Call, response: Response) {
+                    val selected = response.use {
+                        if (!it.isSuccessful) return@use null
+                        runCatching {
+                            val root = JsonParser.parseString(readProviderText(it.body)).asJsonObject
+                            // A partial catalogue cannot establish that the most specific match is unique.
+                            if (root.safeInt("total_pages") != 1) return@runCatching null
+                            val list = readOpenSubtitlesCandidates(root, "Subtitle", "")
+                            OnlineSubtitleSupport.chooseAutomaticCandidate(list, preferredLanguage)
+                        }.getOrNull()
+                    }
+                    result.resume(selected)
+                }
+            })
+        }
+    }
+
     suspend fun downloadSubtitle(
         candidate: OnlineSubtitleCandidate,
         videoTitle: String,
-        settings: AppSettings
+        settings: AppSettings,
+        persistent: Boolean = true
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
             val finalUrl = if (candidate.provider == "OpenSubtitles API" && candidate.openSubtitlesFileId != null) {
@@ -177,10 +229,8 @@ class OnlineSubtitleRepository(private val context: Context) {
             }
             val (utf8Text, ext) = OnlineSubtitleSupport.normalizeDownload(rawBytes, candidate.language)
                 ?: error("The download did not contain a supported text subtitle.")
-            val dir = File(context.filesDir, "subtitles").apply { mkdirs() }
-            val outFile = File.createTempFile("online_", ext, dir)
-            outFile.writeText(utf8Text, StandardCharsets.UTF_8)
-            outFile
+            currentCoroutineContext().ensureActive()
+            SubtitleAssetStore(context.filesDir).saveDownload(utf8Text, ext, persistent)
         }
     }
 
@@ -401,36 +451,7 @@ class OnlineSubtitleRepository(private val context: Context) {
                     if (resp.code == 429 || resp.code == 401 || resp.code == 403) return@runCatching -1
                     if (!resp.isSuccessful) return@use 0
                     val root = JsonParser.parseString(readProviderText(resp.body)).asJsonObject
-                    val data = root.safeArray("data") ?: return@use 0
-                    for (el in data) {
-                        if (!el.isJsonObject) continue
-                        val attrs = el.asJsonObject.safeObj("attributes") ?: continue
-                        val files = attrs.safeArray("files") ?: continue
-                        for (file in files) {
-                            if (!file.isJsonObject) continue
-                            val metadata = file.asJsonObject
-                            val fileId = metadata.safeLong("file_id") ?: continue
-                            val knownFileName = metadata.safeString("file_name")
-                            val fileName = knownFileName ?: "${parsed.cleanTitle}.srt"
-                            list.add(
-                                OnlineSubtitleCandidate(
-                                    id = "osapi_$fileId",
-                                    provider = "OpenSubtitles API",
-                                    fileName = fileName,
-                                    releaseName = attrs.safeString("release") ?: fileName,
-                                    language = attrs.safeString("language") ?: languageIso3,
-                                    downloadUrl = "https://api.opensubtitles.com/api/v1/download",
-                                    isHashMatch = attrs.safeBoolean("moviehash_match") ?: false,
-                                    fps = attrs.safeDouble("fps")?.takeIf { it > 0 },
-                                    openSubtitlesFileId = fileId,
-                                    hearingImpaired = attrs.safeBoolean("hearing_impaired") ?: false,
-                                    forced = attrs.safeBoolean("foreign_parts_only") ?: false,
-                                    aiTranslated = attrs.safeBoolean("ai_translated") ?: false,
-                                    nameInferred = knownFileName == null
-                                )
-                            )
-                        }
-                    }
+                    list += readOpenSubtitlesCandidates(root, parsed.cleanTitle, languageIso3)
                     root.safeInt("total_pages") ?: page
                 } }.getOrDefault(0)
                 if (totalPages < 0) break
@@ -438,6 +459,41 @@ class OnlineSubtitleRepository(private val context: Context) {
             }
         }
         return list
+    }
+
+    private fun readOpenSubtitlesCandidates(root: JsonObject, fallbackTitle: String, fallbackLanguage: String): List<OnlineSubtitleCandidate> {
+        val data = root.safeArray("data") ?: return emptyList()
+        return buildList {
+            for (el in data) {
+                if (!el.isJsonObject) continue
+                val attrs = el.asJsonObject.safeObj("attributes") ?: continue
+                val files = attrs.safeArray("files") ?: continue
+                for (file in files) {
+                    if (!file.isJsonObject) continue
+                    val metadata = file.asJsonObject
+                    val fileId = metadata.safeLong("file_id") ?: continue
+                    val knownFileName = metadata.safeString("file_name")
+                    val fileName = knownFileName ?: "$fallbackTitle.srt"
+                    add(
+                        OnlineSubtitleCandidate(
+                            id = "osapi_$fileId",
+                            provider = "OpenSubtitles API",
+                            fileName = fileName,
+                            releaseName = attrs.safeString("release") ?: fileName,
+                            language = attrs.safeString("language") ?: fallbackLanguage,
+                            downloadUrl = "https://api.opensubtitles.com/api/v1/download",
+                            isHashMatch = attrs.safeBoolean("moviehash_match") ?: false,
+                            fps = attrs.safeDouble("fps")?.takeIf { it > 0 },
+                            openSubtitlesFileId = fileId,
+                            hearingImpaired = attrs.safeBoolean("hearing_impaired") ?: false,
+                            forced = attrs.safeBoolean("foreign_parts_only") ?: false,
+                            aiTranslated = attrs.safeBoolean("ai_translated") ?: false,
+                            nameInferred = knownFileName == null
+                        )
+                    )
+                }
+            }
+        }
     }
 
     private fun resolveOpenSubtitlesDownloadLink(apiKey: String, fileId: Long): String {

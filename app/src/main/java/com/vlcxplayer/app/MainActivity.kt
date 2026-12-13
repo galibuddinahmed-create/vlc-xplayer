@@ -9,7 +9,9 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.MediaStore
+import android.provider.Settings
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -40,7 +42,11 @@ import kotlinx.coroutines.withContext
 class MainActivity : ComponentActivity() {
 
     private val viewModel: LibraryViewModel by viewModels()
-    private val hasStoragePermission = mutableStateOf(false)
+    private val storageGate = StartupStorageGate(this)
+    private enum class VideoAccess { NONE, SELECTED, FULL }
+    private val videoAccess = mutableStateOf(VideoAccess.NONE)
+    private var lastRequestedRefreshAt = 0L
+    private var returningFromPermissionSettings = false
 
     private enum class DeleteStep { CONFIRM, WRITE_PERMISSION, LEGACY_DELETE, LEGACY_CONSENT, ANDROID_11_PREPARE, ANDROID_11_CONSENT }
     private data class DeleteBatch(
@@ -59,77 +65,92 @@ class MainActivity : ComponentActivity() {
 
     private val storagePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { checkAndRefreshPermission() }
+    ) { storageGate.whenReady { checkAndRefreshPermission(force = true) } }
 
     private val openDocumentLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
-        if (uri != null) {
-            lifecycleScope.launch(Dispatchers.IO) {
-                runCatching {
-                    contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        storageGate.whenReady {
+            if (uri != null) {
+                lifecycleScope.launch(Dispatchers.IO) {
+                    runCatching {
+                        contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
                 }
+                // Show the player immediately. It looks up the provider name on cancellable I/O.
+                launchPlayer(uri, null, listOf(uri.toString()), emptyList(), 0, isVaultVideo = false)
             }
-            // Show the player immediately. It looks up the provider name on cancellable I/O.
-            launchPlayer(uri, null, listOf(uri.toString()), emptyList(), 0, isVaultVideo = false)
         }
     }
 
     private val openSubtitleFolderLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
     ) { treeUri: Uri? ->
-        if (treeUri != null) {
-            runCatching {
-                contentResolver.takePersistableUriPermission(
-                    treeUri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION
-                )
+        storageGate.whenReady {
+            if (treeUri != null) {
+                runCatching {
+                    contentResolver.takePersistableUriPermission(
+                        treeUri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                }
+                viewModel.setLocalSubtitleFolderUri(treeUri.toString())
             }
-            viewModel.setLocalSubtitleFolderUri(treeUri.toString())
         }
     }
 
     private val importToVaultLauncher = registerForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
     ) { uris: List<Uri> ->
-        if (uris.isNotEmpty()) {
-            viewModel.handleSharedMediaToVault(uris)
+        storageGate.whenReady {
+            if (uris.isNotEmpty()) {
+                viewModel.handleSharedMediaToVault(uris)
+            }
         }
     }
 
     private val legacyWritePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { allowed ->
-        val batch = pendingDelete.value
-        if (batch?.step == DeleteStep.WRITE_PERMISSION) {
-            if (allowed) continueLegacyDelete(batch)
-            else finishDelete(batch, "Storage permission denied")
+        storageGate.whenReady {
+            val batch = pendingDelete.value
+            if (batch?.step == DeleteStep.WRITE_PERMISSION) {
+                if (allowed) continueLegacyDelete(batch)
+                else finishDelete(batch, "Storage permission denied")
+            }
         }
     }
 
     private val deleteIntentSenderLauncher = registerForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
-        val batch = pendingDelete.value
-        if (batch != null) {
-            when (batch.step) {
-                DeleteStep.ANDROID_11_CONSENT -> {
-                    // createDeleteRequest performs the requested operation before returning RESULT_OK.
-                    if (result.resultCode == Activity.RESULT_OK) finishDelete(batch.copy(deleted = batch.uris))
-                    else finishDelete(batch, "Deletion canceled")
+        storageGate.whenReady {
+            val batch = pendingDelete.value
+            if (batch != null) {
+                when (batch.step) {
+                    DeleteStep.ANDROID_11_CONSENT -> {
+                        // createDeleteRequest performs the requested operation before returning RESULT_OK.
+                        if (result.resultCode == Activity.RESULT_OK) finishDelete(batch.copy(deleted = batch.uris))
+                        else finishDelete(batch, "Deletion canceled")
+                    }
+                    DeleteStep.LEGACY_CONSENT -> {
+                        // Android 10 only grants access. Retry this exact URI once; a consent result is not a deletion.
+                        if (result.resultCode == Activity.RESULT_OK) continueLegacyDelete(batch, retryApprovedUri = true)
+                        else finishDelete(batch, "Deletion canceled")
+                    }
+                    else -> Unit
                 }
-                DeleteStep.LEGACY_CONSENT -> {
-                    // Android 10 only grants access. Retry this exact URI once; a consent result is not a deletion.
-                    if (result.resultCode == Activity.RESULT_OK) continueLegacyDelete(batch, retryApprovedUri = true)
-                    else finishDelete(batch, "Deletion canceled")
-                }
-                else -> Unit
             }
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val initialIntent = intent
+        storageGate.start { openLibrary(savedInstanceState, initialIntent) }
+    }
+
+    private fun openLibrary(savedInstanceState: Bundle?, initialIntent: Intent) {
         pendingDelete.value = restoreDeleteBatch(savedInstanceState)
         pendingDelete.value?.let { batch ->
             if (batch.step == DeleteStep.LEGACY_DELETE || batch.step == DeleteStep.ANDROID_11_PREPARE) {
@@ -142,7 +163,7 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.BLACK)
         )
         checkAndRefreshPermission()
-        if (savedInstanceState == null) handleIncomingShareIntent(intent)
+        if (savedInstanceState == null) handleIncomingShareIntent(initialIntent)
 
         lifecycleScope.launch {
             viewModel.events.collect { event ->
@@ -167,6 +188,15 @@ class MainActivity : ComponentActivity() {
         setContent {
             val state by viewModel.uiState.collectAsState()
 
+            // Visible Vault file work should not be interrupted by ordinary screen timeout.
+            LaunchedEffect(state.vaultBusyMessage != null) {
+                if (state.vaultBusyMessage != null) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+            }
+
             // Protect Vault screen against screenshots & Recent Apps thumbnails
             val shouldBeSecure = state.activeTab == LibraryTab.VAULT && state.isVaultUnlocked
             LaunchedEffect(shouldBeSecure) {
@@ -180,8 +210,10 @@ class MainActivity : ComponentActivity() {
             VlcXPlayerTheme(oledDarkMode = state.settings.oledDarkMode, paletteId = state.settings.paletteId) {
                 LibraryScreen(
                     state = state,
-                    hasStoragePermission = hasStoragePermission.value,
+                    hasStoragePermission = videoAccess.value != VideoAccess.NONE,
+                    hasPartialMediaAccess = videoAccess.value == VideoAccess.SELECTED,
                     onRequestPermission = { requestVideoPermission() },
+                    onOpenPermissionSettings = ::openPermissionSettings,
                     onPickSingleVideo = { openDocumentLauncher.launch(arrayOf("video/*")) },
                     onPickSubtitleFolder = { openSubtitleFolderLauncher.launch(null) },
                     onRefresh = { viewModel.refreshLibrary(silent = false) },
@@ -218,6 +250,7 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     onRemoveHistoryItem = viewModel::removeHistoryItem,
+                    onUndoWatchHistoryHide = viewModel::undoHistoryHide,
                     onToggleVideoSelect = viewModel::toggleVideoSelection,
                     onSelectAllVideos = viewModel::selectAllVisibleVideos,
                     onClearSelection = viewModel::clearSelection,
@@ -237,6 +270,7 @@ class MainActivity : ComponentActivity() {
                     onPlayVaultVideo = viewModel::playVaultVideo,
                     onRestoreVault = viewModel::restoreVaultVideos,
                     onAcknowledgeImportResult = viewModel::acknowledgeImportResult,
+                    onCancelVaultImport = viewModel::cancelVaultImport,
                     onDeleteVaultSingle = { item -> viewModel.deleteVaultVideos(listOf(item)) },
                     onDeleteVaultSelected = viewModel::deleteSelectedVaultVideos,
                     onLoadVaultThumb = { item -> viewModel.loadVaultThumb(item) },
@@ -277,7 +311,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        handleIncomingShareIntent(intent)
+        storageGate.whenReady { handleIncomingShareIntent(intent) }
     }
 
     private fun handleIncomingShareIntent(intent: Intent?) {
@@ -315,13 +349,13 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         openingVaultPlayer = false
-        checkAndRefreshPermission()
+        if (storageGate.ready) checkAndRefreshPermission()
     }
 
     override fun onStop() {
         super.onStop()
         // Auto-lock Private Vault when app moves to background (unless launching Vault Player!)
-        if (!isChangingConfigurations && !openingVaultPlayer) {
+        if (storageGate.ready && !isChangingConfigurations && !openingVaultPlayer) {
             viewModel.lockVault()
         }
     }
@@ -483,20 +517,45 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun checkAndRefreshPermission() {
-        val granted = ContextCompat.checkSelfPermission(
-            this,
-            requiredVideoPermission()
+    private fun checkAndRefreshPermission(force: Boolean = false) {
+        val full = ContextCompat.checkSelfPermission(this, requiredVideoPermission()) == PackageManager.PERMISSION_GRANTED
+        val selected = Build.VERSION.SDK_INT >= 34 && ContextCompat.checkSelfPermission(
+            this, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
         ) == PackageManager.PERMISSION_GRANTED
-            || (Build.VERSION.SDK_INT >= 34 && ContextCompat.checkSelfPermission(
-                this, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
-            ) == PackageManager.PERMISSION_GRANTED)
-        hasStoragePermission.value = granted
-        if (granted) {
-            viewModel.startAutoRefreshObserver()
-            viewModel.refreshLibrary(silent = true)
-        } else {
+        val access = when {
+            full -> VideoAccess.FULL
+            selected -> VideoAccess.SELECTED
+            else -> VideoAccess.NONE
+        }
+        val changed = videoAccess.value != access
+        val lostFullAccess = videoAccess.value == VideoAccess.FULL && access != VideoAccess.FULL
+        videoAccess.value = access
+        val settingsReturn = returningFromPermissionSettings
+        returningFromPermissionSettings = false
+        if (access == VideoAccess.NONE) {
             viewModel.onVideoPermissionRevoked()
+        } else {
+            if (lostFullAccess || (access == VideoAccess.SELECTED && (force || settingsReturn))) {
+                viewModel.onVideoPermissionRevoked()
+            }
+            viewModel.startAutoRefreshObserver()
+            val now = SystemClock.elapsedRealtime()
+            // The MediaStore observer handles ordinary updates. Refresh after permission actions and
+            // downgrade immediately, but do not rescan the whole library on every quick return.
+            if (force || changed || settingsReturn || lastRequestedRefreshAt == 0L || now - lastRequestedRefreshAt >= 30_000L) {
+                lastRequestedRefreshAt = now
+                viewModel.refreshLibrary(silent = true)
+            }
+        }
+    }
+
+    private fun openPermissionSettings() {
+        returningFromPermissionSettings = true
+        try {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
+        } catch (_: android.content.ActivityNotFoundException) {
+            returningFromPermissionSettings = false
+            viewModel.showBanner("Open Android Settings → Apps → Velo → Permissions.")
         }
     }
 

@@ -12,7 +12,8 @@ internal data class VaultBackupConfig(
     val wrappedKey: String,
     val managedFlags: Int,
     val copies: Map<String, String> = emptyMap(),
-    val verifiedIds: Set<String> = copies.keys
+    val verifiedIds: Set<String> = copies.keys,
+    val lastVerifiedAtMs: Long = 0
 )
 
 /** One app-private, atomic snapshot. A null snapshot is an explicit disconnect, not legacy fallback. */
@@ -38,8 +39,16 @@ internal class VaultBackupConfigStore(private val file: File) {
                 val verified = buildSet {
                     repeat(verifiedCount) { add(input.readUTF().also { check(copies.containsKey(it)) }) }
                 }
-                check(input.read() == -1)
-                VaultBackupConfig(tree, key, flags, copies, verified)
+                // Older VBC1 snapshots end after verified IDs; retain their backup config.
+                val first = input.read()
+                val lastVerifiedAt = if (first < 0) 0L else {
+                    val tail = ByteArray(Long.SIZE_BYTES)
+                    tail[0] = first.toByte()
+                    input.readFully(tail, 1, tail.size - 1)
+                    check(input.read() == -1)
+                    java.nio.ByteBuffer.wrap(tail).long
+                }
+                VaultBackupConfig(tree, key, flags, copies, verified, lastVerifiedAt)
             }
         }
     }
@@ -65,6 +74,7 @@ internal class VaultBackupConfigStore(private val file: File) {
                         }
                         output.writeInt(snapshot.verifiedIds.size)
                         snapshot.verifiedIds.forEach(output::writeUTF)
+                        output.writeLong(snapshot.lastVerifiedAtMs)
                     }
                     output.flush()
                     stream.fd.sync()

@@ -82,6 +82,20 @@ internal object OnlineSubtitleSupport {
             .containsMatchIn(text)
     }
 
+    fun chooseAutomaticCandidate(
+        candidates: List<OnlineSubtitleCandidate>,
+        language: String
+    ): OnlineSubtitleCandidate? {
+        if (language.isBlank() || language.equals("all", true)) return null
+        return candidates.asSequence().filter { candidate ->
+            val labels = "${candidate.fileName} ${candidate.releaseName}"
+            candidate.isHashMatch && languageMatches(candidate.language, language) &&
+                !candidate.forced && !candidate.hearingImpaired && !candidate.aiTranslated &&
+                !hasReleaseToken(labels, "forced") && !hasReleaseToken(labels, "sdh") &&
+                !isUnsupportedArchive(candidate.fileName) && !isUnsupportedArchive(candidate.downloadUrl)
+        }.distinctBy { Triple(it.provider, it.id, it.openSubtitlesFileId) }.singleOrNull()
+    }
+
     fun rankAndDeduplicate(scored: List<OnlineSubtitleCandidate>): List<OnlineSubtitleCandidate> =
         scored.sortedByDescending { it.matchScore }.distinctBy { candidate ->
             // Deduplicate the same named file and variant, keeping the strongest source. Unnamed or generic

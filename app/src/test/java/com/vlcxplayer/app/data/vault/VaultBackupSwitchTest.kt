@@ -33,6 +33,32 @@ class VaultBackupSwitchTest {
         } finally { dir.deleteRecursively() }
     }
 
+    @Test fun oldVbc1ConfigWithoutTimestampStillLoadsAndNewTimeRoundTrips() {
+        val dir = Files.createTempDirectory("backup_compat_test").toFile()
+        try {
+            val file = File(dir, "active-backup")
+            java.io.DataOutputStream(file.outputStream()).use {
+                it.writeInt(0x56424331)
+                it.writeBoolean(true)
+                it.writeUTF("content://folder")
+                it.writeUTF("wrapped-key")
+                it.writeInt(3)
+                it.writeInt(1)
+                it.writeUTF("id")
+                it.writeUTF("content://copy")
+                it.writeInt(1)
+                it.writeUTF("id")
+            }
+            val store = VaultBackupConfigStore(file)
+            val legacy = checkNotNull(store.read { null })
+            assertEquals(0L, legacy.lastVerifiedAtMs)
+            assertEquals(setOf("id"), legacy.verifiedIds)
+            val timed = legacy.copy(lastVerifiedAtMs = 17_975L)
+            store.commit(timed)
+            assertEquals(timed, store.read { null })
+        } finally { dir.deleteRecursively() }
+    }
+
     @Test fun unknownLegacyVideoWildcardCanStillBeBackedUpWithoutInventingAFormat() {
         val data = byteArrayOf(0, 0, 0, 24) + "ftypisom".toByteArray() + ByteArray(300)
         val source = File.createTempFile("vault_legacy", ".vlt")

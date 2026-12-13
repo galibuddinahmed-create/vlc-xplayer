@@ -1,5 +1,9 @@
 package com.vlcxplayer.app.ui.player
 
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -46,17 +50,21 @@ import androidx.compose.material3.TabRow
 import androidx.compose.material3.TabRowDefaults
 import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -65,6 +73,7 @@ import com.vlcxplayer.app.data.subtitle.LocalSubtitleCandidate
 import com.vlcxplayer.app.data.subtitle.OnlineSubtitleCandidate
 import com.vlcxplayer.app.data.subtitle.SrtParser
 import com.vlcxplayer.app.data.subtitle.SubtitleCue
+import com.vlcxplayer.app.data.subtitle.SubtitleAssetStore
 import com.vlcxplayer.app.data.subtitle.TitleMatch
 import com.vlcxplayer.app.player.PlayerUiState
 import com.vlcxplayer.app.ui.library.SUPPORTED_SUBTITLE_LANGUAGES
@@ -78,6 +87,11 @@ import com.vlcxplayer.app.ui.theme.XRedDanger
 import com.vlcxplayer.app.ui.theme.XTextMuted
 import com.vlcxplayer.app.ui.theme.XTextPrimary
 import com.vlcxplayer.app.ui.theme.XTextSecondary
+
+import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun SubtitleSearchAndSyncSheet(
@@ -125,6 +139,13 @@ fun SubtitleSearchAndSyncSheet(
                 IconButton(onClick = onClose, modifier = Modifier.size(32.dp)) {
                     Icon(Icons.Default.Close, contentDescription = "Close", tint = XTextSecondary)
                 }
+            }
+
+            if (!state.isVaultSession && state.subtitleTool.activeExternalSrtPath != null) {
+                SubtitleExportButton(
+                    path = state.subtitleTool.activeExternalSrtPath,
+                    sourceName = state.subtitleTool.activeExternalSrtName
+                )
             }
 
             TabRow(
@@ -178,6 +199,50 @@ fun SubtitleSearchAndSyncSheet(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SubtitleExportButton(path: String, sourceName: String?) {
+    val context = LocalContext.current.applicationContext
+    val scope = rememberCoroutineScope()
+    var pendingSource by rememberSaveable { mutableStateOf<String?>(null) }
+    var saving by remember { mutableStateOf(false) }
+    val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        val source = pendingSource
+        pendingSource = null
+        if (source != null && uri != null) {
+            saving = true
+            scope.launch {
+                val saved = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val file = SubtitleAssetStore(context.filesDir).exportSource(source) ?: return@runCatching false
+                        // Read before opening the destination; this action never changes the in-app copy.
+                        val bytes = file.inputStream().use { SrtParser.readSubtitle(it) }
+                        context.contentResolver.openOutputStream(uri, "w")?.use { it.write(bytes) } ?: return@runCatching false
+                        true
+                    }.getOrDefault(false)
+                }
+                saving = false
+                Toast.makeText(context, if (saved) "Subtitle copy saved" else "Couldn’t save the subtitle copy", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+    TextButton(
+        onClick = {
+            val ext = File(path).extension
+            val clean = sourceName.orEmpty().substringAfterLast('/').substringAfterLast('\\')
+                .substringBeforeLast('.').replace(Regex("""[^\p{L}\p{N}._ -]"""), "_").trim('.', ' ').take(100)
+            pendingSource = path
+            runCatching { export.launch("${clean.ifBlank { "Subtitle" }}.$ext") }.onFailure {
+                pendingSource = null
+                Toast.makeText(context, "Couldn’t open the file picker", Toast.LENGTH_SHORT).show()
+            }
+        },
+        enabled = pendingSource == null && !saving,
+        modifier = Modifier.padding(horizontal = 12.dp)
+    ) {
+        Text(if (saving) "Saving copy…" else "Save a subtitle copy…", color = AccentText, fontSize = 12.sp)
     }
 }
 

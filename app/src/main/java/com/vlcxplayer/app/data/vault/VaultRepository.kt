@@ -102,6 +102,7 @@ class VaultRepository(
     }
 
     suspend fun setupNewPin(pin: String): Boolean = withContext(Dispatchers.Default) {
+        if (!validPin(pin)) return@withContext false
         runCatching {
             val generation = lockGeneration
             val salt = VaultCrypto.generateSaltBase64()
@@ -144,16 +145,24 @@ class VaultRepository(
         finishUnlock(generation, key)
     }
 
-    suspend fun changePin(currentPin: String, newPin: String): Boolean = withContext(Dispatchers.Default) {
-        val settings = prefs.settings.first()
-        if (!VaultCrypto.verifyPin(currentPin, settings.vaultPinSalt, settings.vaultPinHash)) {
-            return@withContext false
+    suspend fun changePin(currentPin: String, newPin: String, confirmedPin: String): Boolean =
+        withContext(Dispatchers.Default) {
+            pinMutex.withLock {
+                val session = unlockedMasterKey ?: return@withLock false
+                if (!validPin(newPin) || newPin != confirmedPin || !validPin(currentPin)) return@withLock false
+                val settings = prefs.settings.first()
+                if (!VaultCrypto.verifyPin(currentPin, settings.vaultPinSalt, settings.vaultPinHash)) {
+                    return@withLock false
+                }
+                val newSalt = VaultCrypto.generateSaltBase64()
+                val newHash = VaultCrypto.hashPinBase64(newPin, newSalt)
+                if (unlockedMasterKey !== session) return@withLock false
+                prefs.updateVaultPinHash(newSalt, newHash)
+                true
+            }
         }
-        val newSalt = VaultCrypto.generateSaltBase64()
-        val newHash = VaultCrypto.hashPinBase64(newPin, newSalt)
-        prefs.updateVaultPinHash(newSalt, newHash)
-        true
-    }
+
+    private fun validPin(pin: String): Boolean = pin.length == 4 && pin.all { it in '0'..'9' }
 
     @Synchronized
     fun lock() {
@@ -219,6 +228,7 @@ class VaultRepository(
     suspend fun encryptSharedUrisToVault(
         uris: List<Uri>,
         hintMimeType: String? = null,
+        onByteProgress: (index: Int, total: Int, copied: Long, expected: Long) -> Unit = { _, _, _, _ -> },
         onProgress: (index: Int, total: Int, name: String) -> Unit
     ): SharedEncryptOutcome = withContext(Dispatchers.IO) {
         vaultFileOperations.withLock {
@@ -236,7 +246,14 @@ class VaultRepository(
                     val meta = runCatching { queryUriMeta(uri, hintMimeType) }.getOrNull() ?: return@forEachIndexed
                     checkActive()
                     onProgress(idx + 1, uris.size, meta.displayName)
-                    val result = importOne(uri, meta.sizeBytes, session.key, ::checkActive) { id, file, thumb, size ->
+                    var lastProgressMs = 0L
+                    val result = importOne(uri, meta.sizeBytes, session.key, ::checkActive, onBytes = { copied ->
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        if (now - lastProgressMs >= 250 || copied == meta.sizeBytes) {
+                            lastProgressMs = now
+                            onByteProgress(idx + 1, uris.size, copied, meta.sizeBytes)
+                        }
+                    }) { id, file, thumb, size ->
                         val isImage = meta.mimeType.startsWith("image/")
                         val dimensions = if (isImage) {
                             val (bitmap, sizePx) = extractImageThumbnailAndSize(uri)
@@ -267,6 +284,7 @@ class VaultRepository(
         size: Long,
         key: ByteArray,
         checkActive: () -> Unit,
+        onBytes: (Long) -> Unit = {},
         makeRecord: (String, File, File, Long) -> VaultVideoEntity
     ): Pair<String, ByteArray>? {
         val id = UUID.randomUUID().toString()
@@ -278,7 +296,10 @@ class VaultRepository(
             val input = context.contentResolver.openInputStream(uri) ?: return null
             val written = input.use { stream ->
                 checkActive()
-                VaultCrypto.encryptStreamToFile(DigestInputStream(stream, digest), media, key, size) { checkActive() }
+                VaultCrypto.encryptStreamToFile(DigestInputStream(stream, digest), media, key, size) { copied ->
+                    checkActive()
+                    onBytes(copied)
+                }
             }
             checkActive()
             val item = makeRecord(id, media, thumb, written)

@@ -120,6 +120,7 @@ import com.vlcxplayer.app.data.local.StreamHistoryEntity
 import com.vlcxplayer.app.data.local.VaultVideoEntity
 import com.vlcxplayer.app.data.media.Formatters
 import com.vlcxplayer.app.data.media.StreamAddress
+import com.vlcxplayer.app.data.media.VELO_THUMBNAIL_REVISION
 import com.vlcxplayer.app.data.media.VideoFolder
 import com.vlcxplayer.app.data.media.VideoItem
 import com.vlcxplayer.app.data.media.VideoRowUiModel
@@ -147,7 +148,9 @@ private val ChipShape = RoundedCornerShape(6.dp)
 fun LibraryScreen(
     state: LibraryUiState,
     hasStoragePermission: Boolean,
+    hasPartialMediaAccess: Boolean,
     onRequestPermission: () -> Unit,
+    onOpenPermissionSettings: () -> Unit,
     onPickSingleVideo: () -> Unit,
     onPickSubtitleFolder: () -> Unit,
     onRefresh: () -> Unit,
@@ -161,6 +164,7 @@ fun LibraryScreen(
     onPlayVideo: (VideoItem, List<VideoItem>) -> Unit,
     onResumeWatched: (PlaybackStateEntity) -> Unit,
     onRemoveHistoryItem: (String) -> Unit,
+    onUndoWatchHistoryHide: () -> Unit,
     onToggleVideoSelect: (Long) -> Unit,
     onSelectAllVideos: () -> Unit,
     onClearSelection: () -> Unit,
@@ -174,12 +178,13 @@ fun LibraryScreen(
     onDismissPinSetupModal: () -> Unit,
     onUnlockVault: (String, (Boolean) -> Unit) -> Unit,
     onLockVault: () -> Unit,
-    onChangeVaultPin: (String, String, (Boolean) -> Unit) -> Unit,
+    onChangeVaultPin: (String, String, String, (Boolean) -> Unit) -> Unit,
     onToggleVaultSelect: (String) -> Unit,
     onSelectAllVault: (Set<String>) -> Unit,
     onPlayVaultVideo: (VaultVideoEntity) -> Unit,
     onRestoreVault: (List<VaultVideoEntity>) -> Unit,
     onAcknowledgeImportResult: (String) -> Unit,
+    onCancelVaultImport: () -> Unit,
     onDeleteVaultSingle: (VaultVideoEntity) -> Unit,
     onDeleteVaultSelected: () -> Unit,
     onLoadVaultThumb: suspend (VaultVideoEntity) -> Bitmap?,
@@ -212,6 +217,14 @@ fun LibraryScreen(
     val inPublicSelection = state.selectedVideoIds.isNotEmpty()
     var vaultFilter by remember(state.isVaultUnlocked) { mutableStateOf(VaultFilter.ALL) }
     val inVaultSelection = state.selectedVaultIds.isNotEmpty()
+    val folderPlaylist = remember(state.selectedFolder?.videos) {
+        naturalPlaylist(state.selectedFolder?.videos.orEmpty().map { it.video })
+    }
+    val searching = state.isSearchActive && state.searchQuery.isNotBlank()
+    fun playlistFor(video: VideoItem): List<VideoItem> {
+        val folder = state.folders.firstOrNull { it.bucketId == video.bucketId }
+        return naturalPlaylist(folder?.videos?.map { it.video }.orEmpty()).ifEmpty { listOf(video) }
+    }
 
     BackHandler(enabled = inPublicSelection || inVaultSelection || state.selectedFolder != null || state.isSearchActive) {
         when {
@@ -250,12 +263,19 @@ fun LibraryScreen(
                     sortMenuOpen = sortMenuOpen,
                     onSortMenuChange = { sortMenuOpen = it },
                     onCloseFolder = onCloseFolder,
+                    onPlayFolder = if (folderPlaylist.isEmpty()) null else {
+                        { onPlayVideo(folderPlaylist.first(), folderPlaylist) }
+                    },
                     onToggleSearch = onToggleSearch,
                     onSearchQueryChange = onSearchQueryChange,
                     onToggleGridView = onToggleGridView,
                     onSelectSortOrder = onSelectSortOrder,
                     onOpenSettings = { settingsOpen = true }
                 )
+            }
+
+            if (hasPartialMediaAccess && state.activeTab in setOf(LibraryTab.FOLDERS, LibraryTab.ALL_VIDEOS)) {
+                PartialMediaBanner(onRequestPermission, onOpenPermissionSettings)
             }
 
             Box(
@@ -309,6 +329,7 @@ fun LibraryScreen(
                     !hasStoragePermission -> {
                         PermissionRequiredCard(
                             onRequestPermission = onRequestPermission,
+                            onOpenSettings = onOpenPermissionSettings,
                             onPickSingleVideo = onPickSingleVideo
                         )
                     }
@@ -324,24 +345,33 @@ fun LibraryScreen(
                             modifier = Modifier.fillMaxSize()
                         ) {
                             when {
-                                state.selectedFolder != null -> {
-                                    val playlist = remember(state.selectedFolder.videos) {
-                                        state.selectedFolder.videos.map { it.video }
+                                state.isSearchFiltering -> {
+                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                        CircularProgressIndicator(color = AccentText, strokeWidth = 2.dp)
                                     }
-                                    VideoCollectionView(
-                                        rows = state.selectedFolder.videos,
-                                        isGrid = state.settings.isGridView,
-                                        selectedIds = state.selectedVideoIds,
-                                        onToggleSelect = onToggleVideoSelect,
-                                        onVideoClick = { video -> onPlayVideo(video, playlist) },
-                                        onShareSingle = onShareSingle,
-                                        onEncryptSingle = onEncryptSingle,
-                                        onDeleteSingle = onDeleteSingle
-                                    )
                                 }
-                                state.activeTab == LibraryTab.FOLDERS -> {
+                                searching && state.videos.isEmpty() -> {
+                                    EmptySearchView(state.searchQuery, state.selectedFolder?.name) { onSearchQueryChange("") }
+                                }
+                                searching || state.selectedFolder != null || state.activeTab != LibraryTab.FOLDERS -> {
+                                    if (state.videos.isEmpty() && state.selectedFolder == null) {
+                                        EmptyLibraryView(onRefresh = onRefresh, onPickSingleVideo = onPickSingleVideo)
+                                    } else {
+                                        VideoCollectionView(
+                                            rows = state.videos,
+                                            isGrid = state.settings.isGridView,
+                                            selectedIds = state.selectedVideoIds,
+                                            onToggleSelect = onToggleVideoSelect,
+                                            onVideoClick = { video -> onPlayVideo(video, playlistFor(video)) },
+                                            onShareSingle = onShareSingle,
+                                            onEncryptSingle = onEncryptSingle,
+                                            onDeleteSingle = onDeleteSingle
+                                        )
+                                    }
+                                }
+                                else -> {
                                     if (state.folders.isEmpty() && state.recentlyWatched.isEmpty() &&
-                                        state.continueWatching == null
+                                        state.continueWatching.isEmpty()
                                     ) {
                                         EmptyLibraryView(onRefresh = onRefresh, onPickSingleVideo = onPickSingleVideo)
                                     } else {
@@ -350,28 +380,16 @@ fun LibraryScreen(
                                             isGrid = state.settings.isGridView,
                                             recentlyWatched = state.recentlyWatched,
                                             continueWatching = state.continueWatching,
+                                            thumbnailRevisions = remember(state.folders) {
+                                                state.folders.flatMap { it.videos }.associate {
+                                                    it.video.uri.toString() to it.video.thumbnailRevision
+                                                }
+                                            },
                                             historyExpanded = historyExpanded,
                                             onToggleHistoryExpanded = { historyExpanded = !historyExpanded },
                                             onResumeWatched = onResumeWatched,
                                             onRemoveHistoryItem = onRemoveHistoryItem,
                                             onFolderClick = onOpenFolder
-                                        )
-                                    }
-                                }
-                                else -> {
-                                    if (state.videos.isEmpty()) {
-                                        EmptyLibraryView(onRefresh = onRefresh, onPickSingleVideo = onPickSingleVideo)
-                                    } else {
-                                        val playlist = remember(state.videos) { state.videos.map { it.video } }
-                                        VideoCollectionView(
-                                            rows = state.videos,
-                                            isGrid = state.settings.isGridView,
-                                            selectedIds = state.selectedVideoIds,
-                                            onToggleSelect = onToggleVideoSelect,
-                                            onVideoClick = { video -> onPlayVideo(video, playlist) },
-                                            onShareSingle = onShareSingle,
-                                            onEncryptSingle = onEncryptSingle,
-                                            onDeleteSingle = onDeleteSingle
                                         )
                                     }
                                 }
@@ -412,6 +430,21 @@ fun LibraryScreen(
             }
         }
 
+        if (state.canUndoWatchHistoryHide && state.activeTab == LibraryTab.FOLDERS) {
+            Surface(
+                modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding()
+                    .padding(start = 16.dp, end = 16.dp, bottom = 84.dp),
+                shape = CardShape,
+                color = colors.surfaceElevated,
+                border = BorderStroke(0.75.dp, colors.border)
+            ) {
+                Row(Modifier.padding(start = 14.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Hidden from watch history", color = XTextPrimary, fontSize = 13.sp)
+                    TextButton(onClick = onUndoWatchHistoryHide) { Text("Undo", color = AccentText) }
+                }
+            }
+        }
+
         // Bottom Floating Bar: Contextual Bulk Action Pill OR Normal Navigation Dock
         when {
             inPublicSelection -> {
@@ -422,7 +455,7 @@ fun LibraryScreen(
                         .padding(bottom = 16.dp),
                     actions = listOf(
                         BulkActionSpec(Icons.Default.Share, "Share", XTextPrimary, onShareSelected),
-                        BulkActionSpec(Icons.Default.Lock, "Vault", SecondaryAccent, onEncryptSelected),
+                        BulkActionSpec(Icons.Default.Lock, "Copy to Vault", SecondaryAccent, onEncryptSelected),
                         BulkActionSpec(Icons.Default.Delete, "Delete", XRedDanger, onDeleteSelected)
                     )
                 )
@@ -514,7 +547,9 @@ fun LibraryScreen(
         AlertDialog(
             onDismissRequest = {},
             containerColor = colors.surface,
-            title = { Text("Velo Vault (AES-256)", color = XTextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+            properties = DialogProperties(dismissOnBackPress = false, dismissOnClickOutside = false,
+                securePolicy = SecureFlagPolicy.SecureOn),
+            title = { Text("Velo Vault", color = XTextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp) },
             text = {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -524,7 +559,11 @@ fun LibraryScreen(
                     Text(msg, color = XTextSecondary, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
             },
-            confirmButton = {}
+            confirmButton = {
+                if (msg.startsWith("Copying") || msg.startsWith("Verifying backup for")) {
+                    TextButton(onClick = onCancelVaultImport) { Text("Cancel this batch") }
+                }
+            }
         )
     }
 
@@ -656,6 +695,7 @@ private fun VeloHeader(
     sortMenuOpen: Boolean,
     onSortMenuChange: (Boolean) -> Unit,
     onCloseFolder: () -> Unit,
+    onPlayFolder: (() -> Unit)?,
     onToggleSearch: (Boolean) -> Unit,
     onSearchQueryChange: (String) -> Unit,
     onToggleGridView: () -> Unit,
@@ -674,7 +714,10 @@ private fun VeloHeader(
             OutlinedTextField(
                 value = state.searchQuery,
                 onValueChange = onSearchQueryChange,
-                placeholder = { Text("Search movies, shows, folders...", color = XTextMuted, fontSize = 14.sp) },
+                placeholder = {
+                    Text(state.selectedFolder?.let { "Search in ${it.name}" } ?: "Search your videos",
+                        color = XTextMuted, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                },
                 singleLine = true,
                 modifier = Modifier.weight(1f),
                 colors = OutlinedTextFieldDefaults.colors(
@@ -710,6 +753,12 @@ private fun VeloHeader(
                     color = XTextSecondary,
                     fontSize = 11.sp
                 )
+            }
+            if (onPlayFolder != null) {
+                HeaderIconPill(onClick = onPlayFolder) {
+                    Icon(Icons.Default.PlayArrow, contentDescription = "Play all in episode order",
+                        tint = AccentText, modifier = Modifier.size(21.dp))
+                }
             }
             HeaderIconPill(onClick = onToggleGridView) {
                 Icon(
@@ -891,7 +940,8 @@ private fun FolderCollectionView(
     folders: List<VideoFolder>,
     isGrid: Boolean,
     recentlyWatched: List<PlaybackStateEntity>,
-    continueWatching: PlaybackStateEntity?,
+    continueWatching: List<PlaybackStateEntity>,
+    thumbnailRevisions: Map<String, String?>,
     historyExpanded: Boolean,
     onToggleHistoryExpanded: () -> Unit,
     onResumeWatched: (PlaybackStateEntity) -> Unit,
@@ -907,11 +957,12 @@ private fun FolderCollectionView(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 96.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            if (continueWatching != null || recentlyWatched.isNotEmpty()) {
+            if (continueWatching.isNotEmpty() || recentlyWatched.isNotEmpty()) {
                 item(key = "continue_watching_section", contentType = "continue") {
                     ExpandableContinueWatchingSection(
                         recentlyWatched = recentlyWatched,
-                        latest = continueWatching,
+                        resumable = continueWatching,
+                    thumbnailRevisions = thumbnailRevisions,
                         expanded = historyExpanded,
                         onToggleExpanded = onToggleHistoryExpanded,
                         onResumeWatched = onResumeWatched,
@@ -1024,11 +1075,12 @@ private fun FolderCollectionView(
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        if (continueWatching != null || recentlyWatched.isNotEmpty()) {
+        if (continueWatching.isNotEmpty() || recentlyWatched.isNotEmpty()) {
             item(key = "continue_watching_section", span = { GridItemSpan(2) }, contentType = "continue") {
                 ExpandableContinueWatchingSection(
                     recentlyWatched = recentlyWatched,
-                    latest = continueWatching,
+                    resumable = continueWatching,
+                    thumbnailRevisions = thumbnailRevisions,
                     expanded = historyExpanded,
                     onToggleExpanded = onToggleHistoryExpanded,
                     onResumeWatched = onResumeWatched,
@@ -1127,14 +1179,17 @@ private fun FolderCollectionView(
 @Composable
 private fun ExpandableContinueWatchingSection(
     recentlyWatched: List<PlaybackStateEntity>,
-    latest: PlaybackStateEntity?,
+    resumable: List<PlaybackStateEntity>,
+    thumbnailRevisions: Map<String, String?>,
     expanded: Boolean,
     onToggleExpanded: () -> Unit,
     onResumeWatched: (PlaybackStateEntity) -> Unit,
     onRemoveHistoryItem: (String) -> Unit
 ) {
     val colors = LocalXColors.current
-    val previousItems = recentlyWatched.filterNot { it.uriString == latest?.uriString }
+    val latest = resumable.firstOrNull()
+    val visibleResume = resumable.mapTo(HashSet()) { it.uriString }
+    val previousItems = recentlyWatched.filterNot { it.uriString in visibleResume }
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(
@@ -1202,7 +1257,8 @@ private fun ExpandableContinueWatchingSection(
                         .height(148.dp)
                 ) {
                     if (heroUri.scheme == "content" || heroUri.scheme == "file") {
-                        FastThumbImage(uri = heroUri, contentDescription = heroTitle)
+                        FastThumbImage(uri = heroUri, contentDescription = heroTitle,
+                            revision = thumbnailRevisions[latest.uriString], large = true)
                     }
                     Box(
                         modifier = Modifier
@@ -1214,7 +1270,7 @@ private fun ExpandableContinueWatchingSection(
                             )
                     )
 
-                    if (latest.externalSubtitlePath != null) {
+                    if (latest.externalSubtitlePath?.takeUnless { it == "track:-1" } != null) {
                         Row(
                             modifier = Modifier
                                 .align(Alignment.TopStart)
@@ -1226,7 +1282,7 @@ private fun ExpandableContinueWatchingSection(
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Icon(Icons.Default.ClosedCaption, contentDescription = null, tint = SecondaryAccent, modifier = Modifier.size(13.dp))
-                            Text("SRT", color = SecondaryAccent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            Text("CC", color = SecondaryAccent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                         }
                     }
 
@@ -1235,7 +1291,7 @@ private fun ExpandableContinueWatchingSection(
                         modifier = Modifier.align(Alignment.TopEnd).padding(6.dp)
                             .background(Color(0x99000000), CircleShape)
                     ) {
-                        Icon(Icons.Default.Close, contentDescription = "Remove from history", tint = Color.White)
+                        Icon(Icons.Default.Close, contentDescription = "Hide from watch history", tint = Color.White)
                     }
 
                     Row(
@@ -1284,6 +1340,11 @@ private fun ExpandableContinueWatchingSection(
             }
         }
 
+        resumable.drop(1).forEach { item ->
+            PreviouslyWatchedRow(item = item, revision = thumbnailRevisions[item.uriString],
+                onClick = { onResumeWatched(item) }, onRemove = { onRemoveHistoryItem(item.uriString) })
+        }
+
         AnimatedVisibility(
             visible = expanded && previousItems.isNotEmpty(),
             enter = expandVertically() + fadeIn(),
@@ -1293,6 +1354,7 @@ private fun ExpandableContinueWatchingSection(
                 previousItems.forEach { item ->
                     PreviouslyWatchedRow(
                         item = item,
+                        revision = thumbnailRevisions[item.uriString],
                         onClick = { onResumeWatched(item) },
                         onRemove = { onRemoveHistoryItem(item.uriString) }
                     )
@@ -1305,6 +1367,7 @@ private fun ExpandableContinueWatchingSection(
 @Composable
 private fun PreviouslyWatchedRow(
     item: PlaybackStateEntity,
+    revision: String?,
     onClick: () -> Unit,
     onRemove: () -> Unit
 ) {
@@ -1333,7 +1396,7 @@ private fun PreviouslyWatchedRow(
                     .background(colors.surfaceElevated)
             ) {
                 if (thumbUri.scheme == "content" || thumbUri.scheme == "file") {
-                    FastThumbImage(uri = thumbUri, contentDescription = historyTitle(item))
+                    FastThumbImage(uri = thumbUri, contentDescription = historyTitle(item), revision = revision)
                 }
                 if (progress > 0.01f) {
                     LightweightProgressBar(
@@ -1362,7 +1425,7 @@ private fun PreviouslyWatchedRow(
                 )
             }
             IconButton(onClick = onRemove, modifier = Modifier.size(32.dp)) {
-                Icon(Icons.Default.Close, contentDescription = "Remove from history", tint = XTextMuted, modifier = Modifier.size(16.dp))
+                Icon(Icons.Default.Close, contentDescription = "Hide from watch history", tint = XTextMuted, modifier = Modifier.size(16.dp))
             }
         }
     }
@@ -1605,7 +1668,7 @@ private fun VideoOverflowMenu(
             onClick = onShare
         )
         DropdownMenuItem(
-            text = { Text("Move to Vault (Encrypt)", color = SecondaryAccent) },
+            text = { Text("Copy to Vault", color = SecondaryAccent) },
             leadingIcon = { Icon(Icons.Default.Lock, null, tint = SecondaryAccent, modifier = Modifier.size(18.dp)) },
             onClick = onEncrypt
         )
@@ -1714,16 +1777,17 @@ private fun LightweightProgressBar(
 }
 
 @Composable
-private fun FastThumbImage(uri: Uri, contentDescription: String, revision: String? = null) {
+private fun FastThumbImage(uri: Uri, contentDescription: String, revision: String? = null, large: Boolean = false) {
     val context = LocalContext.current
-    val request = remember(context, uri, revision) {
+    val request = remember(context, uri, revision, large) {
         ImageRequest.Builder(context)
             .data(uri)
             .apply {
                 if (revision == null) memoryCachePolicy(CachePolicy.DISABLED)
-                else memoryCacheKey("$uri\n$revision")
+                else memoryCacheKey("$uri\n$revision\n$large")
             }
-            .size(320, 192)
+            .setParameter(VELO_THUMBNAIL_REVISION, revision)
+            .size(if (large) 640 else 320, if (large) 360 else 192)
             .crossfade(false)
             .build()
     }
@@ -1889,9 +1953,40 @@ private fun NetworkStreamTab(
     }
 }
 
+private fun naturalPlaylist(videos: List<VideoItem>): List<VideoItem> =
+    videos.sortedWith { a, b ->
+        compareEpisodeNames(a.displayName, b.displayName).takeIf { it != 0 } ?: a.id.compareTo(b.id)
+    }
+
+@Composable
+private fun PartialMediaBanner(onSelectVideos: () -> Unit, onOpenSettings: () -> Unit) {
+    val colors = LocalXColors.current
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
+        .background(colors.surfaceElevated, CardShape).padding(horizontal = 12.dp, vertical = 7.dp)) {
+        Text("Showing only videos you selected", color = XTextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+        Text("Choose more or grant full access in Android settings.", color = XTextSecondary, fontSize = 12.sp)
+        Row {
+            TextButton(onClick = onSelectVideos) { Text("Select videos", color = AccentText) }
+            TextButton(onClick = onOpenSettings) { Text("Settings", color = AccentText) }
+        }
+    }
+}
+
+@Composable
+private fun EmptySearchView(query: String, folder: String?, onClear: () -> Unit) {
+    Column(Modifier.fillMaxSize().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center) {
+        Text("No matching videos", color = XTextPrimary, fontWeight = FontWeight.Bold)
+        val scope = folder?.let { " in $it" }.orEmpty()
+        Text("No results for “$query”$scope.", color = XTextSecondary, maxLines = 3, overflow = TextOverflow.Ellipsis)
+        TextButton(onClick = onClear) { Text("Clear search", color = AccentText) }
+    }
+}
+
 @Composable
 private fun PermissionRequiredCard(
     onRequestPermission: () -> Unit,
+    onOpenSettings: () -> Unit,
     onPickSingleVideo: () -> Unit
 ) {
     Column(
@@ -1927,6 +2022,7 @@ private fun PermissionRequiredCard(
         ) {
             Text("Grant Video Permission", color = Color.White, fontWeight = FontWeight.SemiBold)
         }
+        TextButton(onClick = onOpenSettings) { Text("Open Android settings", color = AccentText) }
         Spacer(Modifier.height(10.dp))
         OutlinedButton(
             onClick = onPickSingleVideo,

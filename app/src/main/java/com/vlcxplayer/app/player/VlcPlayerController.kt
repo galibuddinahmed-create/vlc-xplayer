@@ -14,6 +14,7 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import org.videolan.libvlc.LibVLC
 import org.videolan.libvlc.Media
 import org.videolan.libvlc.MediaPlayer
@@ -31,6 +32,9 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class VlcPlayerController(
     private val context: Context,
+    private val requestAudioFocus: () -> Boolean,
+    private val onAudioFocusDenied: () -> Unit,
+    private val onBufferingProgress: (Int?) -> Unit,
     private val onPositionUpdated: (posMs: Long, durMs: Long) -> Unit,
     private val onSeekabilityChanged: (Boolean) -> Unit,
     private val onPlaybackStateChanged: (playing: Boolean, buffering: Boolean) -> Unit,
@@ -53,6 +57,8 @@ class VlcPlayerController(
     private var nativeInputStarted = false
     private var resumeOpeningInput = false
     private var pauseWhenReady = false
+    private var requestedVolumePercent = 100
+    private var aspect = AspectMode.BEST_FIT
     private var seekable = false
     private var pendingAudioTrack: TrackOption? = null
     private var pendingPlayRequest: PlayRequest? = null
@@ -97,7 +103,8 @@ class VlcPlayerController(
         val subtitleDelayMs: Long,
         val audioDelayMs: Long,
         val playbackSpeed: Float,
-        val audioTrack: TrackOption?
+        val audioTrack: TrackOption?,
+        val subtitleOptions: List<String>
     )
 
     init {
@@ -107,7 +114,6 @@ class VlcPlayerController(
             "--rtsp-tcp",
             "--network-caching=1500",
             "--file-caching=600",
-            "--sub-text-scale=100",
             "--freetype-outline-thickness=4",
             "--audio-time-stretch"
         )
@@ -133,11 +139,13 @@ class VlcPlayerController(
     private fun handleEventOnMain(type: Int, bufferingVal: Float, timeVal: Long, lenVal: Long) {
         when (type) {
             MediaPlayer.Event.Opening -> {
+                onBufferingProgress(null)
                 isBuffering = true
                 onPlaybackStateChanged(isPlaying, true)
             }
             MediaPlayer.Event.Buffering -> {
                 val nowBuffering = bufferingVal < 99.5f
+                onBufferingProgress(bufferingVal.toInt().coerceIn(0, 100).takeIf { nowBuffering && bufferingVal.isFinite() })
                 if (nowBuffering != isBuffering) {
                     isBuffering = nowBuffering
                     onPlaybackStateChanged(isPlaying, nowBuffering)
@@ -154,32 +162,34 @@ class VlcPlayerController(
                 playbackReady = true
                 updateSeekability()
                 restoreAudioTrack()
-                runCatching {
+                applyStartupOption("length") {
                     val len = mediaPlayer.length
                     if (len > 0L) durationMs = len
-                    applyPendingSeek()
-                    pendingSpeed?.let {
-                        pendingSpeed = null
-                        mediaPlayer.rate = it
-                    }
-                    pendingAudioDelayMs?.let {
-                        mediaPlayer.setAudioDelay(it * 1000L)
-                        pendingAudioDelayMs = null
-                    }
-                    pendingSubPath?.let { path ->
-                        pendingSubPath = null
-                        val f = File(path)
-                        if (!f.isFile || !addExternalSubtitle(f)) onQueuedSubtitleFailed(path)
-                    }
-                    pendingTrack?.let {
-                        mediaPlayer.setSpuTrack(it)
-                        pendingTrack = null
-                    }
-                    pendingSubDelayMs?.let {
-                        mediaPlayer.setSpuDelay(it * 1000L)
-                        pendingSubDelayMs = null
-                    }
                 }
+                applyStartupOption("seek", ::applyPendingSeek)
+                pendingSpeed?.let {
+                    pendingSpeed = null
+                    applyStartupOption("rate") { mediaPlayer.rate = it }
+                }
+                pendingAudioDelayMs?.let {
+                    pendingAudioDelayMs = null
+                    applyStartupOption("audio delay") { mediaPlayer.setAudioDelay(it * 1000L) }
+                }
+                pendingSubPath?.let { path ->
+                    pendingSubPath = null
+                    if (!File(path).isFile || !addExternalSubtitle(File(path))) onQueuedSubtitleFailed(path)
+                }
+                pendingTrack?.let {
+                    pendingTrack = null
+                    applyStartupOption("subtitle track") { mediaPlayer.setSpuTrack(it) }
+                }
+                pendingSubDelayMs?.let {
+                    pendingSubDelayMs = null
+                    applyStartupOption("subtitle delay") { mediaPlayer.setSpuDelay(it * 1000L) }
+                }
+                applyStartupOption("aspect") { setAspectMode(aspect) }
+                applyStartupOption("volume") { mediaPlayer.volume = if (pauseWhenReady) 0 else requestedVolumePercent }
+                onBufferingProgress(null)
                 if (pauseWhenReady) {
                     isPlaying = false
                     runCatching { mediaPlayer.pause() }
@@ -235,6 +245,13 @@ class VlcPlayerController(
                 onPlaybackStateChanged(false, false)
                 onError("Unable to play this video source. Try switching HW/SW decoding or reopening.")
             }
+        }
+    }
+
+    private fun applyStartupOption(option: String, apply: () -> Unit) {
+        runCatching(apply).onFailure {
+            // Do not log a URI, title, or the native exception message.
+            Log.w("VeloPlayer", "Could not apply startup " + option)
         }
     }
 
@@ -316,7 +333,7 @@ class VlcPlayerController(
         }
         if (hostActive && resumeOpeningInput && nativeInputStarted && !pauseWhenReady) {
             resumeOpeningInput = false
-            runCatching { mediaPlayer.play() }
+            startNativePlayback()
         }
         return true
     }
@@ -330,11 +347,12 @@ class VlcPlayerController(
         audioDelayMs: Long = 0L,
         playbackSpeed: Float = 1.0f,
         paused: Boolean = false,
-        audioTrack: TrackOption? = null
+        audioTrack: TrackOption? = null,
+        subtitleOptions: List<String> = emptyList()
     ) {
         if (released.get()) return
         val req = PlayRequest(uri, hwAccel, resumePositionMs, externalSubtitlePath,
-            subtitleDelayMs, audioDelayMs, playbackSpeed, audioTrack)
+            subtitleDelayMs, audioDelayMs, playbackSpeed, audioTrack, subtitleOptions)
         clearInput()
         val revision = mediaEvents.current()
         pendingPlayRequest = req
@@ -342,6 +360,7 @@ class VlcPlayerController(
         pauseWhenReady = paused
         isBuffering = true
         onSeekabilityChanged(false)
+        onBufferingProgress(null)
         onPlaybackStateChanged(false, true)
         resolvingContent = uri.scheme.equals("content", ignoreCase = true)
         if (!resolvingContent) {
@@ -456,13 +475,16 @@ class VlcPlayerController(
             try {
                 media.setHWDecoderEnabled(req.hwAccel, false)
                 if (!req.hwAccel) media.addOption(":codec=avcodec,all")
+                req.subtitleOptions.forEach { option ->
+                    media.addOption(":" + option.removePrefix("--").removePrefix(":"))
+                }
                 mediaPlayer.media = media
             } finally {
                 media.release()
             }
             listenForMedia(mediaEvents.current())
             nativeInputStarted = true
-            mediaPlayer.play()
+            startNativePlayback(primePaused = pauseWhenReady)
         } catch (t: Throwable) {
             nativeInputStarted = false
             runCatching { mediaPlayer.media = null }
@@ -473,6 +495,21 @@ class VlcPlayerController(
             onPlaybackStateChanged(false, false)
             onError(t.message ?: "Failed to open video file.")
         }
+    }
+
+    private fun startNativePlayback(primePaused: Boolean = false): Boolean {
+        if (!hostActive || !nativeInputStarted || released.get()) return false
+        if (!primePaused && !requestAudioFocus()) {
+            pauseWhenReady = true
+            isBuffering = false
+            onBufferingProgress(null)
+            onPlaybackStateChanged(false, false)
+            onAudioFocusDenied()
+            return false
+        }
+        if (primePaused) mediaPlayer.volume = 0 else mediaPlayer.volume = requestedVolumePercent
+        mediaPlayer.play()
+        return true
     }
 
     fun togglePlayPause() {
@@ -495,7 +532,7 @@ class VlcPlayerController(
         if (released.get() || !hostActive) return
         pauseWhenReady = false
         runCatching {
-            if (bindOutput() && nativeInputStarted && !mediaPlayer.isPlaying) mediaPlayer.play()
+            if (bindOutput() && nativeInputStarted && !mediaPlayer.isPlaying && !pauseWhenReady) startNativePlayback()
         }
     }
 
@@ -544,6 +581,7 @@ class VlcPlayerController(
     }
 
     fun setAspectMode(mode: AspectMode) {
+        aspect = mode
         if (released.get()) return
         runCatching {
             mediaPlayer.videoScale = when (mode) {
@@ -559,7 +597,18 @@ class VlcPlayerController(
 
     fun setVlcVolume(percent: Int) {
         if (released.get()) return
-        runCatching { mediaPlayer.volume = percent.coerceIn(0, 200) }
+        requestedVolumePercent = percent.coerceIn(0, 200)
+        if (!pauseWhenReady) runCatching { mediaPlayer.volume = requestedVolumePercent }
+    }
+
+    fun getChapters(): List<ChapterOption> {
+        if (released.get() || !playbackReady) return emptyList()
+        return runCatching {
+            mediaPlayer.getChapters(-1).orEmpty().take(250).mapIndexedNotNull { index, chapter ->
+                if (chapter.timeOffset < 0L) null
+                else ChapterOption(chapter.name?.takeIf { it.isNotBlank() } ?: "Chapter ${index + 1}", chapter.timeOffset)
+            }
+        }.getOrDefault(emptyList())
     }
 
     fun getAudioTracks(): List<TrackOption> {

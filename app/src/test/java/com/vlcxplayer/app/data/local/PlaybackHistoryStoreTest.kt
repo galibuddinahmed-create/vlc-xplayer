@@ -73,6 +73,34 @@ class PlaybackHistoryStoreTest {
         assertTrue(store.isRemembered(url).await())
     }
 
+    @Test fun recreationKeepsExistingCheckpointButCannotRestoreForgottenEntry() = checkStore { store, dao ->
+        val initial = PlaybackStateEntity(uriString = uri, title = "Episode", positionMs = 34_000)
+        assertTrue(store.save(store.open(uri), initial).await())
+        val checkpoint = requireNotNull(store.resumeExisting(uri).await())
+        assertEquals(initial, checkpoint.second)
+        val updated = initial.copy(positionMs = 85_000)
+        assertTrue(store.save(checkpoint.first, updated).await())
+        store.removeHistory(listOf(uri)).await()
+        assertNull(store.resumeExisting(uri).await())
+        assertFalse(store.save(checkpoint.first, updated).await())
+        assertNull(dao.getState(uri))
+    }
+
+    @Test fun hideAndUndoPreserveSettingsAcrossActiveProgressWrites() = checkStore { store, dao ->
+        val token = store.open(uri)
+        val state = PlaybackStateEntity(uri, "Episode", positionMs = 32_000, subtitleDelayMs = 1_500)
+        assertTrue(store.save(token, state).await())
+        store.hideWatchHistory(uri).await()
+        assertTrue(dao.isHidden(uri))
+        val next = state.copy(positionMs = 40_000)
+        assertTrue(store.save(token, next).await())
+        assertEquals(next, dao.getState(uri))
+        assertTrue(dao.isHidden(uri))
+        store.unhideWatchHistory(listOf(uri)).await()
+        assertFalse(dao.isHidden(uri))
+        assertEquals(next, dao.getState(uri))
+    }
+
     private fun checkStore(test: suspend (PlaybackHistoryStore, FakeDao) -> Unit) {
         runBlocking {
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -87,15 +115,20 @@ class PlaybackHistoryStoreTest {
 
     private class FakeDao : PlaybackStateDao {
         private val states = mutableMapOf<String, PlaybackStateEntity>()
+        private val hidden = mutableSetOf<String>()
+        fun isHidden(uri: String) = uri in hidden
         private val streams = mutableMapOf<String, StreamHistoryEntity>()
         var beforeWrite: suspend () -> Unit = {}
 
+        override suspend fun savedSubtitlePaths() = states.values.mapNotNull { it.externalSubtitlePath }.distinct()
         override fun observeAllStates() = flowOf(states.values.toList())
         override fun observeRecentlyWatched() = observeAllStates()
         override fun observeResumable() = observeAllStates()
         override fun observeStreams() = flowOf(streams.values.toList())
         override suspend fun getState(uriString: String) = states[uriString]
         override suspend fun deleteState(uriString: String) { states.remove(uriString) }
+        override suspend fun hideWatchHistory(item: HiddenPlaybackHistoryEntity) { hidden.add(item.uriString) }
+        override suspend fun unhideWatchHistory(uriStrings: List<String>) { hidden.removeAll(uriStrings.toSet()) }
         override suspend fun deleteStateChunk(uriStrings: List<String>) { uriStrings.forEach { states.remove(it) } }
         override suspend fun upsert(state: PlaybackStateEntity) {
             beforeWrite()
@@ -103,6 +136,9 @@ class PlaybackHistoryStoreTest {
         }
         override suspend fun upsertStream(stream: StreamHistoryEntity) { streams[stream.url] = stream }
         override suspend fun containsStream(url: String) = streams.containsKey(url)
+        override suspend fun recentForPortableBackup(limit: Int) = states.values.take(limit)
+        override suspend fun insertRestoredPlayback(states: List<PlaybackStateEntity>) =
+            states.map { state -> if (this.states.putIfAbsent(state.uriString, state) == null) 1L else -1L }
         override suspend fun deleteStream(url: String) { streams.remove(url) }
     }
 }

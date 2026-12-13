@@ -1,5 +1,7 @@
 package com.vlcxplayer.app.ui.library
 
+import kotlinx.coroutines.flow.asStateFlow
+import com.vlcxplayer.app.data.vault.VaultArchive
 import android.app.Application
 import android.graphics.Bitmap
 import android.net.Uri
@@ -11,6 +13,7 @@ import com.vlcxplayer.app.data.local.AppSettings
 import com.vlcxplayer.app.data.local.LibraryTab
 import com.vlcxplayer.app.data.local.PlaybackStateEntity
 import com.vlcxplayer.app.data.local.SortOrder
+import com.vlcxplayer.app.data.local.StorageArea
 import com.vlcxplayer.app.data.local.StreamHistoryEntity
 import com.vlcxplayer.app.data.local.VaultVideoEntity
 import com.vlcxplayer.app.data.media.Formatters
@@ -27,6 +30,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -36,6 +40,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -62,8 +68,10 @@ data class LibraryUiState(
     val activeTab: LibraryTab = LibraryTab.FOLDERS,
     val searchQuery: String = "",
     val isSearchActive: Boolean = false,
+    val isSearchFiltering: Boolean = false,
     val recentlyWatched: List<PlaybackStateEntity> = emptyList(),
-    val continueWatching: PlaybackStateEntity? = null,
+    val continueWatching: List<PlaybackStateEntity> = emptyList(),
+    val canUndoWatchHistoryHide: Boolean = false,
     val streamHistory: List<StreamHistoryEntity> = emptyList(),
     val settings: AppSettings = AppSettings(),
     val autoRefreshBanner: String? = null,
@@ -84,11 +92,31 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     private val vaultDao = app.database.vaultDao()
     private val vaultRepo = app.vaultRepository
     private val prefs = app.preferences
+    private val preferencesFlow = app.monitorStorageReads(prefs.settings, StorageArea.SETTINGS)
+    private fun <T> watchedStorage(flow: Flow<T>): Flow<T> = app.monitorStorageReads(flow, StorageArea.DATABASE)
     internal val backups = vaultRepo.backups
     private val bin = application.getSharedPreferences("vault_bin", 0)
     private val removed = MutableStateFlow(bin.getStringSet("ids", emptySet()).orEmpty().toSet())
-    internal val trash = combine(vaultDao.observeAll(), removed, vaultRepo.unlockState) { items, ids, open ->
+    internal val trash = combine(watchedStorage(vaultDao.observeAll()), removed, vaultRepo.unlockState) { items, ids, open ->
         if (open) items.filter { it.id in ids } else emptyList()
+    }
+
+    internal data class PendingVaultBackupSetup(val folder: Uri, val code: String)
+
+    private val setupCandidate = MutableStateFlow<PendingVaultBackupSetup?>(null)
+    internal val pendingVaultBackupSetup = setupCandidate.asStateFlow()
+
+    internal fun prepareBackupSetup(folder: Uri) {
+        // Process memory only. Locking hides the code; unlocking resumes this candidate.
+        if (setupCandidate.value?.folder != folder) {
+            setupCandidate.value = PendingVaultBackupSetup(folder, VaultArchive.newCode())
+        }
+    }
+
+    internal fun clearPendingBackupSetup() { setupCandidate.value = null }
+
+    internal fun checkBackupFolderHealth() {
+        viewModelScope.launch { backups.refreshHealth() }
     }
 
     fun disconnectBackup() {
@@ -141,6 +169,14 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     private val imports = VaultImportQueue<VaultImportBatch>()
     private var importJob: Job? = null
     private var runningImport = false
+    private var cancelRequested = false
+
+    fun cancelVaultImport() {
+        if (runningImport) {
+            cancelRequested = true
+            importJob?.cancel()
+        }
+    }
     private val vaultOperation = Mutex()
     private val noticePrefs = application.getSharedPreferences("vault_import_notices", 0)
     private val importNotices = MutableStateFlow(
@@ -159,51 +195,44 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     private var refreshJob: Job? = null
     private var libraryAccess = true
 
-    val uiState: StateFlow<LibraryUiState> = combine(
-        combine(rawVideos, isInitialLoading, isRefreshing, selectedFolderId, activeTab) { vids, initLoad, refreshing, folderId, tab ->
-            Quint(vids, initLoad, refreshing, folderId, tab)
-        },
-        combine(searchQuery, isSearchActive, autoRefreshBanner, selectedVideoIds) { q, open, banner, selIds ->
-            Quad(q, open, banner, selIds)
-        },
-        combine(dao.observeAllStates(), dao.observeRecentlyWatched(), dao.observeStreams(), prefs.settings, dao.observeResumable()) {
-                statesList, recent, streams, settings, resumable ->
-            Quint(statesList, recent, streams, settings, resumable)
-        },
-        combine(combine(vaultDao.observeAll(), removed) { all, ids -> all.filterNot { it.id in ids } }, selectedVaultIds, isVaultUnlocked, vaultBusyMessage, showPinSetupModal) { vList, vSel, unlocked, busy, pinModal ->
-            Quint(vList, vSel, unlocked, busy, pinModal)
-        },
-        importNotices
-    ) { core, uiFlags, persisted, vaultState, notices ->
-        val vids = core.first
-        val initLoad = core.second
-        val refreshing = core.third
-        val folderId = core.fourth
-        val tab = core.fifth
+    private val historyUndo = MutableStateFlow<Set<String>>(emptySet())
+    private var historyUndoJob: Job? = null
 
-        val query = uiFlags.first
-        val searchOpen = uiFlags.second
-        val banner = uiFlags.third
-        val selVidIds = uiFlags.fourth
+    private data class IndexedVideo(val item: VideoItem, val searchText: String)
+    private data class MediaProjection(
+        val rows: List<VideoRowUiModel>,
+        val folders: List<VideoFolder>,
+        val selectedFolder: VideoFolder?,
+        val query: String
+    )
 
-        val statesMap = persisted.first.associateBy { it.uriString }
-        val recent = persisted.second
-        val streams = persisted.third
-        val settings = persisted.fourth
-
-        val sorted = sortVideos(vids, settings.sortOrder)
-        val filtered = if (query.isBlank()) {
-            sorted
-        } else {
-            val q = query.trim().lowercase()
-            sorted.filter {
-                it.displayName.lowercase().contains(q) ||
-                    it.title.lowercase().contains(q) ||
-                    it.folderName.lowercase().contains(q)
+    // Rebuild the text index and sort only when the MediaStore snapshot or sort order changes.
+    // Churn from playback progress, selection, spinner/banner state and settings does not re-index.
+    private val orderedVideos = combine(
+        rawVideos.map { videos ->
+            videos.map { video ->
+                IndexedVideo(video, normalizeLibrarySearch("${video.displayName} ${video.title} ${video.folderName}"))
             }
+        },
+        preferencesFlow.map { it.sortOrder }.distinctUntilChanged()
+    ) { indexed, order ->
+        when (order) {
+            SortOrder.DATE_DESC -> indexed.sortedByDescending { it.item.dateAddedSec }
+            SortOrder.NAME_ASC -> indexed.sortedWith { a, b -> compareEpisodeNames(a.item.displayName, b.item.displayName) }
+            SortOrder.SIZE_DESC -> indexed.sortedByDescending { it.item.sizeBytes }
+            SortOrder.DURATION_DESC -> indexed.sortedByDescending { it.item.durationMs }
         }
+    }
 
-        val rowModels = filtered.map { video ->
+    private val mediaProjection = combine(
+        orderedVideos,
+        watchedStorage(dao.observeAllStates()).map { rows -> rows.associateBy { it.uriString } },
+        searchQuery.debounce { if (it.isBlank()) 0L else 180L },
+        selectedFolderId
+    ) { indexed, statesMap, query, folderId ->
+        val words = librarySearchWords(query)
+        val rowModels = indexed.map { entry ->
+            val video = entry.item
             val st = statesMap[video.uri.toString()]
             val total = if (video.durationMs > 0L) video.durationMs else (st?.durationMs ?: 0L)
             val progress = if (st?.completed == true) 1f else if (st != null && total > 0L) {
@@ -239,22 +268,45 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             .sortedByDescending { it.videoCount }
 
         val selectedFolder = folderId?.let { id -> folders.firstOrNull { it.bucketId == id } }
+        val visibleRows = rowModels.filterIndexed { index, row ->
+            (selectedFolder == null || row.video.bucketId == selectedFolder.bucketId) &&
+                librarySearchMatches(indexed[index].searchText, words)
+        }
+        MediaProjection(visibleRows, folders, selectedFolder, query)
+    }
 
+    val uiState: StateFlow<LibraryUiState> = combine(
+        combine(mediaProjection, isInitialLoading, isRefreshing, activeTab) { projection, initLoad, refreshing, tab ->
+            Quad(projection, initLoad, refreshing, tab)
+        },
+        combine(searchQuery, isSearchActive, autoRefreshBanner, selectedVideoIds, historyUndo) { q, open, banner, selIds, undo ->
+            Quint(q, open, banner, selIds, undo)
+        },
+        combine(watchedStorage(dao.observeRecentlyWatched()), watchedStorage(dao.observeStreams()), preferencesFlow, watchedStorage(dao.observeResumable())) { recent, streams, settings, resume ->
+            Quad(recent, streams, settings, resume)
+        },
+        combine(combine(watchedStorage(vaultDao.observeAll()), removed) { all, ids -> all.filterNot { it.id in ids } }, selectedVaultIds, isVaultUnlocked, vaultBusyMessage, showPinSetupModal) { vList, vSel, unlocked, busy, pinModal ->
+            Quint(vList, vSel, unlocked, busy, pinModal)
+        },
+        importNotices
+    ) { core, flags, persisted, vaultState, notices ->
         LibraryUiState(
-            isInitialLoading = initLoad,
-            isRefreshing = refreshing,
-            videos = rowModels,
-            folders = folders,
-            selectedFolder = selectedFolder,
-            activeTab = tab,
-            searchQuery = query,
-            isSearchActive = searchOpen,
-            recentlyWatched = recent,
-            continueWatching = persisted.fifth.firstOrNull(),
-            streamHistory = streams,
-            settings = settings,
-            autoRefreshBanner = banner,
-            selectedVideoIds = selVidIds,
+            isInitialLoading = core.second,
+            isRefreshing = core.third,
+            videos = core.first.rows,
+            folders = core.first.folders,
+            selectedFolder = core.first.selectedFolder,
+            activeTab = core.fourth,
+            searchQuery = flags.first,
+            isSearchActive = flags.second,
+            isSearchFiltering = flags.first != core.first.query,
+            recentlyWatched = persisted.first,
+            continueWatching = persisted.fourth,
+            canUndoWatchHistoryHide = flags.fifth.isNotEmpty(),
+            streamHistory = persisted.second,
+            settings = persisted.third,
+            autoRefreshBanner = flags.third,
+            selectedVideoIds = flags.fourth,
             vaultVideos = if (vaultState.third) vaultState.first else emptyList(),
             selectedVaultIds = if (vaultState.third) vaultState.second else emptySet(),
             isVaultUnlocked = vaultState.third,
@@ -341,6 +393,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
 
     fun selectTab(tab: LibraryTab) {
         activeTab.value = tab
+        setSearchActive(false)
         clearSelection()
         if (tab != LibraryTab.FOLDERS) {
             selectedFolderId.value = null
@@ -355,6 +408,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     fun closeFolder() {
         clearSelection()
         selectedFolderId.value = null
+        setSearchActive(false)
     }
 
     fun setSearchActive(active: Boolean) {
@@ -363,6 +417,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun setSearchQuery(query: String) {
+        clearSelection()
         searchQuery.value = query
     }
 
@@ -384,8 +439,8 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun selectAllVisibleVideos() {
-        val visible = uiState.value.selectedFolder?.videos ?: uiState.value.videos
-        val allIds = visible.map { it.video.id }.toSet()
+        if (uiState.value.isSearchFiltering) return
+        val allIds = uiState.value.videos.map { it.video.id }.toSet()
         selectedVideoIds.value = if (selectedVideoIds.value.size == allIds.size && allIds.isNotEmpty()) {
             emptySet()
         } else {
@@ -476,7 +531,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         clearSelection()
         viewModelScope.launch {
             val configured = try {
-                prefs.settings.first().isVaultPinConfigured
+                preferencesFlow.first().isVaultPinConfigured
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -501,22 +556,33 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                         if (!vaultRepo.isUnlocked()) return@withLock
                         val batch = imports.next() ?: return@withLock
                         runningImport = true
+                        cancelRequested = false
                         val total = batch.uris.size
-                        vaultBusyMessage.value = "Importing $total file(s)…"
+                        vaultBusyMessage.value = "Copying $total file(s)…"
                         try {
-                            val outcome = vaultRepo.encryptSharedUrisToVault(batch.uris, batch.mime) { index, count, _ ->
-                                vaultBusyMessage.value = "Importing $index of $count…"
+                            val outcome = vaultRepo.encryptSharedUrisToVault(batch.uris, batch.mime,
+                                onByteProgress = { index, count, bytes, expected ->
+                                    val copied = Formatters.formatFileSize(bytes)
+                                    val progress = if (expected > 0L) "$copied / ${Formatters.formatFileSize(expected)}" else copied
+                                    vaultBusyMessage.value = "Copying $index of $count • $progress"
+                                }
+                            ) { index, count, phase ->
+                                vaultBusyMessage.value = if (phase == "Verifying backup") {
+                                    "Verifying backup for $index of $count…"
+                                } else "Copying $index of $count…"
                             }
                             runningImport = false
                             finishImport(outcome, total)
                         } catch (cancelled: CancellationException) {
                             runningImport = false
-                            addImportNotice("Import interrupted. Original files were kept. Check Vault before importing missing files again.")
+                            val reason = if (cancelRequested) "Copy cancelled." else "Copy interrupted."
+                            addImportNotice("$reason Originals were kept. Completed copies remain in Vault.")
                             throw cancelled
                         } catch (_: Exception) {
                             runningImport = false
-                            addImportNotice("Import interrupted. Original files were kept. Check Vault before importing missing files again.")
+                            addImportNotice("Copy interrupted. Originals were kept. Check Vault before copying missing files again.")
                         } finally {
+                            cancelRequested = false
                             vaultBusyMessage.value = null
                         }
                     }
@@ -534,10 +600,10 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     private fun finishImport(outcome: SharedEncryptOutcome, total: Int) {
         val imported = outcome.encryptedCount
         val detail = when {
-            imported == 0 -> "Import failed. If access expired, pick or share the files again."
-            imported < total -> "Imported $imported of $total files. If access expired, pick or share failed files again."
-            imported == 1 -> "Imported 1 file."
-            else -> "Imported $imported files."
+            imported == 0 -> "Could not copy the files. If access expired, pick or share the files again."
+            imported < total -> "Copied $imported of $total files. If access expired, pick or share failed files again."
+            imported == 1 -> "Copied 1 file to Vault."
+            else -> "Copied $imported files to Vault."
         }
         val backup = if (outcome.unprotected > 0) " Check Backup & recovery before removing any originals." else ""
         addImportNotice("$detail Original files kept.$backup")
@@ -570,9 +636,15 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun changeVaultPin(currentPin: String, newPin: String, onResult: (Boolean) -> Unit) {
+    fun changeVaultPin(currentPin: String, newPin: String, confirmedPin: String, onResult: (Boolean) -> Unit) {
         viewModelScope.launch {
-            val ok = vaultRepo.changePin(currentPin, newPin)
+            val ok = try {
+                vaultRepo.changePin(currentPin, newPin, confirmedPin)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                false
+            }
             if (ok) showBanner("Vault PIN updated")
             onResult(ok)
         }
@@ -656,14 +728,37 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     suspend fun loadVaultFullPhoto(item: VaultVideoEntity): Bitmap? = vaultRepo.loadDecryptedFullPhoto(item)
 
     fun removeHistoryItem(uriString: String) {
-        val removal = app.playbackHistory.removeHistory(listOf(uriString))
+        val hide = app.playbackHistory.hideWatchHistory(uriString)
         viewModelScope.launch {
             try {
-                removal.await()
+                hide.await()
+                historyUndo.value = historyUndo.value + uriString
+                historyUndoJob?.cancel()
+                historyUndoJob = viewModelScope.launch {
+                    delay(8_000)
+                    historyUndo.value = emptySet()
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                showBanner("Could not remove the history entry. Try again.")
+                showBanner("Could not hide the history entry. Try again.")
+            }
+        }
+    }
+
+    fun undoHistoryHide() {
+        val uris = historyUndo.value
+        if (uris.isEmpty()) return
+        historyUndoJob?.cancel()
+        historyUndo.value = emptySet()
+        val restore = app.playbackHistory.unhideWatchHistory(uris)
+        viewModelScope.launch {
+            try {
+                restore.await()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                showBanner("Could not undo the history hide.")
             }
         }
     }
@@ -702,13 +797,6 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     private fun resolveSelectedPublicVideos(): List<VideoItem> {
         val ids = selectedVideoIds.value
         return rawVideos.value.filter { it.id in ids }
-    }
-
-    private fun sortVideos(list: List<VideoItem>, order: SortOrder): List<VideoItem> = when (order) {
-        SortOrder.DATE_DESC -> list.sortedByDescending { it.dateAddedSec }
-        SortOrder.NAME_ASC -> list.sortedBy { it.displayName.lowercase() }
-        SortOrder.SIZE_DESC -> list.sortedByDescending { it.sizeBytes }
-        SortOrder.DURATION_DESC -> list.sortedByDescending { it.durationMs }
     }
 
     private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)

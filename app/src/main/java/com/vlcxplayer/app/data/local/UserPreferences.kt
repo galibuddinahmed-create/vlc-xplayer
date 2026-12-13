@@ -2,15 +2,17 @@ package com.vlcxplayer.app.data.local
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
-import androidx.datastore.preferences.preferencesDataStore
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.preferencesDataStoreFile
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
-
-private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "xplayer_prefs")
 
 enum class SortOrder(val label: String) {
     DATE_DESC("Date (Newest)"),
@@ -40,14 +42,30 @@ data class AppSettings(
     val sortOrder: SortOrder = SortOrder.DATE_DESC,
     val vaultPinSalt: String = "",
     val vaultPinHash: String = "",
-    val vaultWrappedMasterKey: String = ""
+    val vaultWrappedMasterKey: String = "",
+    val autoFetchOnlineSubtitles: Boolean = false,
+    val subtitleAppearance: SubtitleAppearance = SubtitleAppearance()
 ) {
     val isVaultPinConfigured: Boolean
         get() = vaultPinSalt.isNotBlank() && vaultPinHash.isNotBlank() && vaultWrappedMasterKey.isNotBlank()
 }
 
 class UserPreferences internal constructor(private val store: DataStore<Preferences>) {
-    constructor(context: Context) : this(context.applicationContext.dataStore)
+    internal constructor(context: Context, report: (StorageFailure) -> Unit) : this(
+        PreferenceDataStoreFactory.create(
+            // This callback never returns a replacement, so DataStore cannot rewrite
+            // the file. Preserve the damaged bytes and propagate the original failure.
+            corruptionHandler = ReplaceFileCorruptionHandler { failure ->
+                PreservePreferencesCorruption(
+                    context.preferencesDataStoreFile("xplayer_prefs"), context.storageQuarantineDir(), report
+                ).preserveAndThrow(failure)
+            },
+            produceFile = { context.preferencesDataStoreFile("xplayer_prefs") }
+        )
+    )
+
+    /** Raw read: loading errors cannot be interpreted as defaults or a clean install. */
+    internal suspend fun verifyStorage(): AppSettings = settings.first()
 
     private object Keys {
         val PALETTE = stringPreferencesKey("color_palette")
@@ -58,6 +76,10 @@ class UserPreferences internal constructor(private val store: DataStore<Preferen
         val OS_API_KEY = stringPreferencesKey("os_api_key")
         val SUBDL_API_KEY = stringPreferencesKey("subdl_api_key")
         val AUTO_SYNC = booleanPreferencesKey("auto_sync_on_download")
+        val AUTO_FETCH_ONLINE_SUBS = booleanPreferencesKey("auto_fetch_online_subs")
+        val SUBTITLE_TEXT_SCALE = intPreferencesKey("subtitle_text_scale")
+        val SUBTITLE_BG_OPACITY = intPreferencesKey("subtitle_bg_opacity")
+        val SUBTITLE_BOTTOM_MARGIN = intPreferencesKey("subtitle_bottom_margin")
         val HW_ACCEL = booleanPreferencesKey("hw_accel")
         val GRID_VIEW = booleanPreferencesKey("grid_view")
         val SORT_ORDER = stringPreferencesKey("sort_order")
@@ -76,6 +98,12 @@ class UserPreferences internal constructor(private val store: DataStore<Preferen
             openSubtitlesApiKey = prefs[Keys.OS_API_KEY] ?: "",
             subDlApiKey = prefs[Keys.SUBDL_API_KEY] ?: "",
             autoSyncOnDownload = prefs[Keys.AUTO_SYNC] ?: true,
+            autoFetchOnlineSubtitles = prefs[Keys.AUTO_FETCH_ONLINE_SUBS] ?: false,
+            subtitleAppearance = SubtitleAppearance(
+                prefs[Keys.SUBTITLE_TEXT_SCALE] ?: 100,
+                prefs[Keys.SUBTITLE_BG_OPACITY] ?: 0,
+                prefs[Keys.SUBTITLE_BOTTOM_MARGIN] ?: 0
+            ).normalized(),
             hardwareAcceleration = prefs[Keys.HW_ACCEL] ?: true,
             isGridView = prefs[Keys.GRID_VIEW] ?: false,
             sortOrder = runCatching {
@@ -113,6 +141,11 @@ class UserPreferences internal constructor(private val store: DataStore<Preferen
             it[Keys.OS_API_KEY] = settings.openSubtitlesApiKey.trim()
             it[Keys.SUBDL_API_KEY] = settings.subDlApiKey.trim()
             it[Keys.AUTO_SYNC] = settings.autoSyncOnDownload
+            it[Keys.AUTO_FETCH_ONLINE_SUBS] = settings.autoFetchOnlineSubtitles
+            val subtitles = settings.subtitleAppearance.normalized()
+            it[Keys.SUBTITLE_TEXT_SCALE] = subtitles.textScalePct
+            it[Keys.SUBTITLE_BG_OPACITY] = subtitles.backgroundOpacityPct
+            it[Keys.SUBTITLE_BOTTOM_MARGIN] = subtitles.bottomMarginPx
             it[Keys.HW_ACCEL] = settings.hardwareAcceleration
         }
     }
@@ -159,4 +192,22 @@ class UserPreferences internal constructor(private val store: DataStore<Preferen
     suspend fun setSortOrder(order: SortOrder) {
         store.edit { it[Keys.SORT_ORDER] = order.name }
     }
+    /** Restores only non-secret portable values; retain grants, provider keys and Vault credentials. */
+    internal suspend fun applyPortableSettings(settings: PortableSettings) {
+        store.edit {
+            it[Keys.OLED_DARK_MODE] = settings.oledDarkMode
+            it[Keys.PALETTE] = settings.paletteId
+            it[Keys.AUTO_MATCH_LOCAL_SUBS] = settings.autoMatchLocalSubtitles
+            it[Keys.SUBTITLE_LANG] = settings.subtitleLanguage
+            it[Keys.AUTO_SYNC] = settings.autoSyncOnDownload
+            it[Keys.HW_ACCEL] = settings.hardwareAcceleration
+            it[Keys.GRID_VIEW] = settings.isGridView
+            it[Keys.SORT_ORDER] = settings.sortOrder
+            val subtitles = settings.subtitleAppearance.normalized()
+            it[Keys.SUBTITLE_TEXT_SCALE] = subtitles.textScalePct
+            it[Keys.SUBTITLE_BG_OPACITY] = subtitles.backgroundOpacityPct
+            it[Keys.SUBTITLE_BOTTOM_MARGIN] = subtitles.bottomMarginPx
+        }
+    }
+
 }

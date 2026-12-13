@@ -1,5 +1,6 @@
 package com.vlcxplayer.app.ui.player
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
@@ -108,6 +110,7 @@ fun PlayerScreen(
     onSeekBy: (Long, Long) -> Unit,
     onPrevious: () -> Unit,
     onNext: () -> Unit,
+    onCancelUpNext: () -> Unit,
     onToggleLock: () -> Unit,
     onCycleAspectMode: () -> Unit,
     onToggleOrientation: () -> Unit,
@@ -165,6 +168,7 @@ fun PlayerScreen(
     val latestVolumeDrag by rememberUpdatedState(onVolumeDrag)
 
     val canSeek = state.isSeekable && state.durationMs > 0L
+    BackHandler(enabled = !state.isInPipMode, onBack = onBack)
 
     LaunchedEffect(doubleTapFeedback) {
         if (doubleTapFeedback != null) {
@@ -284,8 +288,12 @@ fun PlayerScreen(
                                         volumeHudValue = latestVolumeDrag(delta)
                                     }
                                     GestureMode.SEEK -> {
-                                        val deltaMs = ((x / w) * 90_000f).toLong()
-                                        seekDeltaMs += deltaMs
+                                        val duration = latestState.durationMs.coerceAtLeast(1L)
+                                        val sweep = (duration * 0.25).toLong().coerceIn(30_000L, 900_000L)
+                                            .coerceAtMost(duration)
+                                        val deltaMs = ((x / w) * sweep).toLong()
+                                        seekDeltaMs = (seekDeltaMs + deltaMs)
+                                            .coerceIn(-seekStartPositionMs, (duration - seekStartPositionMs).coerceAtLeast(0L))
                                     }
                                     GestureMode.NONE -> Unit
                                 }
@@ -297,11 +305,16 @@ fun PlayerScreen(
 
         // 3. Buffering Spinner
         if (state.isBuffering && state.errorMessage == null && !state.isInPipMode) {
-            CircularProgressIndicator(
-                color = AccentText,
-                strokeWidth = 3.dp,
-                modifier = Modifier.align(Alignment.Center)
-            )
+            Row(
+                modifier = Modifier.align(Alignment.Center).offset(y = (-62).dp)
+                    .clip(RoundedCornerShape(6.dp)).background(XHudScrim).padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                CircularProgressIndicator(color = AccentText, strokeWidth = 2.dp, modifier = Modifier.size(15.dp))
+                Text(state.bufferingPercent?.let { "Buffering $it%" } ?: "Opening video…",
+                    color = Color.White, fontSize = 12.sp)
+            }
         }
 
         // 4. Error Recovery Card (never gets stuck on a black screen!)
@@ -501,7 +514,7 @@ fun PlayerScreen(
                 }
 
                 // Centered Frosted Cinema Transport Cluster
-                if (!state.isBuffering) {
+                if (state.upNextInSeconds == null) {
                     Row(
                         modifier = Modifier.align(Alignment.Center),
                         verticalAlignment = Alignment.CenterVertically,
@@ -520,8 +533,8 @@ fun PlayerScreen(
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = if (state.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                contentDescription = "Play/Pause",
+                                imageVector = if (state.isPlaying || (state.isBuffering && state.isPlayRequested)) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                contentDescription = if (state.isPlaying || (state.isBuffering && state.isPlayRequested)) "Pause" else "Play",
                                 tint = Color.White,
                                 modifier = Modifier.size(38.dp)
                             )
@@ -598,7 +611,7 @@ fun PlayerScreen(
                         }
 
                         Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                            if (state.hasPrevious) {
+                            if (state.hasPrevious || (canSeek && state.positionMs > 5_000L)) {
                                 GlassCircleButton(onClick = onPrevious, size = 38.dp) {
                                     Icon(Icons.Default.SkipPrevious, contentDescription = "Previous", tint = Color.White, modifier = Modifier.size(20.dp))
                                 }
@@ -619,6 +632,31 @@ fun PlayerScreen(
                             }
                         }
                     }
+                }
+            }
+        }
+
+        if (!state.isInPipMode && !state.isLocked && state.activeSheet == ActiveSheet.NONE) {
+            state.upNextInSeconds?.let { seconds ->
+                Column(
+                    modifier = Modifier.align(Alignment.Center).padding(16.dp).clip(RoundedCornerShape(10.dp))
+                        .background(XHudScrim).padding(14.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text("Up next in ${seconds}s", fontWeight = FontWeight.SemiBold, color = Color.White)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = onCancelUpNext) { Text("Cancel") }
+                        Button(onClick = onNext) { Text("Play next") }
+                    }
+                }
+            }
+            if (state.controlsVisible || (state.sleepTimerRemainingSec ?: Int.MAX_VALUE) <= 15) {
+                val sleep = state.sleepTimerRemainingSec?.let { "Sleep: ${it / 60}m ${it % 60}s" }
+                    ?: if (state.sleepAtEpisodeEnd) "Sleep: end of video" else null
+                sleep?.let {
+                    Text(it, color = Color.White, fontSize = 12.sp,
+                        modifier = Modifier.align(Alignment.TopCenter).padding(top = 62.dp)
+                            .clip(RoundedCornerShape(5.dp)).background(XHudScrim).padding(6.dp))
                 }
             }
         }
@@ -677,6 +715,7 @@ fun PlayerScreen(
                             onSetSleepTimerMinutes = onSetSleepTimerMinutes,
                             onToggleHwDecoding = onToggleHwDecoding,
                             onResetBrightness = onResetBrightness,
+                            onSeekChapter = { onSeekTo(it, state.mediaToken); onOpenSheet(ActiveSheet.NONE) },
                             onClose = { onOpenSheet(ActiveSheet.NONE) }
                         )
                         ActiveSheet.NONE -> Unit

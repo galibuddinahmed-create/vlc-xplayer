@@ -53,9 +53,28 @@ android {
     }
 }
 
+ksp {
+    arg("room.schemaLocation", "$projectDir/schemas")
+}
+
 kotlin {
     compilerOptions {
         jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+    }
+}
+
+// Pin the instrumented Android jar used by native SQLite migration tests through
+// Gradle. Robolectric must not fetch a second, unmanaged SDK during test execution.
+val migrationTestSdk by configurations.creating {
+    isCanBeConsumed = false
+    isTransitive = false
+}
+
+tasks.withType<Test>().configureEach {
+    inputs.files(migrationTestSdk)
+    doFirst {
+        systemProperty("robolectric.offline", "true")
+        systemProperty("robolectric.dependency.dir", migrationTestSdk.singleFile.parent)
     }
 }
 
@@ -97,4 +116,6 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
 
     testImplementation(libs.junit)
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    migrationTestSdk("org.robolectric:android-all-instrumented:14-robolectric-10818077-i7")
 }

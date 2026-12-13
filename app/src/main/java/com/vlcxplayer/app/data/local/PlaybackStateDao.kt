@@ -12,24 +12,36 @@ interface PlaybackStateDao {
     @Query("SELECT * FROM playback_states")
     fun observeAllStates(): Flow<List<PlaybackStateEntity>>
 
+    @Query("SELECT DISTINCT externalSubtitlePath FROM playback_states WHERE externalSubtitlePath IS NOT NULL")
+    suspend fun savedSubtitlePaths(): List<String>
+
     @Query("SELECT * FROM playback_states WHERE uriString = :uriString LIMIT 1")
     suspend fun getState(uriString: String): PlaybackStateEntity?
 
-    @Query("SELECT * FROM playback_states WHERE completed = 1 OR hasPlayed = 1 OR positionMs > 0 ORDER BY lastPlayedAt DESC, uriString ASC LIMIT 15")
+    @Query("SELECT * FROM playback_states WHERE (completed = 1 OR hasPlayed = 1 OR positionMs > 0) AND uriString NOT IN (SELECT uriString FROM hidden_playback_history) ORDER BY lastPlayedAt DESC, uriString ASC LIMIT 15")
     fun observeRecentlyWatched(): Flow<List<PlaybackStateEntity>>
 
-    @Query("SELECT * FROM playback_states WHERE completed = 0 AND positionMs > 0 AND positionMs < durationMs ORDER BY lastPlayedAt DESC, uriString ASC LIMIT 15")
+    @Query("SELECT * FROM playback_states WHERE completed = 0 AND positionMs > 30000 AND positionMs < durationMs AND uriString NOT IN (SELECT uriString FROM hidden_playback_history) ORDER BY lastPlayedAt DESC, uriString ASC LIMIT 3")
     fun observeResumable(): Flow<List<PlaybackStateEntity>>
 
     @Query("DELETE FROM playback_states WHERE uriString = :uriString")
     suspend fun deleteState(uriString: String)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun hideWatchHistory(item: HiddenPlaybackHistoryEntity)
+
+    @Query("DELETE FROM hidden_playback_history WHERE uriString IN (:uriStrings)")
+    suspend fun unhideWatchHistory(uriStrings: List<String>)
 
     @Query("DELETE FROM playback_states WHERE uriString IN (:uriStrings)")
     suspend fun deleteStateChunk(uriStrings: List<String>)
 
     @Transaction
     suspend fun deleteStates(uriStrings: List<String>) {
-        uriStrings.chunked(500).forEach { deleteStateChunk(it) }
+        uriStrings.chunked(500).forEach {
+            deleteStateChunk(it)
+            unhideWatchHistory(it)
+        }
     }
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -50,6 +62,12 @@ interface PlaybackStateDao {
         if (stream != null) upsertStream(stream)
     }
 
+    @Query("SELECT * FROM playback_states WHERE uriString LIKE 'content://media/%' AND uriString NOT IN (SELECT uriString FROM hidden_playback_history) ORDER BY lastPlayedAt DESC, uriString ASC LIMIT :limit")
+    suspend fun recentForPortableBackup(limit: Int): List<PlaybackStateEntity>
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertRestoredPlayback(states: List<PlaybackStateEntity>): List<Long>
+
     @Query("DELETE FROM stream_history WHERE url = :url")
     suspend fun deleteStream(url: String)
 
@@ -57,5 +75,6 @@ interface PlaybackStateDao {
     suspend fun forgetStream(url: String) {
         deleteStream(url)
         deleteState(url)
+        unhideWatchHistory(listOf(url))
     }
 }

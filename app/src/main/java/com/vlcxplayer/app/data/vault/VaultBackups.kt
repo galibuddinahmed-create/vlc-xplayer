@@ -24,6 +24,12 @@ import java.security.DigestInputStream
 import java.security.MessageDigest
 import kotlin.coroutines.coroutineContext
 
+internal data class VaultBackupHealth(
+    val lastVerifiedAtMs: Long = 0,
+    val folderName: String? = null,
+    val available: Boolean? = null
+)
+
 /** Append-only document tree. Deletion in Velo never propagates to this folder. */
 internal class VaultBackups(
     context: Context,
@@ -56,16 +62,44 @@ internal class VaultBackups(
     val alreadyInTrashIds = inTrash.asStateFlow()
     val enabled = MutableStateFlow(current != null)
     val checkedIds = MutableStateFlow(current?.verifiedIds.orEmpty())
+    private val folderHealth = MutableStateFlow(VaultBackupHealth(current?.lastVerifiedAtMs ?: 0L))
+    val health = folderHealth.asStateFlow()
+
+    suspend fun refreshHealth() = withContext(Dispatchers.IO) {
+        mutex.withLock { inspectHealth(current) }
+    }
+
+    private fun inspectHealth(config: VaultBackupConfig?) {
+        if (config == null) {
+            folderHealth.value = VaultBackupHealth()
+            return
+        }
+        val tree = Uri.parse(config.tree)
+        val name = runCatching {
+            if ((permissions(tree) and grantFlags) != grantFlags) return@runCatching null
+            val entry = Docs.buildDocumentUriUsingTree(tree, Docs.getTreeDocumentId(tree))
+            resolver.query(entry, arrayOf(Docs.Document.COLUMN_DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0)?.ifBlank { "Selected folder" } ?: "Selected folder"
+                else null
+            }
+        }.getOrNull()
+        folderHealth.value = VaultBackupHealth(config.lastVerifiedAtMs, name ?: folderHealth.value.folderName, name != null)
+    }
+
 
     fun configuredFolderMatches(folder: Uri): Boolean =
         current?.tree?.let { sameTree(Uri.parse(it), folder) } == true
 
     private fun commit(config: VaultBackupConfig?, verifiedIds: Set<String> = config?.verifiedIds.orEmpty()) {
         val next = config?.copy(verifiedIds = verifiedIds.toSet())
+        val changedFolder = current?.tree != next?.tree
         store.commit(next)
         current = next
         enabled.value = next != null
         checkedIds.value = verifiedIds
+        folderHealth.value = if (next == null) VaultBackupHealth()
+            else if (changedFolder) VaultBackupHealth(next.lastVerifiedAtMs)
+            else folderHealth.value.copy(lastVerifiedAtMs = next.lastVerifiedAtMs)
     }
 
     private fun sameTree(a: Uri, b: Uri): Boolean = a == b || (a.authority == b.authority &&
@@ -166,7 +200,8 @@ internal class VaultBackups(
                     ?: writeVerified(tree, item, local, secret, expected, checkActive)
                 checkActive()
                 if (active.copies[id] != match.toString() || id !in active.verifiedIds) {
-                    commit(active.copy(copies = active.copies + (id to match.toString())), checkedIds.value + id)
+                    commit(active.copy(copies = active.copies + (id to match.toString()),
+                        lastVerifiedAtMs = System.currentTimeMillis()), checkedIds.value + id)
                 }
             } finally { secret.fill(0) }
             true
@@ -232,7 +267,8 @@ internal class VaultBackups(
             check((permissions(folder) and grantFlags) == grantFlags)
             coroutineContext.ensureActive()
             // Only this durable atomic commit replaces the old configuration and copy index.
-            commit(VaultBackupConfig(folder.toString(), wrapped, grantFlags and before.inv(), copies))
+            commit(VaultBackupConfig(folder.toString(), wrapped, grantFlags and before.inv(), copies,
+                lastVerifiedAtMs = if (copies.isEmpty()) 0L else System.currentTimeMillis()))
             activated = true
         } finally {
             if (!activated) release(folder, grantFlags and before.inv())
@@ -278,8 +314,10 @@ internal class VaultBackups(
             }
         }
         val copyIndex = updated.toMap()
-        if (copyIndex != active.copies || verified != active.verifiedIds) commit(active.copy(copies = copyIndex), verified)
-        else checkedIds.value = verified
+        val checkedAt = if (verified.isNotEmpty()) System.currentTimeMillis() else active.lastVerifiedAtMs
+        if (copyIndex != active.copies || verified != active.verifiedIds || checkedAt != active.lastVerifiedAtMs) {
+            commit(active.copy(copies = copyIndex, lastVerifiedAtMs = checkedAt), verified)
+        } else checkedIds.value = verified
         message.value = when {
             items.isEmpty() -> "Automatic backup enabled. Import your first file to verify storage."
             verified.size == items.size -> "Verified all ${verified.size} backups. Keep an off-device copy and your code."
@@ -339,6 +377,7 @@ internal class VaultBackups(
                 } finally {
                     progress.value = null
                 }
+                inspectHealth(current)
             }
         }
 

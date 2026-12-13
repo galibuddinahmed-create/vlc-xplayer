@@ -11,6 +11,8 @@ data class TrackOption(
     val name: String
 )
 
+data class ChapterOption(val title: String, val startMs: Long)
+
 enum class AspectMode(val label: String) {
     BEST_FIT("Best Fit"),
     FIT_SCREEN("Fit Screen"),
@@ -57,9 +59,11 @@ data class PlayerUiState(
     val oledDarkMode: Boolean = true,
     val paletteId: String = "IRIS",
     val isPlaying: Boolean = false,
+    val isPlayRequested: Boolean = true,
     val isSeekable: Boolean = false,
     val mediaToken: Long = 0L,
     val isBuffering: Boolean = true,
+    val bufferingPercent: Int? = null,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val playbackSpeed: Float = 1.0f,
@@ -67,6 +71,7 @@ data class PlayerUiState(
     val isLocked: Boolean = false,
     val controlsVisible: Boolean = true,
     val audioTracks: List<TrackOption> = emptyList(),
+    val chapters: List<ChapterOption> = emptyList(),
     val currentAudioTrackId: Int = -1,
     val subtitleTracks: List<TrackOption> = emptyList(),
     val currentSubtitleTrackId: Int = -1,
@@ -78,6 +83,8 @@ data class PlayerUiState(
     val videoHeight: Int = 0,
     val hwDecodingEnabled: Boolean = true,
     val sleepTimerRemainingSec: Int? = null,
+    val sleepAtEpisodeEnd: Boolean = false,
+    val upNextInSeconds: Int? = null,
     val hasPrevious: Boolean = false,
     val hasNext: Boolean = false,
     val isInPipMode: Boolean = false,

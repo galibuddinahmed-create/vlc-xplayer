@@ -30,4 +30,14 @@ class VolumeGestureTest {
         gesture.begin(8, 10)
         assertEquals(100, gesture.adjust(0f, 10).vlcPercent)
     }
+
+    @Test fun nextVideoDropsBoostWithoutChangingSystemVolume() {
+        val gesture = VolumeGesture()
+        gesture.begin(10, 10)
+        assertEquals(200, gesture.adjust(1f, 10).vlcPercent)
+        gesture.reset(8, 10)
+        val target = gesture.adjust(0f, 10)
+        assertEquals(100, target.vlcPercent)
+        assertEquals(8, target.systemStep)
+    }
 }

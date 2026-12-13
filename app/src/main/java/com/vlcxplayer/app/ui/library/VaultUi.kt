@@ -1,6 +1,9 @@
 package com.vlcxplayer.app.ui.library
 
 import android.graphics.Bitmap
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -54,6 +57,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -80,6 +84,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
 import com.vlcxplayer.app.data.local.VaultVideoEntity
 import com.vlcxplayer.app.data.media.Formatters
 import com.vlcxplayer.app.ui.theme.LocalXColors
@@ -123,6 +128,7 @@ fun VaultPinPadScreen(
     var firstPin by remember { mutableStateOf<String?>(null) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
+    var recoveryHelp by remember { mutableStateOf(false) }
 
     val heading = titleOverride ?: when {
         isSetupMode && firstPin == null -> "Create Vault PIN"
@@ -201,7 +207,10 @@ fun VaultPinPadScreen(
         Text(heading, color = XTextPrimary, fontSize = 21.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(6.dp))
         Text(subtext, color = XTextSecondary, fontSize = 12.sp, textAlign = TextAlign.Center)
-        Spacer(Modifier.height(22.dp))
+        TextButton(enabled = !busy, onClick = { recoveryHelp = true }) {
+            Text(if (isSetupMode) "Restoring on a new phone?" else "Forgot PIN or restoring from a backup?", color = AccentText)
+        }
+        Spacer(Modifier.height(8.dp))
 
         Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
             repeat(PIN_LENGTH) { i ->
@@ -268,6 +277,28 @@ fun VaultPinPadScreen(
         }
         Spacer(Modifier.height(72.dp))
     }
+    if (recoveryHelp) RecoveryHelpDialog(isSetupMode) { recoveryHelp = false }
+
+}
+
+@Composable
+private fun RecoveryHelpDialog(setup: Boolean, onClose: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onClose,
+        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+        title = { Text(if (setup) "Restore to a new Vault" else "What a recovery code can do") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("The recovery code opens encrypted backup files. It cannot reset your PIN or unlock the existing Vault.")
+                Text(if (setup)
+                    "Create a new Vault PIN here. Then open Backup & recovery → Recover from folder and select the folder containing your .velo files. Enter that folder’s recovery code."
+                else
+                    "If you have the backup folder and its saved code, set up Velo on another device with a new PIN. Then choose Backup & recovery → Recover from folder. Keep this installation and its local data intact.")
+                Text("Do not uninstall Velo or clear its storage to try to recover a forgotten PIN.")
+            }
+        },
+        confirmButton = { TextButton(onClick = onClose) { Text("Got it") } }
+    )
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -285,7 +316,7 @@ fun VaultUnlockedGallery(
     onLoadFullPhoto: suspend (VaultVideoEntity) -> Bitmap?,
     onLockNow: () -> Unit,
     onImportPhotosOrVideos: () -> Unit,
-    onChangePin: (currentPin: String, newPin: String, onResult: (Boolean) -> Unit) -> Unit
+    onChangePin: (currentPin: String, newPin: String, confirmedPin: String, onResult: (Boolean) -> Unit) -> Unit
 ) {
     val colors = LocalXColors.current
     val cardBorder = remember(colors.border) { BorderStroke(0.75.dp, colors.border) }
@@ -593,8 +624,8 @@ fun VaultUnlockedGallery(
     if (showChangePinDialog) {
         ChangePinDialog(
             onDismiss = { showChangePinDialog = false },
-            onSubmit = { oldPin, newPin, cb ->
-                onChangePin(oldPin, newPin) { ok ->
+            onSubmit = { oldPin, newPin, confirmedPin, cb ->
+                onChangePin(oldPin, newPin, confirmedPin) { ok ->
                     cb(ok)
                     if (ok) showChangePinDialog = false
                 }
@@ -891,12 +922,13 @@ fun VaultPinSetupDialog(
     val colors = LocalXColors.current
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
         containerColor = colors.surface,
         title = { Text("Set Up Private Vault PIN", color = XTextPrimary, fontWeight = FontWeight.Bold) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    "Before encrypting photos or videos into Velo Vault, set a 4-digit PIN passcode.",
+                    "Set a 4-digit PIN before copying files into Vault. A backup recovery code cannot reset this PIN.",
                     color = XTextSecondary,
                     fontSize = 13.sp
                 )
@@ -923,9 +955,12 @@ private fun InlinePinSetupWidget(onSetupPin: (String, (Boolean) -> Unit) -> Unit
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         androidx.compose.material3.OutlinedTextField(
             value = pin1,
-            onValueChange = { pin1 = it.filter { c -> c.isDigit() }.take(4); err = null },
+            onValueChange = { pin1 = it.filter { c -> c in '0'..'9' }.take(PIN_LENGTH); err = null },
             label = { Text("4-digit PIN") },
             singleLine = true,
+            enabled = !busy,
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
             colors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
                 focusedBorderColor = AccentFill,
                 unfocusedBorderColor = colors.border,
@@ -936,9 +971,12 @@ private fun InlinePinSetupWidget(onSetupPin: (String, (Boolean) -> Unit) -> Unit
         )
         androidx.compose.material3.OutlinedTextField(
             value = pin2,
-            onValueChange = { pin2 = it.filter { c -> c.isDigit() }.take(4); err = null },
+            onValueChange = { pin2 = it.filter { c -> c in '0'..'9' }.take(PIN_LENGTH); err = null },
             label = { Text("Confirm 4-digit PIN") },
             singleLine = true,
+            enabled = !busy,
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
             colors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
                 focusedBorderColor = AccentFill,
                 unfocusedBorderColor = colors.border,
@@ -966,7 +1004,7 @@ private fun InlinePinSetupWidget(onSetupPin: (String, (Boolean) -> Unit) -> Unit
             colors = ButtonDefaults.buttonColors(containerColor = AccentFill),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Text(if (busy) "Securing Vault..." else "Set PIN & Encrypt", color = Color.White, fontWeight = FontWeight.SemiBold)
+            Text(if (busy) "Securing Vault..." else "Set PIN & Copy", color = Color.White, fontWeight = FontWeight.SemiBold)
         }
     }
 }
@@ -974,52 +1012,67 @@ private fun InlinePinSetupWidget(onSetupPin: (String, (Boolean) -> Unit) -> Unit
 @Composable
 private fun ChangePinDialog(
     onDismiss: () -> Unit,
-    onSubmit: (currentPin: String, newPin: String, onResult: (Boolean) -> Unit) -> Unit
+    onSubmit: (currentPin: String, newPin: String, confirmedPin: String, onResult: (Boolean) -> Unit) -> Unit
 ) {
     val colors = LocalXColors.current
     var currentPin by remember { mutableStateOf("") }
     var newPin by remember { mutableStateOf("") }
+    var confirmedPin by remember { mutableStateOf("") }
     var err by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!busy) onDismiss() },
+        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
         containerColor = colors.surface,
         title = { Text("Change Vault PIN", color = XTextPrimary, fontWeight = FontWeight.Bold) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                androidx.compose.material3.OutlinedTextField(
-                    value = currentPin,
-                    onValueChange = { currentPin = it.filter { c -> c.isDigit() }.take(4); err = null },
-                    label = { Text("Current 4-digit PIN") },
-                    singleLine = true
-                )
-                androidx.compose.material3.OutlinedTextField(
-                    value = newPin,
-                    onValueChange = { newPin = it.filter { c -> c.isDigit() }.take(4); err = null },
-                    label = { Text("New 4-digit PIN") },
-                    singleLine = true
-                )
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                @Composable
+                fun pinField(label: String, value: String, save: (String) -> Unit) {
+                    OutlinedTextField(
+                        value = value,
+                        onValueChange = { save(it.filter { c -> c in '0'..'9' }.take(PIN_LENGTH)); err = null },
+                        label = { Text(label) },
+                        singleLine = true,
+                        enabled = !busy,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword)
+                    )
+                }
+                pinField("Current 4-digit PIN", currentPin) { currentPin = it }
+                pinField("New 4-digit PIN", newPin) { newPin = it }
+                pinField("Confirm new PIN", confirmedPin) { confirmedPin = it }
+                if (confirmedPin.length == PIN_LENGTH && newPin != confirmedPin) {
+                    Text("New PINs do not match.", color = XRedDanger, fontSize = 12.sp)
+                }
                 err?.let { Text(it, color = XRedDanger, fontSize = 12.sp) }
             }
         },
         confirmButton = {
             Button(
+                enabled = !busy && currentPin.length == PIN_LENGTH && newPin.length == PIN_LENGTH && newPin == confirmedPin,
                 onClick = {
-                    if (currentPin.length < 4 || newPin.length < 4) {
-                        err = "Enter 4 digits for both fields"
-                    } else {
-                        onSubmit(currentPin, newPin) { ok ->
-                            if (!ok) err = "Current PIN is incorrect"
+                    busy = true
+                    onSubmit(currentPin, newPin, confirmedPin) { ok ->
+                        busy = false
+                        if (!ok) {
+                            currentPin = ""
+                            err = "Could not update the PIN. Check your current PIN and try again."
+                        } else {
+                            currentPin = ""
+                            newPin = ""
+                            confirmedPin = ""
                         }
                     }
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = AccentFill)
             ) {
-                Text("Update", color = Color.White)
+                Text(if (busy) "Updating…" else "Update", color = Color.White)
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel", color = XTextSecondary) }
+            TextButton(enabled = !busy, onClick = onDismiss) { Text("Cancel", color = XTextSecondary) }
         }
     )
 }

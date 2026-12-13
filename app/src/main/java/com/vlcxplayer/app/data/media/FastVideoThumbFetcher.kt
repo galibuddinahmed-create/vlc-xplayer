@@ -6,6 +6,8 @@ import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
+import android.util.LruCache
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
@@ -17,6 +19,7 @@ import coil.fetch.DrawableResult
 import coil.fetch.FetchResult
 import coil.fetch.Fetcher
 import coil.request.Options
+import coil.size.Dimension
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -24,6 +27,8 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.coroutines.coroutineContext
+
+internal const val VELO_THUMBNAIL_REVISION = "velo.thumbnailRevision"
 
 /**
  * Crash-safe, scroll-safe video thumbnail fetcher:
@@ -34,7 +39,10 @@ import kotlin.coroutines.coroutineContext
  */
 class FastVideoThumbFetcher(
     private val context: Context,
-    private val uri: Uri
+    private val uri: Uri,
+    private val requestedRevision: String?,
+    private val thumbWidth: Int,
+    private val thumbHeight: Int
 ) : Fetcher {
 
     companion object {
@@ -42,14 +50,19 @@ class FastVideoThumbFetcher(
         private val thumbDispatcher = Dispatchers.IO.limitedParallelism(2)
         private const val THUMB_W = 320
         private const val THUMB_H = 192
+        private val lastFailure = LruCache<String, Long>(128)
     }
 
     override suspend fun fetch(): FetchResult? = withContext(thumbDispatcher) {
         try {
             val address = uri.toString()
-            val revision = lookupRevision()
+            val revision = requestedRevision ?: lookupRevision()
+            val variant = revision?.let { "${it}:${thumbWidth}x$thumbHeight" }
+            val failureKey = variant?.let { "$address\n$it" } ?: "$address\nunknown"
+            val failedAt = lastFailure.get(failureKey)
+            if (failedAt != null && SystemClock.elapsedRealtime() - failedAt < 10_000L) return@withContext null
             val cache = ThumbnailDiskCache(File(context.cacheDir, "video_thumbs"))
-            val cacheFile = revision?.let { bestEffort { cache.read(address, it) } }
+            val cacheFile = variant?.let { bestEffort { cache.read(address, it) } }
             if (cacheFile != null) {
                 val decodeOpts = BitmapFactory.Options().apply {
                     inPreferredConfig = Bitmap.Config.RGB_565
@@ -68,7 +81,7 @@ class FastVideoThumbFetcher(
             var bitmap: Bitmap? = null
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && uri.scheme.equals("content", ignoreCase = true)) {
                 bitmap = bestEffort {
-                    context.contentResolver.loadThumbnail(uri, Size(THUMB_W, THUMB_H), null)
+                    context.contentResolver.loadThumbnail(uri, Size(thumbWidth, thumbHeight), null)
                 }
             }
 
@@ -76,17 +89,21 @@ class FastVideoThumbFetcher(
                 bitmap = extractKeyframeFallback(context, uri)
             }
 
-            if (bitmap == null || bitmap.isRecycled) return@withContext null
+            if (bitmap == null || bitmap.isRecycled) {
+                lastFailure.put(failureKey, SystemClock.elapsedRealtime())
+                return@withContext null
+            }
+            lastFailure.remove(failureKey)
 
-            val scaled = bestEffort { scaleDownIfNeeded(bitmap, THUMB_W, THUMB_H) } ?: bitmap
+            val scaled = bestEffort { scaleDownIfNeeded(bitmap, thumbWidth, thumbHeight) } ?: bitmap
             if (scaled !== bitmap && !bitmap.isRecycled) {
                 bitmap.recycle()
             }
 
             coroutineContext.ensureActive()
-            if (revision != null) {
+            if (variant != null) {
                 bestEffort {
-                    cache.write(address, revision) { out -> scaled.compress(Bitmap.CompressFormat.JPEG, 78, out) }
+                    cache.write(address, variant) { out -> scaled.compress(Bitmap.CompressFormat.JPEG, 78, out) }
                 }
             }
 
@@ -143,8 +160,8 @@ class FastVideoThumbFetcher(
                     retriever.getScaledFrameAtTime(
                         0L,
                         MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                        THUMB_W,
-                        THUMB_H
+                        thumbWidth,
+                        thumbHeight
                     )
                 } else {
                     retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
@@ -167,7 +184,10 @@ class FastVideoThumbFetcher(
         override fun create(data: Uri, options: Options, imageLoader: ImageLoader): Fetcher? {
             val scheme = data.scheme?.lowercase() ?: return null
             if (scheme != "content" && scheme != "file") return null
-            return FastVideoThumbFetcher(context.applicationContext, data)
+            val width = (options.size.width as? Dimension.Pixels)?.px?.coerceIn(1, 640) ?: THUMB_W
+            val height = (options.size.height as? Dimension.Pixels)?.px?.coerceIn(1, 360) ?: THUMB_H
+            val revision = options.parameters.value<String>(VELO_THUMBNAIL_REVISION)
+            return FastVideoThumbFetcher(context.applicationContext, data, revision, width, height)
         }
     }
 }

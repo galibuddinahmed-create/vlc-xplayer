@@ -198,6 +198,7 @@ fun MoreOptionsSheet(
     onSetSleepTimerMinutes: (Int?) -> Unit,
     onToggleHwDecoding: (Boolean) -> Unit,
     onResetBrightness: () -> Unit,
+    onSeekChapter: (Long) -> Unit,
     onClose: () -> Unit
 ) {
     val colors = LocalXColors.current
@@ -236,14 +237,16 @@ fun MoreOptionsSheet(
 
             val sleepLabel = state.sleepTimerRemainingSec?.let {
                 "Sleep Timer (active: ${it / 60}m ${it % 60}s)"
-            } ?: "Sleep Timer"
+            } ?: if (state.sleepAtEpisodeEnd) "Sleep Timer (end of video)" else "Sleep Timer"
             Text(sleepLabel, color = XTextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 listOf(null to "Off", 15 to "15m", 30 to "30m", 45 to "45m", 60 to "60m").forEach { (mins, lbl) ->
-                    val active = (mins == null && state.sleepTimerRemainingSec == null)
+                    val active = (mins == null && state.sleepTimerRemainingSec == null && !state.sleepAtEpisodeEnd)
                     OptionChip(lbl, active, Modifier.weight(1f)) { onSetSleepTimerMinutes(mins) }
                 }
             }
+
+            OptionChip("End of video", state.sleepAtEpisodeEnd, Modifier.fillMaxWidth()) { onSetSleepTimerMinutes(0) }
 
             HorizontalDivider(color = colors.border)
 
@@ -268,6 +271,13 @@ fun MoreOptionsSheet(
                     onCheckedChange = onToggleHwDecoding,
                     colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = AccentFill)
                 )
+            }
+            if (state.isSeekable && state.chapters.isNotEmpty()) {
+                HorizontalDivider(color = colors.border)
+                Text("Chapters", color = XTextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                state.chapters.forEach { chapter ->
+                    OptionChip(chapter.title, false, Modifier.fillMaxWidth()) { onSeekChapter(chapter.startMs) }
+                }
             }
             OptionChip("Use system brightness", false, Modifier.fillMaxWidth(), onResetBrightness)
             Spacer(Modifier.height(6.dp))

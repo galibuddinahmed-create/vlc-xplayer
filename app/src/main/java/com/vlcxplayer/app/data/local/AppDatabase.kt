@@ -8,15 +8,16 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
-    entities = [PlaybackStateEntity::class, StreamHistoryEntity::class, VaultVideoEntity::class],
-    version = 4,
-    exportSchema = false
+    entities = [PlaybackStateEntity::class, StreamHistoryEntity::class, VaultVideoEntity::class, HiddenPlaybackHistoryEntity::class],
+    version = 5,
+    exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun playbackStateDao(): PlaybackStateDao
     abstract fun vaultDao(): VaultDao
 
     companion object {
+        internal const val DATABASE_NAME = "vlcxplayer.db"
         @Volatile
         private var INSTANCE: AppDatabase? = null
 
@@ -63,16 +64,23 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
-        fun getInstance(context: Context): AppDatabase {
-            return INSTANCE ?: synchronized(this) {
-                INSTANCE ?: Room.databaseBuilder(
-                    context.applicationContext,
-                    AppDatabase::class.java,
-                    "vlcxplayer.db"
+        private val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `hidden_playback_history` (`uriString` TEXT NOT NULL, PRIMARY KEY(`uriString`))"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
-                    .build()
-                    .also { INSTANCE = it }
+            }
+        }
+
+        internal fun build(context: Context, name: String, report: (StorageFailure) -> Unit): AppDatabase =
+            Room.databaseBuilder(context.applicationContext, AppDatabase::class.java, name)
+                .openHelperFactory(PreserveDatabaseOnCorruption(report))
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                .build()
+
+        internal fun getInstance(context: Context, report: (StorageFailure) -> Unit): AppDatabase {
+            return INSTANCE ?: synchronized(this) {
+                INSTANCE ?: build(context, DATABASE_NAME, report).also { INSTANCE = it }
             }
         }
     }
