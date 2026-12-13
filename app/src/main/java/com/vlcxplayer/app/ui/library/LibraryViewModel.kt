@@ -50,8 +50,6 @@ sealed interface LibraryOneShotEvent {
 }
 
 @Immutable
-
-@Immutable
 data class LibraryUiState(
     val isInitialLoading: Boolean = true,
     val isRefreshing: Boolean = false,
