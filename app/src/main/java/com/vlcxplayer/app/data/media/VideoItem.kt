@@ -17,17 +17,22 @@ data class VideoItem(
     val height: Int,
     val dateAddedSec: Long,
     val mimeType: String,
-    val relativePath: String
+    val relativePath: String,
+    val thumbnailRevision: String? = null
 ) {
     val resolutionBadge: String?
-        get() = when {
-            height >= 2100 || width >= 3800 -> "4K"
-            height >= 1400 || width >= 2500 -> "2K"
-            height >= 1000 || width >= 1900 -> "1080P"
-            height >= 700 || width >= 1200 -> "720P"
-            height >= 460 -> "480P"
-            else -> null
-        }
+        get() = resolutionBadgeFor(width, height)
+}
+
+// The short edge represents display height in either orientation. This avoids
+// promoting a 1080p ultrawide or a rotated clip solely because its long edge changed.
+internal fun resolutionBadgeFor(width: Int, height: Int): String? = when (minOf(width, height)) {
+    in 2100..Int.MAX_VALUE -> "4K"
+    in 1400..2099 -> "2K"
+    in 1000..1399 -> "1080P"
+    in 700..999 -> "720P"
+    in 460..699 -> "480P"
+    else -> null
 }
 
 @Immutable
@@ -51,7 +56,9 @@ data class VideoFolder(
     val totalSizeText: String,
     val unwatchedCount: Int,
     val coverUri: Uri?
-)
+) {
+    val coverRevision: String? get() = videos.firstOrNull()?.video?.thumbnailRevision
+}
 
 object Formatters {
     fun formatDuration(ms: Long): String {

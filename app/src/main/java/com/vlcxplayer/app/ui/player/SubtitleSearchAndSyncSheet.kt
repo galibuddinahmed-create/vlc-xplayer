@@ -1,5 +1,9 @@
 package com.vlcxplayer.app.ui.player
 
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -46,16 +50,21 @@ import androidx.compose.material3.TabRow
 import androidx.compose.material3.TabRowDefaults
 import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -64,6 +73,7 @@ import com.vlcxplayer.app.data.subtitle.LocalSubtitleCandidate
 import com.vlcxplayer.app.data.subtitle.OnlineSubtitleCandidate
 import com.vlcxplayer.app.data.subtitle.SrtParser
 import com.vlcxplayer.app.data.subtitle.SubtitleCue
+import com.vlcxplayer.app.data.subtitle.SubtitleAssetStore
 import com.vlcxplayer.app.data.subtitle.TitleMatch
 import com.vlcxplayer.app.player.PlayerUiState
 import com.vlcxplayer.app.ui.library.SUPPORTED_SUBTITLE_LANGUAGES
@@ -78,9 +88,15 @@ import com.vlcxplayer.app.ui.theme.XTextMuted
 import com.vlcxplayer.app.ui.theme.XTextPrimary
 import com.vlcxplayer.app.ui.theme.XTextSecondary
 
+import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
 @Composable
 fun SubtitleSearchAndSyncSheet(
     state: PlayerUiState,
+    currentPlaybackPosition: () -> Long,
     onClose: () -> Unit,
     onSelectSubtitleTrack: (Int) -> Unit,
     onSelectLocalSubtitle: (LocalSubtitleCandidate) -> Unit,
@@ -94,12 +110,15 @@ fun SubtitleSearchAndSyncSheet(
     onRunAutoCalibration: () -> Unit,
     onAdjustDelayBy: (Long) -> Unit,
     onResetDelay: () -> Unit,
-    onHearAndSyncCue: (SubtitleCue) -> Unit,
+    onHearAndSyncCue: (SubtitleCue, Long) -> Unit,
     onBakeDelayIntoSrt: () -> Unit
 ) {
     val colors = LocalXColors.current
-    val initialTab = if (state.subtitleTool.activeExternalSrtPath != null || state.subtitleTool.localMatches.isNotEmpty()) 0 else 1
-    var activeTab by remember { mutableIntStateOf(initialTab) }
+    val tabs = listOf(0, 1, 2)
+    val initialTab = if (state.subtitleTool.activeExternalSrtPath != null ||
+        state.subtitleTool.localMatches.isNotEmpty()
+    ) 0 else 1
+    var activeTab by remember(state.uriString) { mutableIntStateOf(initialTab) }
 
     Surface(
         modifier = Modifier
@@ -123,67 +142,109 @@ fun SubtitleSearchAndSyncSheet(
                 }
             }
 
+            if (state.subtitleTool.activeExternalSrtPath != null) {
+                SubtitleExportButton(
+                    path = state.subtitleTool.activeExternalSrtPath,
+                    sourceName = state.subtitleTool.activeExternalSrtName
+                )
+            }
+
             TabRow(
-                selectedTabIndex = activeTab,
+                selectedTabIndex = tabs.indexOf(activeTab),
                 containerColor = colors.surface,
                 contentColor = AccentText,
                 indicator = { tabPositions ->
                     TabRowDefaults.SecondaryIndicator(
-                        modifier = Modifier.tabIndicatorOffset(tabPositions[activeTab]),
+                        modifier = Modifier.tabIndicatorOffset(tabPositions[tabs.indexOf(activeTab)]),
                         color = AccentText
                     )
                 },
                 divider = { HorizontalDivider(thickness = 0.5.dp, color = colors.border) }
             ) {
-                Tab(
-                    selected = activeTab == 0,
-                    onClick = { activeTab = 0 },
-                    text = { Text("On Device", fontSize = 12.sp) },
-                    selectedContentColor = AccentText,
-                    unselectedContentColor = XTextSecondary
-                )
-                Tab(
-                    selected = activeTab == 1,
-                    onClick = { activeTab = 1 },
-                    text = { Text("Online Search", fontSize = 12.sp) },
-                    selectedContentColor = AccentText,
-                    unselectedContentColor = XTextSecondary
-                )
-                Tab(
-                    selected = activeTab == 2,
-                    onClick = { activeTab = 2 },
-                    text = { Text("Auto-Calibrate", fontSize = 12.sp) },
-                    selectedContentColor = AccentText,
-                    unselectedContentColor = XTextSecondary
-                )
+                tabs.forEach { tab ->
+                    Tab(
+                        selected = activeTab == tab,
+                        onClick = { activeTab = tab },
+                        text = { Text(listOf("On Device", "Online Search", "Auto-Calibrate")[tab], fontSize = 12.sp) },
+                        selectedContentColor = AccentText,
+                        unselectedContentColor = XTextSecondary
+                    )
+                }
             }
 
-            when (activeTab) {
-                0 -> TracksAndLocalTab(
-                    state = state,
-                    onSelectTrack = onSelectSubtitleTrack,
-                    onSelectLocalSubtitle = onSelectLocalSubtitle,
-                    onPickLocalFile = onPickLocalSubtitleFile
-                )
-                1 -> OnlineSearchTab(
-                    state = state,
-                    onQueryChange = onQueryChange,
-                    onSeasonChange = onSeasonChange,
-                    onEpisodeChange = onEpisodeChange,
-                    onLanguageChange = onLanguageChange,
-                    onSearch = onSearchOnline,
-                    onDownloadAndAttach = onDownloadAndAttach
-                )
-                2 -> AutoCalibrateTab(
-                    state = state,
-                    onRunAutoCalibration = onRunAutoCalibration,
-                    onAdjustDelayBy = onAdjustDelayBy,
-                    onResetDelay = onResetDelay,
-                    onHearAndSyncCue = onHearAndSyncCue,
-                    onBakeDelayIntoSrt = onBakeDelayIntoSrt
-                )
+            key(state.uriString, activeTab) {
+                when (activeTab) {
+                    0 -> TracksAndLocalTab(
+                        state = state,
+                        onSelectTrack = onSelectSubtitleTrack,
+                        onSelectLocalSubtitle = onSelectLocalSubtitle,
+                        onPickLocalFile = onPickLocalSubtitleFile
+                    )
+                    1 -> OnlineSearchTab(
+                        state = state,
+                        onQueryChange = onQueryChange,
+                        onSeasonChange = onSeasonChange,
+                        onEpisodeChange = onEpisodeChange,
+                        onLanguageChange = onLanguageChange,
+                        onSearch = onSearchOnline,
+                        onDownloadAndAttach = onDownloadAndAttach
+                    )
+                    2 -> AutoCalibrateTab(
+                        state = state,
+                        currentPlaybackPosition = currentPlaybackPosition,
+                        onRunAutoCalibration = onRunAutoCalibration,
+                        onAdjustDelayBy = onAdjustDelayBy,
+                        onResetDelay = onResetDelay,
+                        onHearAndSyncCue = onHearAndSyncCue,
+                        onBakeDelayIntoSrt = onBakeDelayIntoSrt
+                    )
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun SubtitleExportButton(path: String, sourceName: String?) {
+    val context = LocalContext.current.applicationContext
+    val scope = rememberCoroutineScope()
+    var pendingSource by rememberSaveable { mutableStateOf<String?>(null) }
+    var saving by remember { mutableStateOf(false) }
+    val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        val source = pendingSource
+        pendingSource = null
+        if (source != null && uri != null) {
+            saving = true
+            scope.launch {
+                val saved = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val file = SubtitleAssetStore(context.filesDir).exportSource(source) ?: return@runCatching false
+                        // Read before opening the destination; this action never changes the in-app copy.
+                        val bytes = file.inputStream().use { SrtParser.readSubtitle(it) }
+                        context.contentResolver.openOutputStream(uri, "w")?.use { it.write(bytes) } ?: return@runCatching false
+                        true
+                    }.getOrDefault(false)
+                }
+                saving = false
+                Toast.makeText(context, if (saved) "Subtitle copy saved" else "Couldn’t save the subtitle copy", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+    TextButton(
+        onClick = {
+            val ext = File(path).extension
+            val clean = sourceName.orEmpty().substringAfterLast('/').substringAfterLast('\\')
+                .substringBeforeLast('.').replace(Regex("""[^\p{L}\p{N}._ -]"""), "_").trim('.', ' ').take(100)
+            pendingSource = path
+            runCatching { export.launch("${clean.ifBlank { "Subtitle" }}.$ext") }.onFailure {
+                pendingSource = null
+                Toast.makeText(context, "Couldn’t open the file picker", Toast.LENGTH_SHORT).show()
+            }
+        },
+        enabled = pendingSource == null && !saving,
+        modifier = Modifier.padding(horizontal = 12.dp)
+    ) {
+        Text(if (saving) "Saving copy…" else "Save a subtitle copy…", color = AccentText, fontSize = 12.sp)
     }
 }
 
@@ -287,7 +348,7 @@ private fun TracksAndLocalTab(
         items(state.subtitleTracks.filter { it.id >= 0 }.distinctBy { it.id }) { track ->
             val selected = track.id == state.currentSubtitleTrackId
             val sourceName = state.subtitleTool.activeExternalSrtName.takeIf {
-                selected && state.subtitleTool.activeLocalUri != null
+                selected && state.subtitleTool.activeExternalSrtPath != null
             }
             TrackRow(
                 label = sourceName ?: track.name,
@@ -490,172 +551,181 @@ private fun OnlineSearchTab(
 @Composable
 private fun AutoCalibrateTab(
     state: PlayerUiState,
+    currentPlaybackPosition: () -> Long,
     onRunAutoCalibration: () -> Unit,
     onAdjustDelayBy: (Long) -> Unit,
     onResetDelay: () -> Unit,
-    onHearAndSyncCue: (SubtitleCue) -> Unit,
+    onHearAndSyncCue: (SubtitleCue, Long) -> Unit,
     onBakeDelayIntoSrt: () -> Unit
 ) {
     val colors = LocalXColors.current
     val subState = state.subtitleTool
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(14.dp),
+    val cues = subState.activeSrtCues
+    val path = subState.activeExternalSrtPath
+    val isSrt = path?.substringAfterLast('.')?.equals("srt", ignoreCase = true) == true
+    val canAnalyze = path != null && cues.isNotEmpty()
+    var capturedPosition by remember(state.uriString, path, cues) { mutableStateOf(currentPlaybackPosition()) }
+    var capturedDelay by remember(state.uriString, path, cues) { mutableStateOf(state.subtitleDelayMs) }
+    val nearbyCues = remember(cues, capturedPosition, capturedDelay) {
+        nearbyDialogue(cues, capturedPosition, capturedDelay)
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(6.dp))
-                .background(colors.surfaceElevated)
-                .border(0.75.dp, colors.border, RoundedCornerShape(6.dp))
-                .padding(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Audio-VAD & FPS Auto-Calibration",
-                    color = XTextPrimary,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 14.sp
-                )
-                Text(
-                    text = if (subState.activeExternalSrtPath != null) {
-                        "Analyzes video speech energy + FPS drift to align SRT timing automatically."
-                    } else {
-                        "Load or download an .SRT subtitle first to run auto-calibration."
-                    },
-                    color = XTextSecondary,
-                    fontSize = 11.sp
-                )
-            }
-            Spacer(Modifier.width(10.dp))
-            Button(
-                onClick = onRunAutoCalibration,
-                enabled = subState.activeExternalSrtPath != null && !subState.isCalibrating,
-                colors = ButtonDefaults.buttonColors(containerColor = AccentFill),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                shape = RoundedCornerShape(5.dp)
+        item {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(colors.surfaceElevated)
+                    .border(0.75.dp, colors.border, RoundedCornerShape(6.dp))
+                    .padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                if (subState.isCalibrating) {
-                    CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
-                } else {
-                    Icon(Icons.Default.AutoFixHigh, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(5.dp))
-                    Text("Auto Sync", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Audio-VAD & FPS Auto-Calibration",
+                        color = XTextPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp
+                    )
+                    Text(
+                        text = when {
+                            path == null -> "Load an external subtitle first."
+                            !canAnalyze -> "No dialogue could be read from this subtitle. You can still adjust the delay below."
+                            isSrt -> "Analyzes video speech and FPS drift to align the subtitle."
+                            else -> "Analyzes video speech to adjust playback delay without changing subtitle styling."
+                        },
+                        color = XTextSecondary,
+                        fontSize = 11.sp
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                Button(
+                    onClick = onRunAutoCalibration,
+                    enabled = canAnalyze && !subState.isCalibrating,
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentFill),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    shape = RoundedCornerShape(5.dp)
+                ) {
+                    if (subState.isCalibrating) {
+                        CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                    } else {
+                        Icon(Icons.Default.AutoFixHigh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("Auto Sync", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
                 }
             }
         }
 
         subState.lastCalibration?.let { cal ->
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(Color(0x2234D399))
-                    .padding(horizontal = 10.dp, vertical = 7.dp)
-            ) {
-                Text(cal.summary, color = XGreenSuccess, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-            }
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.Tune, contentDescription = null, tint = AccentText, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(6.dp))
-                val sign = if (state.subtitleDelayMs >= 0) "+" else ""
-                Text(
-                    text = "Delay: ${sign}${state.subtitleDelayMs} ms",
-                    color = XTextPrimary,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 13.sp
-                )
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (state.subtitleDelayMs != 0L) {
-                    SmallChipButton("Reset", onResetDelay)
-                    if (subState.activeExternalSrtPath != null) {
-                        SmallChipButton("Save to SRT", onBakeDelayIntoSrt, highlight = true)
-                    }
+            val applied = cal.confidencePercent > 0 || cal.calibratedFile != null
+            item {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(if (applied) Color(0x2234D399) else colors.border)
+                        .padding(horizontal = 10.dp, vertical = 7.dp)
+                ) {
+                    Text(cal.summary, color = if (applied) XGreenSuccess else XTextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
         }
 
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            DelayStepButton("-500ms", Modifier.weight(1f)) { onAdjustDelayBy(-500L) }
-            DelayStepButton("-100ms", Modifier.weight(1f)) { onAdjustDelayBy(-100L) }
-            DelayStepButton("+100ms", Modifier.weight(1f)) { onAdjustDelayBy(100L) }
-            DelayStepButton("+500ms", Modifier.weight(1f)) { onAdjustDelayBy(500L) }
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.Tune, contentDescription = null, tint = AccentText, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    val sign = if (state.subtitleDelayMs >= 0) "+" else ""
+                    Text(
+                        text = "Delay: ${sign}${state.subtitleDelayMs} ms",
+                        color = XTextPrimary,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (state.subtitleDelayMs != 0L) {
+                        SmallChipButton("Reset", onResetDelay)
+                        if (isSrt && canAnalyze) {
+                            SmallChipButton("Save to SRT", onBakeDelayIntoSrt, highlight = true)
+                        }
+                    }
+                }
+            }
         }
-
-        HorizontalDivider(color = colors.border)
-
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.Default.Hearing, contentDescription = null, tint = SecondaryAccent, modifier = Modifier.size(16.dp))
-            Spacer(Modifier.width(6.dp))
-            Text(
-                text = "1-Tap Hear & Sync: tap the line you JUST heard",
-                color = SecondaryAccent,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold
-            )
+        item {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                DelayStepButton("-500ms", Modifier.weight(1f)) { onAdjustDelayBy(-500L) }
+                DelayStepButton("-100ms", Modifier.weight(1f)) { onAdjustDelayBy(-100L) }
+                DelayStepButton("+100ms", Modifier.weight(1f)) { onAdjustDelayBy(100L) }
+                DelayStepButton("+500ms", Modifier.weight(1f)) { onAdjustDelayBy(500L) }
+            }
         }
+        item { HorizontalDivider(color = colors.border) }
 
-        if (subState.activeSrtCues.isEmpty()) {
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Icon(Icons.Default.Hearing, contentDescription = null, tint = SecondaryAccent, modifier = Modifier.size(16.dp))
+                Text(
+                    text = "Hear & Sync",
+                    color = SecondaryAccent,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f)
+                )
+                if (nearbyCues.isNotEmpty()) {
+                    SmallChipButton("Capture now", {
+                        capturedPosition = currentPlaybackPosition()
+                        capturedDelay = state.subtitleDelayMs
+                    })
+                }
+            }
             Text(
-                text = "Load or download an external .SRT file to see nearby dialogue lines here.",
+                text = if (nearbyCues.isEmpty()) "Load an external subtitle with readable dialogue to use Hear & Sync."
+                    else "Pick the line you heard at ${SrtParser.formatSrtTime(capturedPosition).substringBefore(',')}, or capture the current moment.",
                 color = XTextMuted,
                 fontSize = 12.sp
             )
-        } else {
-            val nearbyCues = remember(subState.activeSrtCues, state.positionMs / 2000L) {
-                val center = state.positionMs
-                val near = subState.activeSrtCues.filter {
-                    it.startMs in (center - 45_000L)..(center + 45_000L)
-                }
-                if (near.isNotEmpty()) near.take(15) else subState.activeSrtCues.take(15)
-            }
-            LazyColumn(
+        }
+        items(nearbyCues) { cue ->
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 155.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(colors.bg)
+                    .border(0.5.dp, colors.border, RoundedCornerShape(4.dp))
+                    .clickable { onHearAndSyncCue(cue, capturedPosition) }
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                items(nearbyCues, key = { it.index }) { cue ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(colors.bg)
-                            .border(0.5.dp, colors.border, RoundedCornerShape(4.dp))
-                            .clickable { onHearAndSyncCue(cue) }
-                            .padding(horizontal = 10.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = SrtParser.formatSrtTime(cue.startMs).substringBefore(','),
-                            color = AccentText,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Spacer(Modifier.width(10.dp))
-                        Text(
-                            text = cue.text.replace('\n', ' '),
-                            color = XTextPrimary,
-                            fontSize = 12.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
+                Text(
+                    text = SrtParser.formatSrtTime(cue.startMs).substringBefore(','),
+                    color = AccentText,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    text = cue.text.replace('\n', ' '),
+                    color = XTextPrimary,
+                    fontSize = 12.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
             }
         }
     }

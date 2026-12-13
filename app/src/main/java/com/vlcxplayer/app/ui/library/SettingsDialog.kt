@@ -36,6 +36,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -54,6 +55,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.vlcxplayer.app.data.local.AppSettings
+import com.vlcxplayer.app.data.local.SubtitleAppearance
+import com.vlcxplayer.app.data.local.SubtitleTextColor
+import kotlin.math.roundToInt
 import com.vlcxplayer.app.ui.theme.LocalXColors
 import com.vlcxplayer.app.ui.theme.XGreenSuccess
 import com.vlcxplayer.app.ui.theme.AccentFill
@@ -85,16 +89,7 @@ fun SettingsDialog(
     settings: AppSettings,
     onPickSubtitleFolder: () -> Unit,
     onDismiss: () -> Unit,
-    onSave: (
-        oledDarkMode: Boolean,
-        paletteId: String,
-        autoMatchLocalSubs: Boolean,
-        lang: String,
-        osKey: String,
-        subDlKey: String,
-        autoSync: Boolean,
-        hwAccel: Boolean
-    ) -> Unit
+    onSave: (AppSettings, (Boolean) -> Unit) -> Unit
 ) {
     var paletteId by rememberSaveable { mutableStateOf(settings.paletteId) }
     var oledDarkMode by rememberSaveable { mutableStateOf(settings.oledDarkMode) }
@@ -103,15 +98,26 @@ fun SettingsDialog(
     var osApiKey by remember { mutableStateOf(settings.openSubtitlesApiKey) }
     var subDlKey by remember { mutableStateOf(settings.subDlApiKey) }
     var autoSync by remember { mutableStateOf(settings.autoSyncOnDownload) }
+    var autoFetch by rememberSaveable { mutableStateOf(settings.autoFetchOnlineSubtitles) }
+    var titleFallback by rememberSaveable { mutableStateOf(settings.autoFetchTitleFallback) }
+    var useSeriesDefaults by rememberSaveable { mutableStateOf(settings.useSeriesPlaybackDefaults) }
+    var subtitleColor by rememberSaveable { mutableStateOf(settings.subtitleAppearance.textColor.name) }
+    var subtitleColorMenu by remember { mutableStateOf(false) }
+    var subtitleScale by rememberSaveable { mutableStateOf(settings.subtitleAppearance.textScalePct) }
+    var subtitleBackground by rememberSaveable { mutableStateOf(settings.subtitleAppearance.backgroundOpacityPct) }
+    var subtitleMargin by rememberSaveable { mutableStateOf(settings.subtitleAppearance.bottomMarginPx) }
     var hwAccel by remember { mutableStateOf(settings.hardwareAcceleration) }
     var langExpanded by remember { mutableStateOf(false) }
+    var saving by remember { mutableStateOf(false) }
+    var saveFailed by remember { mutableStateOf(false) }
+    var backupBusy by remember { mutableStateOf(false) }
 
     val selectedLangLabel = SUPPORTED_SUBTITLE_LANGUAGES.firstOrNull { it.first == selectedLang }?.second ?: "English"
 
     VlcXPlayerTheme(oledDarkMode, paletteId) {
         val colors = LocalXColors.current
         AlertDialog(
-            onDismissRequest = onDismiss,
+            onDismissRequest = { if (!saving && !backupBusy) onDismiss() },
             containerColor = colors.surface,
             shape = RoundedCornerShape(10.dp),
             title = {
@@ -215,6 +221,56 @@ fun SettingsDialog(
                     }
 
                     SettingsSwitchRow(
+                        title = "Find Missing Subtitles Online",
+                        subtitle = "Uses only the video's fingerprint and language when no local or embedded track is available. Requires an OpenSubtitles API key.",
+                        checked = autoFetch,
+                        onCheckedChange = { autoFetch = it }
+                    )
+
+                    if (autoFetch) SettingsSwitchRow(
+                        title = "Try clear title matches too",
+                        subtitle = "If the fingerprint is inconclusive, sends the title and, for shows, its season and episode to OpenSubtitles. Ambiguous releases still stay manual.",
+                        checked = titleFallback,
+                        onCheckedChange = { titleFallback = it }
+                    )
+                    SettingsSwitchRow(
+                        title = "Remember defaults for each series",
+                        subtitle = "New episodes inherit subtitle language, delay, speed and audio choice from the same numbered season. Saved file choices win.",
+                        checked = useSeriesDefaults,
+                        onCheckedChange = { useSeriesDefaults = it }
+                    )
+                    Text("Subtitle Appearance", color = AccentText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Applies when the player opens a video. Bitmap tracks and some styled subtitles can keep their original appearance.",
+                        color = XTextSecondary, fontSize = 11.sp)
+                    SubtitleAppearanceSlider("Text size", "$subtitleScale%", subtitleScale, 75..160, 5) { subtitleScale = it }
+                    SubtitleAppearanceSlider("Black background", "$subtitleBackground%", subtitleBackground, 0..100, 10) { subtitleBackground = it }
+                    SubtitleAppearanceSlider("Raise above bottom", "$subtitleMargin px", subtitleMargin, 0..160, 10) { subtitleMargin = it }
+                    Box {
+                        val color = SubtitleTextColor.entries.firstOrNull { it.name == subtitleColor } ?: SubtitleTextColor.WHITE
+                        OutlinedButton(onClick = { subtitleColorMenu = true }) { Text("Text color: ${color.label}") }
+                        DropdownMenu(expanded = subtitleColorMenu, onDismissRequest = { subtitleColorMenu = false }) {
+                            SubtitleTextColor.entries.forEach { option ->
+                                DropdownMenuItem(text = { Text(option.label) }, onClick = {
+                                    subtitleColor = option.name
+                                    subtitleColorMenu = false
+                                })
+                            }
+                        }
+                    }
+
+
+                    Box(
+                        modifier = Modifier.fillMaxWidth().height(80.dp).background(Color(0xFF252132))
+                            .padding(bottom = (subtitleMargin / 8).dp),
+                        contentAlignment = Alignment.BottomCenter
+                    ) {
+                        val currentColor = SubtitleTextColor.entries.firstOrNull { it.name == subtitleColor } ?: SubtitleTextColor.WHITE
+                        Text("Subtitle appearance preview", color = Color(currentColor.rgb or (0xFF shl 24)),
+                            fontSize = (16f * subtitleScale / 100f).sp,
+                            modifier = Modifier.background(Color.Black.copy(alpha = subtitleBackground / 100f)).padding(horizontal = 4.dp))
+                    }
+
+                    SettingsSwitchRow(
                         title = "Auto-Calibrate on Download",
                         subtitle = "Align downloaded SRT timing with video FPS & audio speech automatically",
                         checked = autoSync,
@@ -281,25 +337,73 @@ fun SettingsDialog(
                             unfocusedContainerColor = colors.bg
                         )
                     )
+                    if (saveFailed) Text("Could not save settings. Your previous settings are unchanged.",
+                        color = XTextPrimary, fontSize = 12.sp)
+                    HorizontalDivider(color = colors.border)
+                    PortableBackupActions(
+                        enabled = !saving && !backupBusy,
+                        onBusy = { backupBusy = it },
+                        onRestored = onDismiss
+                    )
                     Spacer(Modifier.height(2.dp))
                 }
             },
             confirmButton = {
                 Button(
+                    enabled = !saving && !backupBusy,
                     onClick = {
-                        onSave(oledDarkMode, paletteId, autoMatchLocal, selectedLang, osApiKey, subDlKey, autoSync, hwAccel)
+                        saving = true
+                        saveFailed = false
+                        onSave(settings.copy(
+                            oledDarkMode = oledDarkMode,
+                            paletteId = paletteId,
+                            autoMatchLocalSubtitles = autoMatchLocal,
+                            subtitleLanguage = selectedLang,
+                            openSubtitlesApiKey = osApiKey,
+                            subDlApiKey = subDlKey,
+                            autoSyncOnDownload = autoSync,
+                            autoFetchOnlineSubtitles = autoFetch,
+                            autoFetchTitleFallback = titleFallback,
+                            useSeriesPlaybackDefaults = useSeriesDefaults,
+                            subtitleAppearance = SubtitleAppearance(subtitleScale, subtitleBackground, subtitleMargin,
+                                SubtitleTextColor.entries.firstOrNull { it.name == subtitleColor } ?: SubtitleTextColor.WHITE),
+                            hardwareAcceleration = hwAccel
+                        )) { saved ->
+                            saving = false
+                            saveFailed = !saved
+                            if (saved) onDismiss()
+                        }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = AccentFill),
                     shape = RoundedCornerShape(5.dp)
                 ) {
-                    Text("Save", color = Color.White, fontWeight = FontWeight.SemiBold)
+                    Text(if (saving) "Saving…" else if (saveFailed) "Retry save" else "Save",
+                        color = Color.White, fontWeight = FontWeight.SemiBold)
                 }
             },
             dismissButton = {
-                TextButton(onClick = onDismiss) {
+                TextButton(onClick = onDismiss, enabled = !saving && !backupBusy) {
                     Text("Cancel", color = XTextSecondary)
                 }
             }
+        )
+    }
+}
+
+@Composable
+private fun SubtitleAppearanceSlider(
+    label: String, valueLabel: String, value: Int, range: IntRange, step: Int, onChange: (Int) -> Unit
+) {
+    Column {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(label, color = XTextPrimary, fontSize = 12.sp)
+            Text(valueLabel, color = AccentText, fontSize = 12.sp)
+        }
+        Slider(
+            value = value.coerceIn(range).toFloat(),
+            valueRange = range.first.toFloat()..range.last.toFloat(),
+            steps = (range.last - range.first) / step - 1,
+            onValueChange = { onChange(it.roundToInt()) }
         )
     }
 }

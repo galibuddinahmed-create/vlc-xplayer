@@ -1,0 +1,14 @@
+<full-backup-content>
+    <exclude domain="file" path="vault/" />
+    <exclude domain="file" path="subtitles/" />
+    <exclude domain="file" path="subtitle_downloads/" />
+    <exclude domain="file" path="datastore/xplayer_prefs.preferences_pb" />
+    <exclude domain="file" path="datastore/xplayer_public_recovery.preferences_pb" />
+    <exclude domain="sharedpref" path="." />
+    <exclude domain="database" path="vlcxplayer.db" />
+    <exclude domain="database" path="vlcxplayer-public-recovery.db" />
+    <exclude domain="database" path="vlcxplayer.db-wal" />
+    <exclude domain="database" path="vlcxplayer-public-recovery.db-wal" />
+    <exclude domain="database" path="vlcxplayer.db-shm" />
+    <exclude domain="database" path="vlcxplayer-public-recovery.db-shm" />
+</full-backup-content>

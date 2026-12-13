@@ -1,17 +1,34 @@
 package com.vlcxplayer.app
 
 import android.app.Application
-import kotlinx.coroutines.launch
-import android.graphics.Bitmap
-import coil.ImageLoader
-import coil.ImageLoaderFactory
-import coil.memory.MemoryCache
+import android.content.Context
+import android.database.sqlite.SQLiteDatabaseCorruptException
+import androidx.datastore.core.CorruptionException
+import coil3.ImageLoader
+import coil3.SingletonImageLoader
+import coil3.request.crossfade
+import coil3.memory.MemoryCache
 import com.vlcxplayer.app.data.local.AppDatabase
+import com.vlcxplayer.app.data.local.PlaybackHistoryStore
+import com.vlcxplayer.app.data.local.PortableBackupRepository
+import com.vlcxplayer.app.data.local.StorageArea
+import com.vlcxplayer.app.data.local.StorageFailure
 import com.vlcxplayer.app.data.local.UserPreferences
 import com.vlcxplayer.app.data.media.FastVideoThumbFetcher
-import com.vlcxplayer.app.data.vault.VaultRepository
+import com.vlcxplayer.app.data.subtitle.SubtitleAssetStore
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
-class XPlayerApplication : Application(), ImageLoaderFactory {
+class XPlayerApplication : Application(), SingletonImageLoader.Factory {
 
     private val playlists = android.util.LruCache<String, Pair<List<String>, List<String>>>(3)
 
@@ -24,16 +41,8 @@ class XPlayerApplication : Application(), ImageLoaderFactory {
     fun playlist(token: String) = playlists.get(token)
 
     private val writes = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
-    private var lastSave: kotlinx.coroutines.Job? = null
-
-    @Synchronized
-    fun enqueuePlaybackSave(save: suspend () -> Unit) {
-        val previous = lastSave
-        lastSave = writes.launch {
-            previous?.join()
-            save()
-        }
-    }
+    internal lateinit var playbackHistory: PlaybackHistoryStore
+        private set
 
     lateinit var database: AppDatabase
         private set
@@ -41,28 +50,100 @@ class XPlayerApplication : Application(), ImageLoaderFactory {
     lateinit var preferences: UserPreferences
         private set
 
-    lateinit var vaultRepository: VaultRepository
+    private val storageCheck = Mutex()
+    private var prepared = false
+    internal var usingSeparatePublicStorage: Boolean = false
         private set
+    private lateinit var legacyDatabase: AppDatabase
+    private lateinit var legacyPreferences: UserPreferences
+    private var publicFallbackDatabase: AppDatabase? = null
+    private var publicFallbackPreferences: UserPreferences? = null
+    private val _storageFailure = MutableStateFlow<StorageFailure?>(null)
+    internal val storageFailure = _storageFailure.asStateFlow()
+
+    private fun reportStorageFailure(failure: StorageFailure) {
+        _storageFailure.value = failure
+    }
+
+    internal fun reportStorageReadFailure(area: StorageArea, error: Exception) {
+        val existing = _storageFailure.value
+        if (existing?.corruption != true) {
+            reportStorageFailure(StorageFailure(
+                area, corruption = error is CorruptionException || error is SQLiteDatabaseCorruptException
+            ))
+        }
+    }
+
+    internal fun <T> monitorStorageReads(flow: Flow<T>, area: StorageArea): Flow<T> =
+        flow.catch { failure ->
+            if (failure !is Exception || failure is CancellationException) throw failure
+            reportStorageReadFailure(area, failure)
+            awaitCancellation()
+        }
+
+    private suspend inline fun <T> readIfHealthy(block: () -> T): T? =
+        try { block() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }
+
+    internal suspend fun verifyStorage(): StorageFailure? = storageCheck.withLock {
+        if (prepared && _storageFailure.value == null) return@withLock null
+        withContext(Dispatchers.IO) {
+            val legacySettings = readIfHealthy { legacyPreferences.verifyStorage() }
+            val legacyDb = readIfHealthy { legacyDatabase.openHelper.writableDatabase; legacyDatabase }
+
+            // Both fallback paths are separate persistent stores. An unreadable original file
+            // is never cleared, rewritten with defaults,.
+            preferences = if (legacySettings != null) legacyPreferences else
+                publicFallbackPreferences ?: UserPreferences(this@XPlayerApplication, "xplayer_public_recovery", ::reportStorageFailure).also { publicFallbackPreferences = it }
+            if (readIfHealthy { preferences.verifyStorage() } == null) {
+                return@withContext StorageFailure(StorageArea.SETTINGS, corruption = true).also(::reportStorageFailure)
+            }
+            database = legacyDb ?: publicFallbackDatabase
+                ?: AppDatabase.build(this@XPlayerApplication, "vlcxplayer-public-recovery.db", ::reportStorageFailure)
+                    .also { publicFallbackDatabase = it }
+            if (readIfHealthy { database.openHelper.writableDatabase } == null) {
+                return@withContext StorageFailure(StorageArea.DATABASE, corruption = true).also(::reportStorageFailure)
+            }
+            usingSeparatePublicStorage = preferences !== legacyPreferences || database !== legacyDatabase
+            playbackHistory = PlaybackHistoryStore(database.playbackStateDao(), writes)
+
+            prepared = true
+            _storageFailure.value = null
+            val chosenDb = database
+            val chosenPrefs = preferences
+            writes.launch {
+                readIfHealthy {
+                    PortableBackupRepository(this@XPlayerApplication, chosenDb.playbackStateDao(), chosenPrefs)
+                        .resumePendingImport()
+                }
+                // Do not prune against a fallback history with missing references to old assets.
+                if (legacyDb != null) readIfHealthy {
+                    SubtitleAssetStore(filesDir).pruneUnreferencedWorkingFiles(legacyDb.playbackStateDao().savedSubtitlePaths())
+                }
+            }
+            null
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
-        database = AppDatabase.getInstance(this)
-        preferences = UserPreferences(this)
-        vaultRepository = VaultRepository(this, database.vaultDao(), preferences)
+        legacyDatabase = AppDatabase.build(this, AppDatabase.DATABASE_NAME) { failure ->
+            if (prepared && database === legacyDatabase) reportStorageFailure(failure)
+        }
+        legacyPreferences = UserPreferences(this, { failure ->
+            if (prepared && preferences === legacyPreferences) reportStorageFailure(failure)
+        })
     }
 
-    override fun newImageLoader(): ImageLoader {
-        return ImageLoader.Builder(this)
+    override fun newImageLoader(context: Context): ImageLoader {
+        return ImageLoader.Builder(context)
             .components {
                 add(FastVideoThumbFetcher.Factory(this@XPlayerApplication))
             }
             .memoryCache {
-                MemoryCache.Builder(this)
-                    .maxSizePercent(0.28)
+                MemoryCache.Builder()
+                    .maxSizePercent(context, 0.28)
                     .build()
             }
-            .bitmapConfig(Bitmap.Config.RGB_565)
-            .allowHardware(true)
             .crossfade(false)
             .build()
     }

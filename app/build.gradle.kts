@@ -5,6 +5,8 @@ plugins {
     alias(libs.plugins.ksp)
 }
 
+val arm64Only = providers.gradleProperty("veloArm64Only").map(String::toBoolean).orElse(false)
+
 android {
     namespace = "com.vlcxplayer.app"
     compileSdk = 36
@@ -13,8 +15,10 @@ android {
         applicationId = "com.vlcxplayer.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 9
-        versionName = "2.3.1"
+        versionCode = 10
+        versionName = "2.3.2"
+
+        if (arm64Only.get()) ndk { abiFilters += "arm64-v8a" }
 
         vectorDrawables {
             useSupportLibrary = true
@@ -49,8 +53,17 @@ android {
         }
         jniLibs {
             useLegacyPackaging = true
+            // Apply at packaging as well as NDK selection: LibVLC supplies prebuilt
+            // AAR libraries, not just artifacts produced by this project's NDK build.
+            if (arm64Only.get()) excludes += setOf(
+                "lib/armeabi-v7a/**", "lib/x86/**", "lib/x86_64/**"
+            )
         }
     }
+}
+
+ksp {
+    arg("room.schemaLocation", "$projectDir/schemas")
 }
 
 kotlin {
@@ -59,9 +72,25 @@ kotlin {
     }
 }
 
+// Pin the instrumented Android jar used by native SQLite migration tests through
+// Gradle. Robolectric must not fetch a second, unmanaged SDK during test execution.
+val migrationTestSdk by configurations.creating {
+    isCanBeConsumed = false
+    isTransitive = false
+}
+
+tasks.withType<Test>().configureEach {
+    inputs.files(migrationTestSdk)
+    doFirst {
+        systemProperty("robolectric.offline", "true")
+        systemProperty("robolectric.dependency.dir", migrationTestSdk.singleFile.parent)
+    }
+}
+
 dependencies {
     implementation(libs.androidx.core.ktx)
-    implementation("androidx.fragment:fragment-ktx:1.8.5")
+    // ActivityResult lint requires a current Fragment runtime; no fragment-ktx extensions are used.
+    implementation("androidx.fragment:fragment:1.8.5")
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
     implementation(libs.androidx.lifecycle.runtime.compose)
@@ -97,4 +126,6 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
 
     testImplementation(libs.junit)
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    migrationTestSdk("org.robolectric:android-all-instrumented:15-robolectric-12650502-i7")
 }

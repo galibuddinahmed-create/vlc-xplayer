@@ -1,5 +1,6 @@
 package com.vlcxplayer.app.data.subtitle
 
+import com.vlcxplayer.app.util.recoverableResult
 import android.content.ContentUris
 import android.content.Context
 import android.net.Uri
@@ -7,9 +8,13 @@ import android.os.Build
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.charset.StandardCharsets
+import java.text.Normalizer
+import java.util.Locale
+import kotlin.coroutines.coroutineContext
 
 data class LocalSubtitleCandidate(
     val uri: Uri,
@@ -22,7 +27,7 @@ data class LocalSubtitleCandidate(
 /**
  * Finds and ranks local subtitle files (.srt, .ass, .ssa, .vtt) already stored on the phone:
  * 1. Scans MediaStore.Files across shared device folders (Downloads, Movies, etc.).
- * 2. Scans an optional user-granted SAF folder tree (recursively up to 3 levels, including Subs/ subfolders).
+ * 2. Scans an optional user-granted SAF folder tree (recursively up to 4 levels, including Subs/ subfolders).
  * 3. Scans sibling files for direct file:// URIs.
  * Matches exact filenames (including .en.srt / .eng.srt suffixes) AND fuzzy movie/TV SxxExx matches.
  */
@@ -30,6 +35,13 @@ object LocalSubtitleMatcher {
 
     private val SUBTITLE_EXTS = setOf("srt", "ass", "ssa", "vtt")
     const val AUTO_ATTACH_THRESHOLD = 80
+    private const val MANUAL_MAX = AUTO_ATTACH_THRESHOLD - 1
+    private val subtitleFolders = setOf("subs", "subtitles", "sub")
+    private val genericTitles = setOf("subtitle", "subtitles")
+    private val sharedFolders = setOf("download", "downloads", "movies", "videos", "dcim", "media")
+    private val specialTags = setOf("forced", "default", "cc", "sdh")
+    private val editionGeneric = Regex("""(?i)\b(?:chapter|vol(?:ume)?|part|cd|disc|disk)[. _-]+(\d{1,3}|[ivx]{1,5}|one|two|three|four|five|six|seven|eight|nine|ten)\b""")
+
 
     // A tie between different releases or folders needs a manual choice.
     internal fun <T> singleAutoMatch(ranked: List<T>, score: (T) -> Int): T? {
@@ -54,7 +66,9 @@ object LocalSubtitleMatcher {
             videoUri.path?.let { path ->
                 val parent = File(path).parentFile
                 if (parent != null && parent.isDirectory) {
-                    collectFromJavaDir(parent, depth = 0, out = rawDiscovered)
+                    scanSiblingSubtitleFiles(parent, videoFilename).mapTo(rawDiscovered) { file ->
+                        RawLocalSub(Uri.fromFile(file), file.name, file.parent.orEmpty())
+                    }
                 }
             }
         }
@@ -64,10 +78,12 @@ object LocalSubtitleMatcher {
 
         // 3. User-granted SAF tree folder (e.g., Downloads or Movies on Android 11-16 Scoped Storage)
         if (safFolderTreeUri.isNotBlank()) {
-            runCatching {
+            recoverableResult {
                 val treeUri = Uri.parse(safFolderTreeUri)
                 val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
-                collectFromSafTree(context, treeUri, rootDocId, rootDocId.substringAfter(':', ""), depth = 0, out = rawDiscovered)
+                val grantedSubtitles = mutableListOf<RawLocalSub>()
+                collectFromSafTree(context, treeUri, rootDocId, rootDocId.substringAfter(':', ""), depth = 0, out = grantedSubtitles)
+                rawDiscovered.addAll(grantedSubtitles)
             }
         }
 
@@ -96,8 +112,7 @@ object LocalSubtitleMatcher {
                     )
                 } else null
             }
-            .sortedByDescending { it.score }
-            .take(15)
+            .sortedWith(compareByDescending<LocalSubtitleCandidate> { it.score }.thenBy { it.fileName.lowercase(Locale.ROOT) })
     }
 
     /**
@@ -109,10 +124,10 @@ object LocalSubtitleMatcher {
         candidate: LocalSubtitleCandidate,
         language: String = "eng"
     ): File? = withContext(Dispatchers.IO) {
-        runCatching {
+        recoverableResult {
             val bytes = context.contentResolver.openInputStream(candidate.uri)?.use { SrtParser.readSubtitle(it) }
-                ?: return@runCatching null
-            if (bytes.isEmpty()) return@runCatching null
+                ?: return@recoverableResult null
+            if (bytes.isEmpty()) return@recoverableResult null
 
             val ext = candidate.fileName.substringAfterLast('.', "srt").lowercase()
             val dir = File(context.filesDir, "subtitles").apply { mkdirs() }
@@ -120,7 +135,7 @@ object LocalSubtitleMatcher {
 
             if (ext == "srt" || ext == "vtt") {
                 val utf8 = SrtParser.decodeBytesToUtf8(bytes, language)
-                if (SrtParser.parseText(utf8).isEmpty()) return@runCatching null
+                if (SrtParser.parseText(utf8).isEmpty()) return@recoverableResult null
                 outFile.writeText(utf8, StandardCharsets.UTF_8)
             } else {
                 outFile.writeBytes(bytes)
@@ -144,116 +159,108 @@ object LocalSubtitleMatcher {
 
         val videoStem = videoFilename.substringBeforeLast('.').trim()
         val subStemRaw = subFilename.substringBeforeLast('.').trim()
-        // Strip trailing language suffix like .en, .eng, .english, .ar, .sdh, .hi, .forced
-        val subStemStripped = stripTrailingLangTags(subStemRaw)
+        val vParsed = MediaFilenameParser.parse(videoFilename)
+        val vTokens = tokenize(vParsed.cleanTitle)
+        val subTags = tagsForVideo(videoStem, vTokens, subStemRaw)
+        val sParsed = MediaFilenameParser.parse("${subTags.stem}.$ext")
+        val preferred = canonicalLanguage(preferredLanguageIso3)
+        val normVideoDir = normalizePath(videoFolderPath)
+        val normSubDir = normalizePath(subFolderPath)
+        val sameFolder = normVideoDir.isNotBlank() && normVideoDir == normSubDir
+        val relative = normSubDir.takeIf { normVideoDir.isNotBlank() && it.startsWith("$normVideoDir/") }
+            ?.removePrefix("$normVideoDir/")?.split('/') ?: emptyList()
+        val dedicated = relative.firstOrNull() in subtitleFolders &&
+            normVideoDir.substringAfterLast('/') !in sharedFolders
+        val directoryLanguage = relative.lastOrNull()?.let(::canonicalLanguage)
+        val language = subTags.language ?: directoryLanguage
 
-        var score = 0
+        val generic = subTags.stem.isBlank() ||
+            (subTags.stem.lowercase(Locale.ROOT) in genericTitles)
+        if (generic) {
+            if (!sameFolder && !dedicated) return 0 to ""
+            val folderEpisode = MediaFilenameParser.parse("Folder." + relative.joinToString(".") + ".mkv")
+            val safelyLocated = dedicated && if (vParsed.isSeries) {
+                sameEpisode(vParsed, folderEpisode, requireKnownSeason = true)
+            } else {
+                relative.drop(1).all { canonicalLanguage(it) != null }
+            }
+            val eligible = safelyLocated && language != null && language == preferred && !subTags.special && !subTags.unknownLanguage
+            return (if (eligible) 85 else 40) to "Folder subtitle"
+        }
+
+        // Identity mismatches cannot be rescued by score bonuses.
+        // A year-month-day token alone might describe release timing or identify an
+        // episode. A dated/undated candidate can be offered, but not auto-attached.
+        val ambiguousDate = ((vParsed.airDate == null) != (sParsed.airDate == null)) &&
+            vParsed.episode == null && sParsed.episode == null && vParsed.round == null && sParsed.round == null
+        if (!ambiguousDate && vParsed.isSeries != sParsed.isSeries) return 0 to ""
+        if (!ambiguousDate && vParsed.isSeries && !sameEpisode(vParsed, sParsed)) return 0 to ""
+        if (vParsed.part != null && sParsed.part != null && vParsed.part != sParsed.part) return 0 to ""
+        if (vParsed.edition != null && sParsed.edition != null && vParsed.edition != sParsed.edition) return 0 to ""
+        val yearGap = if (vParsed.year != null && sParsed.year != null) kotlin.math.abs(vParsed.year - sParsed.year) else null
+        if (yearGap != null && yearGap > 1) return 0 to ""
+
+        val sTokens = tokenize(sParsed.cleanTitle)
+        val vNumbers = vTokens.filter { it.all(Char::isDigit) }.toSet()
+        val sNumbers = sTokens.filter { it.all(Char::isDigit) }.toSet()
+        if (vNumbers != sNumbers && vNumbers.isNotEmpty() && sNumbers.isNotEmpty()) return 0 to ""
+
+        val exact = fold(videoStem) == fold(subStemRaw) || fold(videoStem) == fold(subTags.stem)
+        val titleSim = tokenJaccard(vTokens, sTokens)
+        val strongTitle = titleSim >= 0.8 && vNumbers == sNumbers
+        val possibleTitle = titleSim >= if (vParsed.isSeries) 0.5 else 0.55
+        if (!exact && !possibleTitle) return 0 to ""
+
         val reasons = mutableListOf<String>()
-
-        // 1. Exact filename stem match (e.g., Movie.2024.1080p.mkv <-> Movie.2024.1080p.en.srt)
-        val exact = videoStem.equals(subStemRaw, ignoreCase = true) ||
-            videoStem.equals(subStemStripped, ignoreCase = true)
-        var titleMatch = exact
-        var strongMatch = exact
+        var score = 0
         if (exact) {
             score += 150
             reasons.add("Exact Name")
         }
-
-        // 2. Folder proximity check (same folder or nested Subs/ folder)
-        val normVideoDir = normalizePath(videoFolderPath)
-        val normSubDir = normalizePath(subFolderPath)
-        val sameOrChildFolder = normVideoDir.isNotBlank() && normSubDir.isNotBlank() &&
-            (normVideoDir == normSubDir || normSubDir.startsWith("$normVideoDir/"))
-        if (sameOrChildFolder) {
-            score += if (normVideoDir == normSubDir) 50 else 40
+        if (sameFolder || dedicated) {
+            score += if (sameFolder) 50 else 40
             reasons.add("Same Folder")
         }
-
-        // 3. Parsed Movie / TV Show semantic match
-        val vParsed = MediaFilenameParser.parse(videoFilename)
-        val sParsed = MediaFilenameParser.parse("$subStemStripped.$ext")
-
-        val vNumbers = tokenize(vParsed.cleanTitle).filter { it.all(Char::isDigit) }
-        val sNumbers = tokenize(sParsed.cleanTitle).filter { it.all(Char::isDigit) }
-        if (vNumbers != sNumbers && vNumbers.isNotEmpty() && sNumbers.isNotEmpty()) return 0 to ""
-        if (sParsed.isSeries && !vParsed.isSeries) return 0 to ""
-        if (vParsed.isSeries) {
-            if (sParsed.isSeries) {
-                if (vParsed.season == sParsed.season && vParsed.episode == sParsed.episode) {
-                    val titleSim = tokenJaccard(vParsed.cleanTitle, sParsed.cleanTitle)
-                    if (titleSim >= 0.5) {
-                        titleMatch = true
-                        strongMatch = strongMatch || titleSim >= 0.8
-                        score += 95
-                        reasons.add("S${vParsed.season}E${vParsed.episode} Match")
-                    }
-                } else {
-                    // Explicit different episode -> hard reject!
-                    return 0 to ""
-                }
-            }
-        } else {
-            // Movie matching
-            val titleSim = tokenJaccard(vParsed.cleanTitle, sParsed.cleanTitle)
-            if (titleSim >= 0.8) {
-                titleMatch = true
-                strongMatch = strongMatch || vNumbers == sNumbers
-                score += 85
-                reasons.add("Title Match")
-            } else if (titleSim >= 0.55) {
-                titleMatch = true
-                score += 55
-                reasons.add("Fuzzy Match")
-            }
-            if (vParsed.year != null && sParsed.year != null) {
-                if (vParsed.year == sParsed.year) {
-                    score += 20
-                } else {
-                    return 0 to ""
-                }
-            }
+        if (possibleTitle) {
+            score += if (vParsed.isSeries) 95 else if (strongTitle) 85 else 55
+            reasons.add(if (vParsed.isSeries) "Episode Match" else if (strongTitle) "Title Match" else "Fuzzy Match")
         }
-
-        // 4. Release group / source tag bonus
-        if (vParsed.releaseGroup != null &&
-            subFilename.contains(vParsed.releaseGroup, ignoreCase = true)
-        ) {
+        if (yearGap == 0) score += 20
+        if (vParsed.releaseGroup != null && vParsed.releaseGroup.equals(sParsed.releaseGroup, ignoreCase = true)) {
             score += 25
             reasons.add("Group Match")
         }
-        if (vParsed.sourceTag != null &&
-            subFilename.contains(vParsed.sourceTag, ignoreCase = true)
-        ) {
-            score += 15
-        }
-
-        // 5. Preferred language bonus (e.g. .en.srt / .eng.srt / English.srt)
-        if (matchesLanguageTag(subFilename, preferredLanguageIso3)) {
+        if (vParsed.sourceTag != null && vParsed.sourceTag == sParsed.sourceTag) score += 15
+        if (language != null && language == preferred) {
             score += 20
-            reasons.add(preferredLanguageIso3.uppercase())
+            reasons.add(preferredLanguageIso3.uppercase(Locale.ROOT))
         }
 
-        // Folder, release group and year alone cannot identify a movie.
-        if (!titleMatch) {
-            val relative = normSubDir.removePrefix("$normVideoDir/")
-            val generic = subStemStripped.lowercase() in setOf("english", "eng", "en", "subtitle", "subtitles")
-            if (!sameOrChildFolder || !generic) return 0 to ""
-            val dedicated = relative in setOf("subs", "subtitles", "sub") &&
-                normVideoDir.substringAfterLast('/') !in setOf("download", "downloads", "movies", "videos")
-            val eligible = dedicated && !vParsed.isSeries && matchesLanguageTag(subFilename, preferredLanguageIso3)
-            return (if (eligible) 85 else 40) to "Folder subtitle"
+        val yearlessCrossFolder = !vParsed.isSeries && !sameFolder && !dedicated &&
+            (vParsed.year == null || sParsed.year == null)
+        val uncertainSeason = vParsed.episode != null && sParsed.episode != null &&
+            ((vParsed.season == null) != (sParsed.season == null))
+        // A named part/edition should not auto-load when the other filename leaves it unspecified.
+        val uncertainEdition = vParsed.edition != sParsed.edition || vParsed.part != sParsed.part
+        if ((!exact && !strongTitle) || yearGap == 1 || yearlessCrossFolder || uncertainSeason ||
+            ambiguousDate || uncertainEdition || subTags.special || subTags.unknownLanguage ||
+            (language != null && language != preferred)) {
+            score = minOf(score, MANUAL_MAX)
         }
-        if (!strongMatch) score = minOf(score, AUTO_ATTACH_THRESHOLD - 1)
-        if (Regex("""(?i)[._ -]forced[._ -]""").containsMatchIn(subFilename)) score -= 10
-
-        if (!matchesLanguageTag(subFilename, preferredLanguageIso3) &&
-            listOf("eng", "ara", "spa", "ger", "fre", "rus", "ita", "por", "jpn", "chi", "kor", "tur", "hin", "dut", "pol", "ind")
-                .any { matchesLanguageTag(subFilename, it) }) {
-            score = minOf(score, AUTO_ATTACH_THRESHOLD - 1)
-        }
-
         return score to reasons.joinToString(" • ").ifBlank { "Local file" }
+    }
+
+    internal fun sameEpisode(a: ParsedMediaQuery, b: ParsedMediaQuery, requireKnownSeason: Boolean = false): Boolean {
+        if (a.round != null || b.round != null) return a.round != null && a.round == b.round
+        if (a.airDate != null && b.airDate != null && a.airDate != b.airDate) return false
+        if (a.episode == null || b.episode == null) {
+            return a.episode == null && b.episode == null && a.airDate != null && a.airDate == b.airDate
+        }
+        return a.episode == b.episode && when {
+            requireKnownSeason -> a.season == b.season
+            a.season != null && b.season != null -> a.season == b.season
+            else -> true
+        }
     }
 
     private data class RawLocalSub(
@@ -262,25 +269,37 @@ object LocalSubtitleMatcher {
         val folderPath: String
     )
 
-    private fun collectFromJavaDir(dir: File, depth: Int, out: MutableList<RawLocalSub>) {
-        if (depth > 2) return
-        val files = dir.listFiles() ?: return
-        for (f in files) {
-            if (f.isDirectory) {
-                if (f.name.lowercase() in setOf("subs", "subtitles", "sub")) {
-                    collectFromJavaDir(f, depth + 1, out)
-                }
-            } else {
-                val ext = f.extension.lowercase()
-                if (ext in SUBTITLE_EXTS) {
-                    out.add(RawLocalSub(Uri.fromFile(f), f.name, f.parent ?: ""))
+    private val seasonFolder = Regex("""(?i)(?:season[. _-]*|s)(\d{1,2})""")
+
+    internal fun scanSiblingSubtitleFiles(root: File, videoFilename: String): List<File> {
+        val video = MediaFilenameParser.parse(videoFilename)
+        val result = mutableListOf<File>()
+        fun visit(dir: File, depth: Int, ancestors: List<String>) {
+            val canonical = dir.canonicalFile
+            for (child in dir.listFiles().orEmpty()) {
+                // Do not recurse through a symlink to a different location.
+                if (recoverableResult { child.canonicalFile.parentFile != canonical }.getOrDefault(true)) continue
+                if (child.isFile && child.extension.lowercase(Locale.ROOT) in SUBTITLE_EXTS) {
+                    result += child
+                } else if (depth < 4 && child.isDirectory) {
+                    val knownFolder = child.name.lowercase(Locale.ROOT) in subtitleFolders
+                    val languageFolder = depth > 0 && canonicalLanguage(child.name) != null
+                    val path = ancestors + child.name
+                    val episodeFolder = if (depth > 0 && video.isSeries && !knownFolder && !languageFolder) {
+                        val parsed = MediaFilenameParser.parse("Folder." + path.joinToString(".") + ".mkv")
+                        val season = seasonFolder.matchEntire(child.name)?.groupValues?.get(1)?.toIntOrNull()
+                        (season != null && video.season == season) || sameEpisode(video, parsed)
+                    } else false
+                    if (knownFolder || languageFolder || episodeFolder) visit(child, depth + 1, path)
                 }
             }
         }
+        recoverableResult { visit(root, 0, emptyList()) }
+        return result
     }
 
     private fun collectFromMediaStore(context: Context, out: MutableList<RawLocalSub>) {
-        runCatching {
+        recoverableResult {
             val collection = MediaStore.Files.getContentUri("external")
             val projection = buildList {
                 add(MediaStore.Files.FileColumns._ID)
@@ -320,7 +339,7 @@ object LocalSubtitleMatcher {
         }
     }
 
-    private fun collectFromSafTree(
+    private suspend fun collectFromSafTree(
         context: Context,
         treeUri: Uri,
         parentDocId: String,
@@ -328,8 +347,8 @@ object LocalSubtitleMatcher {
         depth: Int,
         out: MutableList<RawLocalSub>
     ) {
-        if (depth > 3 || out.size > 500) return
-        runCatching {
+        if (depth > 4) return
+        recoverableResult {
             val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
             val projection = arrayOf(
                 DocumentsContract.Document.COLUMN_DOCUMENT_ID,
@@ -338,6 +357,7 @@ object LocalSubtitleMatcher {
             )
             context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
                 while (cursor.moveToNext()) {
+                    coroutineContext.ensureActive()
                     val docId = cursor.getString(0) ?: continue
                     val name = cursor.getString(1) ?: continue
                     val mime = cursor.getString(2) ?: ""
@@ -362,7 +382,7 @@ object LocalSubtitleMatcher {
             return File(uri.path ?: "").parent ?: ""
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            return runCatching {
+            return recoverableResult {
                 context.contentResolver.query(
                     uri,
                     arrayOf(MediaStore.Video.Media.RELATIVE_PATH),
@@ -377,55 +397,134 @@ object LocalSubtitleMatcher {
         return ""
     }
 
-    private fun stripTrailingLangTags(stem: String): String {
-        return stem.replace(
-            Regex("""(?i)(?:[._\-\s]+(?:en|eng|english|es|spa|spanish|fr|fre|fra|french|de|ger|deu|german|ar|ara|arabic|pt|por|it|ita|ru|rus|ja|jpn|ko|kor|zh|chi|hi|hin|tr|tur|nl|dut|pl|pol|id|ind|sdh|cc|forced|default))+$"""),
-            ""
-        ).trim()
+    private data class SubTags(
+        val stem: String,
+        val language: String?,
+        val special: Boolean,
+        val unknownLanguage: Boolean = false
+    )
+    private val trailingTag = Regex("""(?i)(?:^|[. _-]+)([a-z][a-z0-9]*)(?:[)\]])?$""")
+    private val trailingFlag = Regex("""(?i)(?:[. _-]+|\s*[(\[])(forced|default|cc|sdh|hi)[)\]]$""")
+    private val regionTag = Regex("""(?i)(?:^|[. _-]+)([a-z]{2,3})[-_]([a-z]{2}|\d{3})$""")
+    private val languageAliases: Map<String, String> by lazy {
+        buildMap {
+            for (iso2 in Locale.getISOLanguages()) {
+                val locale = Locale.forLanguageTag(iso2)
+                val iso3 = recoverableResult { locale.isO3Language }.getOrNull() ?: continue
+                put(iso2, iso3)
+                put(iso3, iso3)
+                val name = locale.getDisplayLanguage(Locale.ENGLISH).lowercase(Locale.ROOT)
+                if (name.all(Char::isLetter)) put(name, iso3)
+            }
+            putAll(mapOf("fre" to "fra", "ger" to "deu", "dut" to "nld", "chi" to "zho",
+                "cze" to "ces", "gre" to "ell", "rum" to "ron", "per" to "fas", "may" to "msa",
+                "slo" to "slk", "baq" to "eus", "alb" to "sqi", "arm" to "hye", "geo" to "kat",
+                "ice" to "isl", "mac" to "mkd", "wel" to "cym", "espanol" to "spa", "pob" to "por"))
+        }
     }
+
+    private fun canonicalLanguage(language: String): String? {
+        val key = fold(language)
+        return languageAliases[key] ?: regionTag.matchEntire(key)?.groupValues?.get(1)?.let(languageAliases::get)
+    }
+
+    private val releaseTag = setOf("ts", "tc", "hd", "web", "cam", "hdr", "dv", "sd", "fhd", "uhd", "dts", "aac",
+        "av1", "ac3", "yts", "nf", "evo", "ntb")
+    private val unknownSuffix = Regex("""[._][A-Za-z]{2,3}(?:[)\]])?$""")
+    private val genericIndex = Regex("""\d{1,3}""")
+
+    private fun tagsForVideo(videoStem: String, titleWords: Set<String>, subStem: String): SubTags {
+        val foldedVideoStem = fold(videoStem)
+        return parseSubTags(subStem) { stem ->
+            fold(stem) == foldedVideoStem || (titleWords.isNotEmpty() && tokenize(stem) == titleWords)
+        }
+    }
+
+    private fun parseSubTags(raw: String, isTitle: (String) -> Boolean = { false }): SubTags {
+        var stem = raw
+        var language: String? = null
+        var special = false
+        var unknownLanguage = false
+        while (stem.isNotEmpty() && !isTitle(stem)) {
+            val wrappedFlag = trailingFlag.find(stem)
+            if (wrappedFlag != null) {
+                special = special || wrappedFlag.groupValues[1].lowercase(Locale.ROOT) != "default"
+                stem = stem.substring(0, wrappedFlag.range.first).trimEnd()
+                continue
+            }
+            val region = regionTag.find(stem)
+            val regional = region?.groupValues?.get(1)?.let(::canonicalLanguage)
+            if (region != null && regional != null && language == null) {
+                language = regional
+                stem = stem.substring(0, region.range.first).trimEnd()
+                continue
+            }
+            val match = trailingTag.find(stem) ?: break
+            val literal = match.groupValues[1]
+            val tag = literal.lowercase(Locale.ROOT)
+            val before = stem.substring(0, match.range.first).trimEnd()
+            val hiFlag = tag == "hi" && !isTitle(before) &&
+                (regionTag.find(before)?.groupValues?.get(1)?.let(::canonicalLanguage) != null ||
+                    trailingTag.find(before)?.groupValues?.get(1)?.let(::canonicalLanguage) != null)
+            if (tag in specialTags || hiFlag) {
+                special = special || tag != "default"
+            } else {
+                // Bare uppercase TS is the conventional telesync marker. ts-ZA is
+                // still a valid explicit language tag.
+                if (literal == "TS") break
+                val code = canonicalLanguage(tag)
+                if (code != null) {
+                    if (language != null) {
+                        if (language != code) unknownLanguage = true
+                        break
+                    }
+                    language = code
+                } else if (before.isNotEmpty() && tag !in releaseTag && unknownSuffix.containsMatchIn(stem) && !unknownLanguage) {
+                    unknownLanguage = true
+                } else break
+            }
+            stem = before
+        }
+        // Numbered language-only files (e.g. 2_English.srt) are generic folder candidates.
+        if (language != null && genericIndex.matches(stem) && !isTitle(stem)) stem = ""
+        return SubTags(stem, language, special, unknownLanguage)
+    }
+
+    internal fun archiveNameParts(videoFilename: String, subtitleFilename: String): Pair<String, String?> {
+        val videoStem = videoFilename.substringBeforeLast('.').trim()
+        val subStem = subtitleFilename.substringBeforeLast('.').trim()
+        val tags = tagsForVideo(videoStem, tokenize(MediaFilenameParser.parse(videoFilename).cleanTitle), subStem)
+        return tags.stem to tags.language
+    }
+
+    internal fun subtitleLanguageTag(fileName: String): String? = parseSubTags(fileName.substringBeforeLast('.')).language
 
     internal fun matchesLanguageTag(fileName: String, iso3: String): Boolean {
-        val lower = "." + fileName.substringBeforeLast('.').lowercase()
-            .split('.', '_', '-').takeLastWhile { tag ->
-                tag in setOf("forced", "default", "cc", "sdh") || tag.length in 2..3 ||
-                    tag in setOf("english", "arabic", "spanish", "french", "german", "russian", "hindi", "japanese", "portuguese", "italian", "korean", "chinese", "turkish")
-            }.joinToString(".") + "."
-        val aliases = when (iso3.lowercase()) {
-            "eng" -> listOf(".en.", ".eng.", "english", "_en.", "-en.")
-            "spa" -> listOf(".es.", ".spa.", "spanish", "espanol")
-            "fre" -> listOf(".fr.", ".fre.", ".fra.", "french")
-            "ger" -> listOf(".de.", ".ger.", ".deu.", "german")
-            "ara" -> listOf(".ar.", ".ara.", "arabic")
-            "por" -> listOf(".pt.", ".por.", "portuguese")
-            "ita" -> listOf(".it.", ".ita.", "italian")
-            "rus" -> listOf(".ru.", ".rus.", "russian")
-            "jpn" -> listOf(".ja.", ".jpn.", "japanese")
-            "kor" -> listOf(".ko.", ".kor.", "korean")
-            "chi" -> listOf(".zh.", ".chi.", "chinese")
-            "hin" -> listOf(".hi.", ".hin.", "hindi")
-            "tur" -> listOf(".tr.", ".tur.", "turkish")
-            "dut" -> listOf(".nl.", ".dut.", ".nld.")
-            "pol" -> listOf(".pl.", ".pol.")
-            "ind" -> listOf(".id.", ".ind.")
-            else -> listOf(".$iso3.")
-        }
-        return aliases.any { lower.contains(it) }
+        val expected = canonicalLanguage(iso3) ?: return false
+        return subtitleLanguageTag(fileName) == expected
     }
 
-    private fun tokenJaccard(a: String, b: String): Double {
-        val tA = tokenize(a)
-        val tB = tokenize(b)
-        if (tA.isEmpty() || tB.isEmpty()) return 0.0
-        val intersection = tA.intersect(tB).size.toDouble()
-        val union = tA.union(tB).size.toDouble()
-        return intersection / union
-    }
+    private fun tokenJaccard(a: Set<String>, b: Set<String>): Double =
+        if (a.isEmpty() || b.isEmpty()) 0.0 else a.intersect(b).size.toDouble() / a.union(b).size
+
+    private val diacritic = Regex("""\p{M}+""")
+    private val stylizedSeven = Regex("""(?i)\bse7en\b""")
+    private val titlePunctuation = Regex("""[^\p{L}\p{N}\s]""")
+    private val whitespace = Regex("""\s+""")
+    private val standaloneRoman = Regex("""(?i)(?<=\s)(ii|iii|iv|v|vi|vii|viii|ix|x)$""")
+    private val fillerWords = setOf("the", "and", "of", "in", "to", "for")
+
+    private fun fold(s: String): String = Normalizer.normalize(s.lowercase(Locale.ROOT), Normalizer.Form.NFD)
+        .replace(diacritic, "").replace("ø", "o").replace("æ", "ae").replace("œ", "oe")
+        .replace("ß", "ss").replace("ł", "l").replace("đ", "d")
 
     private fun tokenize(s: String): Set<String> =
-        s.lowercase()
-            .replace(Regex("[^\\p{L}\\p{N}\\s]"), " ")
-            .split(Regex("\\s+"))
-            .filter { (it.length >= 2 || it.all(Char::isDigit)) && it !in setOf("the", "and", "of", "in", "to", "for") }
+        fold(s).replace(editionGeneric) { " " + MediaFilenameParser.normalizeInstallmentNumber(it.groupValues[1]) + " " }
+            .replace(stylizedSeven, "seven")
+            .replace(titlePunctuation, " ").trim()
+            .replace(standaloneRoman) { MediaFilenameParser.normalizeInstallmentNumber(it.value) }
+            .split(whitespace)
+            .filter { it.isNotEmpty() && it !in fillerWords }
             .toSet()
 
     private fun normalizePath(path: String): String =

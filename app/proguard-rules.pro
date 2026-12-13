@@ -9,10 +9,9 @@
 -keep @androidx.room.Entity class *
 -dontwarn androidx.room.paging.**
 
-# Keep Subtitle models, Vault crypto, Coil fetchers & Gson serialization
+# Keep Subtitle models, Coil fetchers & Gson serialization
 -keep class com.vlcxplayer.app.data.subtitle.** { *; }
 -keep class com.vlcxplayer.app.data.media.** { *; }
--keep class com.vlcxplayer.app.data.vault.** { *; }
 -keep class coil.** { *; }
 -keepattributes Signature, *Annotation*, EnclosingMethod, InnerClasses
 

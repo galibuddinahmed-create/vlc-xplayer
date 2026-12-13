@@ -1,43 +1,206 @@
 package com.vlcxplayer.app.data.subtitle
 
+import com.vlcxplayer.app.util.recoverableResult
+import java.io.File
+import java.io.FilterInputStream
+import java.io.InputStream
+import java.text.Normalizer
+import java.util.Locale
+import java.util.zip.CRC32
 import java.util.zip.GZIPInputStream
-import java.util.zip.ZipInputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
 
 internal object SubtitlePack {
-    fun extract(bytes: ByteArray, video: String, language: String): ByteArray {
-        if (bytes.size < 2) return bytes
-        if (bytes[0] == 31.toByte() && bytes[1] == 139.toByte())
-            return GZIPInputStream(bytes.inputStream()).use { SrtParser.readSubtitle(it) }
-        if (bytes[0] != 80.toByte() || bytes[1] != 75.toByte()) return bytes
+    private const val TEXT_LIMIT = 8 * 1024 * 1024
+    private const val ARCHIVE_LIMIT = 32 * 1024 * 1024
+    private const val MAX_ENTRIES = 1_024
+    private const val MAX_NESTED = 12
+    private const val NESTED_BUDGET = ARCHIVE_LIMIT / 2
+    private const val STRONG_RANK = 1_000
+    private val formats = setOf("ass", "ssa", "vtt", "srt", "sbv", "sub", "ttml", "dfxp")
+    private val generic = Regex("""(?i)^(?:\d+[._ -]+)?subtitles?(?:[._ -]+(?:forced|sdh|cc))?$""")
+    private val modifier = Regex("""(?i)(?:^|[._ -])(?:forced|sdh|cc)(?=$|[._ -])""")
+    private val marks = Regex("""\p{M}+""")
+    private val separators = Regex("""[^\p{L}\p{N}]+""")
 
-        val target = MediaFilenameParser.parse(video)
-        var best: ByteArray? = null
-        var high = -1
-        var budget = minOf(32L * 1024 * 1024, maxOf(1024L * 1024, bytes.size * 200L)).toInt()
-        ZipInputStream(bytes.inputStream()).use { zip ->
-            var count = 0
-            while (true) {
-                val entry = zip.nextEntry ?: break
-                require(++count <= 128) { "Too many archive entries" }
-                // Charge even non-subtitle data, since nextEntry also inflates skipped entries.
-                val data = SrtParser.readSubtitle(zip, minOf(8 * 1024 * 1024, budget))
-                budget -= data.size
-                val name = entry.name.substringAfterLast('/')
-                val ext = name.substringAfterLast('.').lowercase()
-                if (data.isEmpty() || ext !in setOf("ass", "ssa", "vtt", "srt")) continue
-                val parsed = MediaFilenameParser.parse(name)
-                if (target.isSeries && parsed.isSeries &&
-                    (parsed.season != target.season || parsed.episode != target.episode)) continue
-                val rank = LocalSubtitleMatcher.scoreLocalSubtitle(video, "", name, "", language).first +
-                    (if (target.isSeries && parsed.isSeries) 500 else 0) +
-                    (if (LocalSubtitleMatcher.matchesLanguageTag(name, language)) 100 else 0) +
-                    (if (ext == "srt") 1 else 0)
-                if (rank > high) {
-                    best = data
-                    high = rank
-                }
+    /** Inspect the actual response rather than trusting a provider's archive flag. */
+    fun readDownload(input: InputStream): ByteArray = readBySignature(input, allowGzip = true)
+
+    private fun readBySignature(input: InputStream, allowGzip: Boolean): ByteArray {
+        val buffered = input.buffered()
+        buffered.mark(8)
+        val header = ByteArray(8)
+        var length = 0
+        while (length < header.size) {
+            val read = buffered.read(header, length, header.size - length)
+            if (read <= 0) break
+            length += read
+        }
+        buffered.reset()
+        val prefix = header.copyOf(length)
+        return SrtParser.readSubtitle(buffered, if (isZip(prefix) || (allowGzip && isGzip(prefix))) ARCHIVE_LIMIT else TEXT_LIMIT)
+    }
+
+    private class Budget(var bytes: Int = ARCHIVE_LIMIT, var entries: Int = 0, var nestedBytes: Int = NESTED_BUDGET)
+    private data class Member(val zip: ZipFile, val entry: ZipEntry, val rank: Int)
+    private data class Nested(val zip: ZipFile, val entry: ZipEntry, val name: String)
+
+    fun extract(
+        bytes: ByteArray,
+        video: String,
+        language: String,
+        cacheDir: File? = null,
+        accepted: (ByteArray) -> Boolean = { true }
+    ): ByteArray {
+        require(bytes.size <= ARCHIVE_LIMIT) { "Subtitle archive is too large" }
+        val gzip = isGzip(bytes)
+        val payload = if (gzip) GZIPInputStream(bytes.inputStream()).use { readBySignature(it, allowGzip = false) } else bytes
+        if (payload.take(6).map { it.toInt() and 0xff } == listOf(82, 97, 114, 33, 26, 7)) {
+            error("RAR subtitle packs are not supported. Choose a ZIP or a single subtitle.")
+        }
+        if (!isZip(payload)) {
+            require(!isGzip(payload) && payload.size <= TEXT_LIMIT) { "Choose a supported subtitle file or ZIP pack." }
+            return payload
+        }
+
+        val opened = mutableListOf<Pair<File, ZipFile>>()
+        fun open(data: ByteArray): ZipFile {
+            val file = File.createTempFile("subtitle_pack_", ".zip", cacheDir)
+            try {
+                file.writeBytes(data)
+                return ZipFile(file).also { opened += file to it }
+            } catch (failure: Exception) {
+                file.delete()
+                throw failure
             }
         }
-        return checkNotNull(best) { "No matching subtitle in this archive" }
+        try {
+            val budget = Budget()
+            val target = MediaFilenameParser.parse(video)
+            val entries = mutableListOf<Member>()
+            val nested = mutableListOf<Nested>()
+            fun scan(zip: ZipFile, prefix: String?, mayNest: Boolean) {
+                require(zip.size() <= MAX_ENTRIES - budget.entries) { "Too many archive entries" }
+                budget.entries += zip.size()
+                for (entry in zip.entries()) {
+                    // Member names are metadata only, never used as filesystem paths.
+                    if (entry.isDirectory || entry.size !in 1L..TEXT_LIMIT.toLong() || entry.name.length > 512) continue
+                    val name = listOfNotNull(prefix, entry.name.replace('\\', '/')).joinToString("/")
+                    if (mayNest && name.endsWith(".zip", true) && nested.size < MAX_NESTED) {
+                        nested += Nested(zip, entry, name.substringBeforeLast('.'))
+                        continue
+                    }
+                    val rank = rankEntry(video, target, name, language) ?: continue
+                    entries += Member(zip, entry, rank)
+                }
+            }
+
+            scan(open(payload), null, mayNest = !gzip)
+            for (inner in nested) {
+                val size = inner.entry.size.toInt()
+                if (size > budget.nestedBytes) continue
+                budget.nestedBytes -= size
+                val data = readMember(inner.zip, inner.entry, budget) ?: continue
+                if (isZip(data)) recoverableResult { scan(open(data), inner.name, mayNest = false) }
+            }
+
+            for ((rank, contenders) in entries.sortedByDescending { it.rank }.groupBy { it.rank }) {
+                var picked: ByteArray? = null
+                for ((zip, entry) in contenders) {
+                    if (rank < STRONG_RANK && entry.size > budget.bytes.toLong()) {
+                        error("This ZIP could not be searched within the subtitle size limit.")
+                    }
+                    val data = readMember(zip, entry, budget) ?: continue
+                    if (!accepted(data)) continue
+                    if (rank >= STRONG_RANK) return data
+                    check(picked == null || picked.contentEquals(data)) {
+                        "This ZIP contains multiple plausible subtitles. Choose a single-file result."
+                    }
+                    picked = data
+                }
+                if (picked != null) return picked
+            }
+        } finally {
+            for ((file, zip) in opened.asReversed()) {
+                recoverableResult { zip.close() }
+                file.delete()
+            }
+        }
+        error("No readable subtitle matching this video and language was found in the ZIP archive.")
     }
+
+    private fun readMember(zip: ZipFile, entry: ZipEntry, budget: Budget): ByteArray? {
+        if (entry.size !in 1L..minOf(budget.bytes, TEXT_LIMIT).toLong()) return null
+        return recoverableResult {
+            var read = 0
+            zip.getInputStream(entry).use { member ->
+                val bounded = object : FilterInputStream(member) {
+                    override fun read(b: ByteArray, off: Int, len: Int): Int {
+                        if (budget.bytes <= 0) return -1
+                        val count = super.read(b, off, minOf(len, budget.bytes))
+                        if (count > 0) {
+                            budget.bytes -= count
+                            read += count
+                        }
+                        return count
+                    }
+                }
+                SrtParser.readSubtitle(bounded, minOf(entry.size.toInt(), budget.bytes))
+            }.also {
+                require(read.toLong() == entry.size)
+                require(CRC32().apply { update(it) }.value == entry.crc)
+            }
+        }.getOrNull()
+    }
+
+    internal fun rankEntry(video: String, name: String, language: String): Int? =
+        rankEntry(video, MediaFilenameParser.parse(video), name, language)
+
+    private fun rankEntry(video: String, target: ParsedMediaQuery, name: String, language: String): Int? {
+        val basename = name.substringAfterLast('/')
+        val ext = basename.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        if (ext !in formats) return null
+        val scoreName = basename.substringBeforeLast('.') + ".srt"
+        val (stem, suffixLanguage) = LocalSubtitleMatcher.archiveNameParts(video, scoreName)
+        val folderLanguage = name.substringBeforeLast('/', "").substringAfterLast('/').takeIf { it.isNotBlank() }
+            ?.let { LocalSubtitleMatcher.subtitleLanguageTag("$it.srt") }
+        val tagged = suffixLanguage ?: folderLanguage
+        val localeName = basename.substringBeforeLast('.')
+        val brazilian = Regex("""(?i)(?:^|[. _-])(?:pt[-_]br|pob)(?:$|[. _-])""").containsMatchIn(localeName)
+        val preferredTag = if (brazilian && suffixLanguage == "por") "pt-br" else tagged
+        val wantsAnyLanguage = language.equals("all", true)
+        val sameLanguage = preferredTag != null && OnlineSubtitleSupport.languageMatches(preferredTag, language)
+        if (tagged != null && !wantsAnyLanguage && !sameLanguage) return null
+        val (score, reason) = LocalSubtitleMatcher.scoreLocalSubtitle(video, "", scoreName, "", language)
+        val special = modifier.containsMatchIn(basename.substringBeforeLast('.'))
+        if (score <= 0) {
+            val genericName = stem.isBlank() || generic.matches(stem)
+            if (!genericName) return null
+            if (target.isSeries) {
+                val folder = name.substringBeforeLast('/', "").replace('/', '.')
+                val scope = MediaFilenameParser.parse("Pack.$folder.mkv")
+                if (!LocalSubtitleMatcher.sameEpisode(target, scope, requireKnownSeason = true)) return null
+            }
+            return (if (sameLanguage) 20 else 10) - if (special) 4 else 0
+        }
+        if (score < LocalSubtitleMatcher.AUTO_ATTACH_THRESHOLD) {
+            // Allow a clearly named match demoted merely by a release qualifier, not a weak fuzzy title.
+            val parsed = MediaFilenameParser.parse("$stem.srt")
+            val certainName = reason.startsWith("Exact Name") || identity(target.cleanTitle) == identity(parsed.cleanTitle)
+            if (!certainName || target.isSeries && !LocalSubtitleMatcher.sameEpisode(target, parsed, requireKnownSeason = true)) {
+                return null
+            }
+            return 100 + score + (if (sameLanguage) 15 else 0) - if (special) 25 else 0
+        }
+        return STRONG_RANK + score - (if (special) 25 else 0) + (if (sameLanguage) 15 else 0) + (if (ext == "srt") 1 else 0)
+    }
+
+    private fun identity(title: String) =
+        separators.replace(marks.replace(Normalizer.normalize(title.lowercase(Locale.ROOT), Normalizer.Form.NFKD), ""), " ").trim()
+
+    private fun isZip(bytes: ByteArray) = bytes.size >= 4 &&
+        bytes[0] == 80.toByte() && bytes[1] == 75.toByte() &&
+        ((bytes[2] == 3.toByte() && bytes[3] == 4.toByte()) || (bytes[2] == 5.toByte() && bytes[3] == 6.toByte()))
+    private fun isGzip(bytes: ByteArray) = bytes.size >= 2 && bytes[0] == 31.toByte() && bytes[1] == 139.toByte()
 }

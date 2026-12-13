@@ -1,5 +1,6 @@
 package com.vlcxplayer.app.data.subtitle
 
+import com.vlcxplayer.app.util.recoverableResult
 import android.content.Context
 import android.net.Uri
 import kotlinx.coroutines.Dispatchers
@@ -25,7 +26,7 @@ object OpenSubtitlesHasher {
         if (uri.scheme.equals("http", true) || uri.scheme.equals("https", true) || uri.scheme.equals("rtsp", true)) {
             return@withContext null
         }
-        runCatching {
+        recoverableResult {
             context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
                 val size = afd.length
                 if (size < 2L * HASH_CHUNK_SIZE) return@use null

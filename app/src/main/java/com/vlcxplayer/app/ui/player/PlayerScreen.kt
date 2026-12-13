@@ -1,5 +1,6 @@
 package com.vlcxplayer.app.ui.player
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
@@ -52,6 +54,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -74,6 +77,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.zIndex
 import com.vlcxplayer.app.data.media.Formatters
 import com.vlcxplayer.app.data.subtitle.LocalSubtitleCandidate
 import com.vlcxplayer.app.data.subtitle.OnlineSubtitleCandidate
@@ -91,6 +95,7 @@ import com.vlcxplayer.app.ui.theme.AccentText
 import com.vlcxplayer.app.ui.theme.XTextPrimary
 import com.vlcxplayer.app.ui.theme.XTextSecondary
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import org.videolan.libvlc.util.VLCVideoLayout
 import kotlin.math.abs
 
@@ -99,21 +104,27 @@ private enum class GestureMode { NONE, BRIGHTNESS, VOLUME, SEEK }
 @Composable
 fun PlayerScreen(
     state: PlayerUiState,
+    playbackPosition: StateFlow<Long>,
+    sleepRemaining: StateFlow<Int?>,
     onAttachVlcLayout: (VLCVideoLayout) -> Unit,
     onBack: () -> Unit,
     onRetry: () -> Unit,
     onToggleControls: () -> Unit,
     onTogglePlayPause: () -> Unit,
-    onSeekTo: (Long) -> Unit,
-    onSeekBy: (Long) -> Unit,
+    onSeekTo: (Long, Long) -> Unit,
+    onSeekBy: (Long, Long) -> Unit,
     onPrevious: () -> Unit,
     onNext: () -> Unit,
+    onCancelUpNext: () -> Unit,
     onToggleLock: () -> Unit,
     onCycleAspectMode: () -> Unit,
     onToggleOrientation: () -> Unit,
     onEnterPip: () -> Unit,
     onOpenSheet: (ActiveSheet) -> Unit,
+    onBrightnessGestureStart: () -> Unit,
     onBrightnessDrag: (Float) -> Float,
+    onResetBrightness: () -> Unit,
+    onVolumeGestureStart: () -> Unit,
     onVolumeDrag: (Float) -> Int,
     onSelectSubtitleTrack: (Int) -> Unit,
     onSelectLocalSubtitle: (LocalSubtitleCandidate) -> Unit,
@@ -127,36 +138,43 @@ fun PlayerScreen(
     onRunAutoCalibration: () -> Unit,
     onAdjustSubDelayBy: (Long) -> Unit,
     onResetSubDelay: () -> Unit,
-    onHearAndSyncCue: (SubtitleCue) -> Unit,
+    onHearAndSyncCue: (SubtitleCue, Long) -> Unit,
     onBakeDelayIntoSrt: () -> Unit,
     onSelectAudioTrack: (Int) -> Unit,
     onAdjustAudioDelayBy: (Long) -> Unit,
     onSelectSpeed: (Float) -> Unit,
     onSelectAspectMode: (AspectMode) -> Unit,
     onSetSleepTimerMinutes: (Int?) -> Unit,
+    onToggleBackgroundAudio: (Boolean) -> Unit,
     onToggleHwDecoding: (Boolean) -> Unit
 ) {
     var containerSize by remember { mutableStateOf(IntSize.Zero) }
-    var gestureMode by remember { mutableStateOf(GestureMode.NONE) }
+    var gestureMode by remember(state.mediaToken) { mutableStateOf(GestureMode.NONE) }
     var brightnessHudValue by remember { mutableFloatStateOf(0.5f) }
     var volumeHudValue by remember { mutableIntStateOf(100) }
-    var seekStartPositionMs by remember { mutableLongStateOf(0L) }
-    var seekDeltaMs by remember { mutableLongStateOf(0L) }
+    var seekStartPositionMs by remember(state.mediaToken) { mutableLongStateOf(0L) }
+    var seekDeltaMs by remember(state.mediaToken) { mutableLongStateOf(0L) }
+    var pendingGestureX by remember(state.mediaToken) { mutableFloatStateOf(0f) }
+    var pendingGestureY by remember(state.mediaToken) { mutableFloatStateOf(0f) }
     var doubleTapFeedback by remember { mutableStateOf<String?>(null) }
 
-    var isScrubbingSlider by remember { mutableStateOf(false) }
-    var sliderPositionMs by remember { mutableFloatStateOf(0f) }
+    var isScrubbingSlider by remember(state.mediaToken) { mutableStateOf(false) }
+    var sliderPositionMs by remember(state.mediaToken) { mutableFloatStateOf(0f) }
 
-    // CRITICAL: Keep latest state references inside pointerInput(Unit) so gesture detection
-    // NEVER cancels or restarts when positionMs ticks!
+    // Restart gesture recognition only when the media identity changes, never on time ticks.
     val latestState by rememberUpdatedState(state)
     val latestContainerSize by rememberUpdatedState(containerSize)
     val latestToggleControls by rememberUpdatedState(onToggleControls)
     val latestTogglePlayPause by rememberUpdatedState(onTogglePlayPause)
     val latestSeekBy by rememberUpdatedState(onSeekBy)
     val latestSeekTo by rememberUpdatedState(onSeekTo)
+    val latestBrightnessGestureStart by rememberUpdatedState(onBrightnessGestureStart)
+    val latestVolumeGestureStart by rememberUpdatedState(onVolumeGestureStart)
     val latestBrightnessDrag by rememberUpdatedState(onBrightnessDrag)
     val latestVolumeDrag by rememberUpdatedState(onVolumeDrag)
+
+    val canSeek = state.isSeekable && state.durationMs > 0L
+    BackHandler(enabled = !state.isInPipMode, onBack = onBack)
 
     LaunchedEffect(doubleTapFeedback) {
         if (doubleTapFeedback != null) {
@@ -184,10 +202,11 @@ fun PlayerScreen(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerInput(Unit) {
+                    .pointerInput(state.mediaToken) {
                         detectTapGestures(
                             onTap = { latestToggleControls() },
                             onDoubleTap = { offset ->
+                                if (latestState.mediaToken != state.mediaToken) return@detectTapGestures
                                 if (latestState.isLocked) {
                                     latestToggleControls()
                                     return@detectTapGestures
@@ -195,32 +214,40 @@ fun PlayerScreen(
                                 val w = latestContainerSize.width.coerceAtLeast(1)
                                 when {
                                     offset.x < w * 0.34f -> {
-                                        latestSeekBy(-10_000L)
-                                        doubleTapFeedback = "−10s"
+                                        if (latestState.isSeekable && latestState.durationMs > 0L) {
+                                            latestSeekBy(-10_000L, state.mediaToken)
+                                            doubleTapFeedback = "−10s"
+                                        }
                                     }
                                     offset.x > w * 0.66f -> {
-                                        latestSeekBy(10_000L)
-                                        doubleTapFeedback = "+10s"
+                                        if (latestState.isSeekable && latestState.durationMs > 0L) {
+                                            latestSeekBy(10_000L, state.mediaToken)
+                                            doubleTapFeedback = "+10s"
+                                        }
                                     }
                                     else -> latestTogglePlayPause()
                                 }
                             }
                         )
                     }
-                    .pointerInput(Unit) {
+                    .pointerInput(state.mediaToken) {
                         detectDragGestures(
                             onDragStart = {
                                 if (latestState.isLocked) {
                                     gestureMode = GestureMode.NONE
                                     return@detectDragGestures
                                 }
-                                seekStartPositionMs = latestState.positionMs
+                                seekStartPositionMs = playbackPosition.value
                                 seekDeltaMs = 0L
+                                pendingGestureX = 0f
+                                pendingGestureY = 0f
                                 gestureMode = GestureMode.NONE
                             },
                             onDragEnd = {
-                                if (gestureMode == GestureMode.SEEK && seekDeltaMs != 0L) {
-                                    latestSeekTo((seekStartPositionMs + seekDeltaMs).coerceAtLeast(0L))
+                                if (gestureMode == GestureMode.SEEK && seekDeltaMs != 0L &&
+                                    latestState.mediaToken == state.mediaToken && latestState.isSeekable
+                                ) {
+                                    latestSeekTo((seekStartPositionMs + seekDeltaMs).coerceAtLeast(0L), state.mediaToken)
                                 }
                                 gestureMode = GestureMode.NONE
                                 seekDeltaMs = 0L
@@ -230,18 +257,28 @@ fun PlayerScreen(
                                 seekDeltaMs = 0L
                             },
                             onDrag = { change, dragAmount ->
-                                if (latestState.isLocked) return@detectDragGestures
+                                if (latestState.isLocked || latestState.mediaToken != state.mediaToken) return@detectDragGestures
                                 change.consume()
                                 val w = latestContainerSize.width.coerceAtLeast(1).toFloat()
                                 val h = latestContainerSize.height.coerceAtLeast(1).toFloat()
 
+                                var x = dragAmount.x
+                                var y = dragAmount.y
                                 if (gestureMode == GestureMode.NONE) {
-                                    if (abs(dragAmount.x) > abs(dragAmount.y) * 1.25f && abs(dragAmount.x) > 5f) {
-                                        gestureMode = GestureMode.SEEK
-                                    } else if (abs(dragAmount.y) > 5f) {
+                                    pendingGestureX += x
+                                    pendingGestureY += y
+                                    x = pendingGestureX
+                                    y = pendingGestureY
+                                    if (abs(x) > abs(y) * 1.25f && abs(x) > 5f) {
+                                        if (latestState.isSeekable && latestState.durationMs > 0L) {
+                                            gestureMode = GestureMode.SEEK
+                                        }
+                                    } else if (abs(y) > 5f) {
                                         gestureMode = if (change.position.x < w / 2f) {
+                                            latestBrightnessGestureStart()
                                             GestureMode.BRIGHTNESS
                                         } else {
+                                            latestVolumeGestureStart()
                                             GestureMode.VOLUME
                                         }
                                     }
@@ -249,16 +286,20 @@ fun PlayerScreen(
 
                                 when (gestureMode) {
                                     GestureMode.BRIGHTNESS -> {
-                                        val delta = -dragAmount.y / (h * 0.65f)
+                                        val delta = -y / (h * 0.65f)
                                         brightnessHudValue = latestBrightnessDrag(delta)
                                     }
                                     GestureMode.VOLUME -> {
-                                        val delta = -dragAmount.y / (h * 0.65f)
+                                        val delta = -y / (h * 0.65f)
                                         volumeHudValue = latestVolumeDrag(delta)
                                     }
                                     GestureMode.SEEK -> {
-                                        val deltaMs = ((dragAmount.x / w) * 90_000f).toLong()
-                                        seekDeltaMs += deltaMs
+                                        val duration = latestState.durationMs.coerceAtLeast(1L)
+                                        val sweep = (duration * 0.25).toLong().coerceIn(30_000L, 900_000L)
+                                            .coerceAtMost(duration)
+                                        val deltaMs = ((x / w) * sweep).toLong()
+                                        seekDeltaMs = (seekDeltaMs + deltaMs)
+                                            .coerceIn(-seekStartPositionMs, (duration - seekStartPositionMs).coerceAtLeast(0L))
                                     }
                                     GestureMode.NONE -> Unit
                                 }
@@ -270,11 +311,16 @@ fun PlayerScreen(
 
         // 3. Buffering Spinner
         if (state.isBuffering && state.errorMessage == null && !state.isInPipMode) {
-            CircularProgressIndicator(
-                color = AccentText,
-                strokeWidth = 3.dp,
-                modifier = Modifier.align(Alignment.Center)
-            )
+            Row(
+                modifier = Modifier.align(Alignment.Center).offset(y = (-62).dp)
+                    .clip(RoundedCornerShape(6.dp)).background(XHudScrim).padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                CircularProgressIndicator(color = AccentText, strokeWidth = 2.dp, modifier = Modifier.size(15.dp))
+                Text(state.bufferingPercent?.let { "Buffering $it%" } ?: "Opening video…",
+                    color = Color.White, fontSize = 12.sp)
+            }
         }
 
         // 4. Error Recovery Card (never gets stuck on a black screen!)
@@ -474,13 +520,13 @@ fun PlayerScreen(
                 }
 
                 // Centered Frosted Cinema Transport Cluster
-                if (!state.isBuffering) {
+                if (state.upNextInSeconds == null) {
                     Row(
                         modifier = Modifier.align(Alignment.Center),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(24.dp)
                     ) {
-                        GlassCircleButton(onClick = { onSeekBy(-10_000L) }, size = 48.dp) {
+                        if (canSeek) GlassCircleButton(onClick = { onSeekBy(-10_000L, state.mediaToken) }, size = 48.dp) {
                             Icon(Icons.Default.FastRewind, contentDescription = "Rewind 10s", tint = Color.White, modifier = Modifier.size(26.dp))
                         }
                         Box(
@@ -493,13 +539,13 @@ fun PlayerScreen(
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = if (state.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                contentDescription = "Play/Pause",
+                                imageVector = if (state.isPlaying || state.waitingForAudioFocus || (state.isBuffering && state.isPlayRequested)) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                contentDescription = if (state.isPlaying || state.waitingForAudioFocus || (state.isBuffering && state.isPlayRequested)) "Pause" else "Play",
                                 tint = Color.White,
                                 modifier = Modifier.size(38.dp)
                             )
                         }
-                        GlassCircleButton(onClick = { onSeekBy(10_000L) }, size = 48.dp) {
+                        if (canSeek) GlassCircleButton(onClick = { onSeekBy(10_000L, state.mediaToken) }, size = 48.dp) {
                             Icon(Icons.Default.FastForward, contentDescription = "Forward 10s", tint = Color.White, modifier = Modifier.size(26.dp))
                         }
                     }
@@ -513,7 +559,8 @@ fun PlayerScreen(
                         .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xE0000000))))
                         .padding(horizontal = 16.dp, vertical = 12.dp)
                 ) {
-                    val effectivePos = if (isScrubbingSlider) sliderPositionMs.toLong() else state.positionMs
+                    val positionMs by playbackPosition.collectAsState()
+                    val effectivePos = if (isScrubbingSlider) sliderPositionMs.toLong() else positionMs
                     val maxDuration = state.durationMs.coerceAtLeast(1L)
 
                     Row(
@@ -528,13 +575,16 @@ fun PlayerScreen(
                         )
                         Slider(
                             value = effectivePos.coerceIn(0L, maxDuration).toFloat(),
+                            enabled = canSeek,
                             onValueChange = {
                                 isScrubbingSlider = true
                                 sliderPositionMs = it
                             },
                             onValueChangeFinished = {
+                                if (isScrubbingSlider && canSeek && latestState.mediaToken == state.mediaToken) {
+                                    onSeekTo(sliderPositionMs.toLong(), state.mediaToken)
+                                }
                                 isScrubbingSlider = false
-                                onSeekTo(sliderPositionMs.toLong())
                             },
                             valueRange = 0f..maxDuration.toFloat(),
                             modifier = Modifier
@@ -568,7 +618,7 @@ fun PlayerScreen(
                         }
 
                         Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                            if (state.hasPrevious) {
+                            if (state.hasPrevious || (canSeek && positionMs > 5_000L)) {
                                 GlassCircleButton(onClick = onPrevious, size = 38.dp) {
                                     Icon(Icons.Default.SkipPrevious, contentDescription = "Previous", tint = Color.White, modifier = Modifier.size(20.dp))
                                 }
@@ -593,6 +643,11 @@ fun PlayerScreen(
             }
         }
 
+        if (!state.isInPipMode && !state.isLocked && state.activeSheet == ActiveSheet.NONE) {
+            SleepNotice(sleepRemaining, state.sleepAtEpisodeEnd, state.controlsVisible,
+                Modifier.align(Alignment.TopCenter).padding(top = 62.dp))
+        }
+
         // 8. Bottom Sheets
         if (state.activeSheet != ActiveSheet.NONE && !state.isInPipMode) {
             Box(
@@ -614,6 +669,7 @@ fun PlayerScreen(
                     when (state.activeSheet) {
                         ActiveSheet.SUBTITLES -> SubtitleSearchAndSyncSheet(
                             state = state,
+                            currentPlaybackPosition = { playbackPosition.value },
                             onClose = { onOpenSheet(ActiveSheet.NONE) },
                             onSelectSubtitleTrack = onSelectSubtitleTrack,
                             onSelectLocalSubtitle = onSelectLocalSubtitle,
@@ -645,7 +701,11 @@ fun PlayerScreen(
                             state = state,
                             onSelectAspectMode = onSelectAspectMode,
                             onSetSleepTimerMinutes = onSetSleepTimerMinutes,
+                            sleepRemaining = sleepRemaining,
+                            onToggleBackgroundAudio = onToggleBackgroundAudio,
                             onToggleHwDecoding = onToggleHwDecoding,
+                            onResetBrightness = onResetBrightness,
+                            onSeekChapter = { onSeekTo(it, state.mediaToken); onOpenSheet(ActiveSheet.NONE) },
                             onClose = { onOpenSheet(ActiveSheet.NONE) }
                         )
                         ActiveSheet.NONE -> Unit
@@ -653,7 +713,31 @@ fun PlayerScreen(
                 }
             }
         }
+        if (!state.isInPipMode) state.upNextInSeconds?.let { seconds ->
+            val compact = state.isLocked || state.activeSheet != ActiveSheet.NONE
+            Row(
+                modifier = Modifier.align(if (compact) Alignment.TopCenter else Alignment.Center)
+                    .zIndex(10f).padding(12.dp).clip(RoundedCornerShape(10.dp))
+                    .background(XHudScrim).padding(horizontal = 12.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("Up next in ${seconds}s", fontWeight = FontWeight.SemiBold, color = Color.White)
+                OutlinedButton(onClick = onCancelUpNext) { Text("Cancel") }
+                if (!compact) Button(onClick = onNext) { Text("Play next") }
+            }
+        }
     }
+}
+
+@Composable
+private fun SleepNotice(remaining: StateFlow<Int?>, atEnd: Boolean, controlsVisible: Boolean, modifier: Modifier) {
+    val seconds by remaining.collectAsState()
+    if (!controlsVisible && (seconds ?: Int.MAX_VALUE) > 15) return
+    val label = seconds?.let { "Sleep: ${it / 60}m ${it % 60}s" }
+        ?: if (atEnd) "Sleep: end of video" else return
+    Text(label, color = Color.White, fontSize = 12.sp,
+        modifier = modifier.clip(RoundedCornerShape(5.dp)).background(XHudScrim).padding(6.dp))
 }
 
 @Composable

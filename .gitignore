@@ -20,3 +20,11 @@ captures/
 # OS files
 .DS_Store
 Thumbs.db
+
+# App signing material never belongs in git (including legacy debug keys).
+*.[kK][eE][yY][sS][tT][oO][rR][eE]
+*.[jJ][kK][sS]
+key.properties
+*.p12
+*.pfx
+.kotlin/

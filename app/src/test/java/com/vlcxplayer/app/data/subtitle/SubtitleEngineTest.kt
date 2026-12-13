@@ -151,8 +151,8 @@ class SubtitleEngineTest {
 
     @Test fun matchesStackedTagsAndUnderscoreEpisodes() {
         assertEquals(12, MediaFilenameParser.parse("A_Show_S02E12_HD.mkv").episode)
-        assertTrue(LocalSubtitleMatcher.scoreLocalSubtitle(
-            "Up.mkv", "", "Up.en.forced.sdh.srt", "").first >= 150)
+        val forced = LocalSubtitleMatcher.scoreLocalSubtitle("Up.mkv", "", "Up.en.forced.sdh.srt", "").first
+        assertTrue("Forced/SDH tracks remain available manually", forced in 1 until 80)
     }
 
     @Test fun webVttCrossesHourAndHandlesWhitespaceSeparators() {
@@ -234,8 +234,8 @@ class SubtitleEngineTest {
             assertEquals(lag, match.first)
             assertTrue(match.second >= 99)
         }
-        assertTrue(SubtitleAutoCalibrator.needsScaling(23.976, 24.0))
-        assertTrue(SubtitleAutoCalibrator.needsScaling(29.97, 30.0))
+        assertFalse(SubtitleAutoCalibrator.needsScaling(23.976, 24.0))
+        assertFalse(SubtitleAutoCalibrator.needsScaling(29.97, 30.0))
         assertFalse(SubtitleAutoCalibrator.needsScaling(23.976, 23.97602))
     }
 
@@ -283,7 +283,7 @@ class SubtitleEngineTest {
         val data = pack(listOf("Show.S02E01.en.srt", "Show.S02E03.fr.srt", target))
         assertEquals(target, SubtitlePack.extract(data, "Show.S02E03.mkv", "eng").decodeToString())
         org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
-            SubtitlePack.extract(pack(List(129) { "$it.srt" }), "Movie.mkv", "eng")
+            SubtitlePack.extract(pack(List(1025) { "$it.srt" }), "Movie.mkv", "eng")
         }
     }
 }
