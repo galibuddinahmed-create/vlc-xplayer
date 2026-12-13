@@ -39,15 +39,13 @@ internal data class VaultBackupHealth(
 internal class VaultBackups(
     context: Context,
     private val dao: VaultDao,
-    profile: VaultProfile? = null,
-    private val wrappingAlias: String? = profile?.keyAlias,
     readConfig: Boolean = true,
     private val subtitleTree: suspend () -> Uri?
 ) {
     private val resolver = context.contentResolver
-    private val legacy = if (profile == null) context.getSharedPreferences("vault_backup_v1", Context.MODE_PRIVATE) else null
-    private val dir = profile?.media ?: File(context.filesDir, "vault")
-    private val store = VaultBackupConfigStore(profile?.backupConfig ?: File(context.noBackupFilesDir, "vault-backup-v2"))
+    private val legacy = context.getSharedPreferences("vault_backup_v1", Context.MODE_PRIVATE)
+    private val dir = File(context.filesDir, "vault")
+    private val store = VaultBackupConfigStore(File(context.noBackupFilesDir, "vault-backup-v2"))
     private var legacyNeedsMigration = false
     private val mutex = Mutex()
     private val grantFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
@@ -55,7 +53,6 @@ internal class VaultBackups(
     private val initialConfig = runCatching {
         if (!readConfig) return@runCatching null
         store.read {
-            val legacy = legacy ?: return@read null
             val tree = legacy.getString("tree", null) ?: return@read null
             val key = checkNotNull(legacy.getString("key", null))
             legacyNeedsMigration = true
@@ -79,15 +76,8 @@ internal class VaultBackups(
     private val folderHealth = MutableStateFlow(VaultBackupHealth(current?.lastVerifiedAtMs ?: 0L))
     val health = folderHealth.asStateFlow()
 
-    private fun wrapBackupKey(key: ByteArray): String =
-        wrappingAlias?.let { VaultCrypto.wrapMasterKeyWithKeystore(key, it) } ?: VaultCrypto.wrapMasterKeyWithKeystore(key)
-
-    private fun unwrapBackupKey(key: String): ByteArray =
-        wrappingAlias?.let { VaultCrypto.unwrapMasterKeyWithKeystore(key, it) } ?: VaultCrypto.unwrapMasterKeyWithKeystore(key)
-
-    /** Called only with a fresh private generation, never with the old Vault DAO or files. */
-    internal suspend fun restoreIntoFreshProfile(tree: Uri, local: ByteArray, secret: ByteArray): Pair<Int, Int> =
-        mutex.withLock { restore(tree, local, secret, emptySet()) }
+    private fun wrapBackupKey(key: ByteArray): String = VaultCrypto.wrapMasterKeyWithKeystore(key)
+    private fun unwrapBackupKey(key: String): ByteArray = VaultCrypto.unwrapMasterKeyWithKeystore(key)
 
     suspend fun refreshHealth() = withContext(Dispatchers.IO) {
         mutex.withLock {
@@ -99,7 +89,7 @@ internal class VaultBackups(
     fun dismissRestoreReminder() { needsBackup.value = false }
 
     private fun migrateLegacyIfNeeded() {
-        val oldPrefs = legacy ?: return
+        val oldPrefs = legacy
         if (initialConfig.isFailure || !oldPrefs.contains("tree")) return
         try {
             if (legacyNeedsMigration) store.commit(current)
@@ -164,7 +154,7 @@ internal class VaultBackups(
         store.commit(next)
         current = next
         legacyNeedsMigration = false
-        legacy?.takeIf { it.contains("tree") }?.let { oldPrefs -> runCatching { oldPrefs.edit().clear().commit() } }
+        legacy.takeIf { it.contains("tree") }?.let { oldPrefs -> runCatching { oldPrefs.edit().clear().commit() } }
         enabled.value = next != null
         checkedIds.value = verifiedIds
         folderHealth.value = if (next == null) VaultBackupHealth()
@@ -537,13 +527,15 @@ internal class VaultBackups(
 
     private fun stagingFileRemoved(file: File): Boolean = runCatching { removePrivateVaultFile(dir, file) }.getOrDefault(false)
 
-    private suspend fun restore(tree: Uri, local: ByteArray, secret: ByteArray, trashedIds: Set<String>): Pair<Int, Int> {
+    private suspend fun restore(tree: Uri, local: ByteArray, secret: ByteArray, trashedIds: Set<String>) {
         val uris = listArchives(tree)
         var restored = 0
         var existing = 0
         var failed = 0
         var rejectedCodes = 0
         val trashMatches = mutableSetOf<String>()
+        var indexedBySize: MutableMap<Long, MutableList<VaultVideoEntity>>? = null
+        val localDigests = mutableMapOf<String, ByteArray?>()
         for ((index, document) in uris.withIndex()) {
             val uri = document.uri
             var metadataAuthenticated = false
@@ -560,16 +552,23 @@ internal class VaultBackups(
                 coroutineContext.ensureActive()
                 val previous = dao.getById(item.id)
                 val job = coroutineContext
-                val oldHash = previous?.let {
-                    try {
-                        VaultArchive.mediaDigest(it, local) { job.ensureActive() }
-                    } catch (e: CancellationException) { throw e }
-                    catch (_: Exception) { null }
+                fun matches(candidate: VaultVideoEntity): Boolean {
+                    if (candidate.sizeBytes != item.sizeBytes) return false
+                    if (!localDigests.containsKey(candidate.id)) {
+                        localDigests[candidate.id] = try {
+                            VaultArchive.mediaDigest(candidate, local) { job.ensureActive() }
+                        } catch (e: CancellationException) { throw e }
+                        catch (_: Exception) { null }
+                    }
+                    return localDigests[candidate.id]?.let { MessageDigest.isEqual(it, expected) } == true
                 }
-                val duplicate = when {
-                    oldHash != null && MessageDigest.isEqual(oldHash, expected) -> item.id
-                    else -> null
-                }
+                // Different phones can assign different IDs to the same bytes.
+                // Never use a filename, size alone, or metadata as proof of a duplicate.
+                val bySize = indexedBySize ?: dao.observeAll().first()
+                    .groupBy { it.sizeBytes }.mapValues { it.value.toMutableList() }.toMutableMap()
+                    .also { indexedBySize = it }
+                val duplicate = if (previous != null && matches(previous)) previous.id
+                    else bySize[item.sizeBytes].orEmpty().firstOrNull(::matches)?.id
                 if (duplicate != null) {
                     if (duplicate in trashedIds) trashMatches += duplicate else existing++
                     continue
@@ -586,7 +585,11 @@ internal class VaultBackups(
                     continue
                 }
                 dir.mkdirs()
-                persistRecovered(uri, item, targetId, local, secret, expected, conflict)
+                val recovered = persistRecovered(uri, item, targetId, local, secret, expected, conflict)
+                val bucket = bySize.getOrPut(recovered.sizeBytes, ::mutableListOf)
+                bucket.removeAll { it.id == recovered.id }
+                bucket.add(recovered)
+                localDigests[recovered.id] = expected
                 restored++
                 needsBackup.value = true
                 // If a missing trashed file was rebuilt, retain the user's trash choice.
@@ -608,13 +611,12 @@ internal class VaultBackups(
                 "This code did not open any backups in the folder. Check its original recovery code. Nothing changed."
             failed == uris.size -> "No files restored. Check the recovery code, free space and backup integrity."
             else -> buildString {
-                append("$restored recovered, $existing already present, $failed unreadable. Backups unchanged.")
+                append("$restored added to this Vault, $existing already present, $failed unreadable. Backups unchanged.")
                 if (trashMatches.isNotEmpty()) {
                     append(" ${trashMatches.size} in Vault trash. Open Trash and choose Restore to vault to show them again.")
                 }
             }
         }
-        return (restored + existing) to failed
     }
 
     private suspend fun persistRecovered(
@@ -625,7 +627,7 @@ internal class VaultBackups(
         secret: ByteArray,
         expected: ByteArray,
         conflict: Boolean
-    ) {
+    ): VaultVideoEntity {
         val unique = UUID.randomUUID().toString()
         val marker = File(dir, "$unique.recovery-pending")
         val video = File(dir, "$unique.vlt")
@@ -656,6 +658,7 @@ internal class VaultBackups(
             publishing = true
             dao.insert(entity)
             marker.delete()
+            return entity
         } finally {
             // If the DB insert was interrupted, a later healthy read reconciles this marker.
             if (!publishing && video.length() - VaultCrypto.HEADER_SIZE != original.sizeBytes &&

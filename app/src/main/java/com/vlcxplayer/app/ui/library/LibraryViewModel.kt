@@ -108,7 +108,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     internal val backups = vaultRepo.backups
     private val vaultRows = app.monitorStorageReads(vaultDao.observeAll(), StorageArea.VAULT).onStart { emit(emptyList()) }
     private val vaultPinState = app.monitorStorageReads(vaultRepo.pinState, StorageArea.VAULT).onStart { emit(false) }
-    private val bin = application.getSharedPreferences(app.vaultTrashPreferencesName, 0)
+    private val bin = application.getSharedPreferences("vault_bin", 0)
     private val removed = MutableStateFlow(bin.getStringSet("ids", emptySet()).orEmpty().toSet())
     internal val trash = combine(vaultRows, removed, vaultRepo.unlockState) { items, ids, open ->
         if (open) items.filter { it.id in ids } else emptyList()
@@ -734,28 +734,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private var sameDeviceRecoveryJob: Job? = null
-    internal fun recoverVaultOnDevice(folder: Uri, pin: String, code: String, onDone: (Int, Int) -> Unit) {
-        if (sameDeviceRecoveryJob?.isActive == true) return
-        sameDeviceRecoveryJob = viewModelScope.launch {
-            try {
-                val result = app.recoverVaultOnDevice(folder, pin, code)
-                onDone(result?.restored ?: 0, result?.unreadable ?: 0)
-            } catch (cancelled: CancellationException) {
-                onDone(0, 0)
-                throw cancelled
-            }
-        }
-    }
-
-    internal fun openRecoveredVault(restored: Int, unreadable: Int) {
-        activeTab.value = LibraryTab.VAULT
-        val skipped = if (unreadable > 0) " $unreadable unreadable." else ""
-        showBanner("$restored files restored.$skipped Unlock with your new PIN, then re-enable automatic backup.")
-    }
-
     fun lockVault() {
-        sameDeviceRecoveryJob?.cancel()
         vaultRepo.lock()
         importJob?.cancel()
         selectedVaultIds.value = emptySet()

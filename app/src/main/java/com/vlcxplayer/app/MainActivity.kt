@@ -36,9 +36,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.repeatOnLifecycle
-import kotlinx.coroutines.flow.filterNotNull
 import com.vlcxplayer.app.data.local.LibraryTab
 import com.vlcxplayer.app.data.media.StreamAddress
 import com.vlcxplayer.app.data.media.VideoItem
@@ -74,14 +71,6 @@ class MainActivity : ComponentActivity() {
     private data class LegacyDeleteAttempt(val removed: Boolean = false, val consent: IntentSender? = null)
     private val pendingDelete = mutableStateOf<DeleteBatch?>(null)
     private var openingVaultPlayer: Boolean = false
-
-    private var recoveredVaultSummary: Pair<Int, Int>? = null
-
-    private fun reloadRecoveredVault(restored: Int, unreadable: Int) {
-        recoveredVaultSummary = restored to unreadable
-        viewModelStore.clear()
-        recreate()
-    }
 
     internal fun pickingVaultFolder() {
         openingVaultPlayer = true
@@ -188,22 +177,6 @@ class MainActivity : ComponentActivity() {
         )
         checkAndRefreshPermission()
         if (savedInstanceState == null) handleIncomingShareIntent(initialIntent)
-        val recoveredCount = savedInstanceState?.getInt("velo.recoveredCount") ?: 0
-        if (recoveredCount > 0) {
-            viewModel.openRecoveredVault(recoveredCount, savedInstanceState?.getInt("velo.recoveredUnreadable") ?: 0)
-        }
-
-        lifecycleScope.launch {
-            repeatOnLifecycle(Lifecycle.State.STARTED) {
-                val app = application as XPlayerApplication
-                app.vaultRecoveryReceipt.filterNotNull().collect { result ->
-                    if (app.consumeVaultRecoveryReceipt(result)) {
-                        reloadRecoveredVault(result.restored, result.unreadable)
-                    }
-                }
-            }
-        }
-
         lifecycleScope.launch {
             viewModel.events.collect { event ->
                 when (event) {
@@ -417,10 +390,6 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
-        recoveredVaultSummary?.let { (restored, unreadable) ->
-            outState.putInt("velo.recoveredCount", restored)
-            outState.putInt("velo.recoveredUnreadable", unreadable)
-        }
         pendingDelete.value?.let { batch ->
             outState.putBundle("public_delete", Bundle().apply {
                 putStringArrayList("uris", ArrayList(batch.uris.map(Uri::toString)))

@@ -29,7 +29,7 @@ import java.util.UUID
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], manifest = Config.NONE, application = XPlayerApplication::class)
 @SQLiteMode(SQLiteMode.Mode.NATIVE)
-class SameDeviceVaultRecoveryTest {
+class VaultMergeRestoreTest {
     private val app: XPlayerApplication get() = RuntimeEnvironment.getApplication() as XPlayerApplication
 
     @Test fun loneOldCiphertextDoesNotBlockPublicLibraryAndCannotCreateNewKey() = runBlocking {
@@ -72,51 +72,66 @@ class SameDeviceVaultRecoveryTest {
         assertArrayEquals(byteArrayOf(1, 2, 3), oldFile.readBytes())
     }
 
-    @Test fun wrongBackupCodeLeavesNoPublishedProfileAndPreservesAllOriginalBytes() = runBlocking {
-        val oldFile = orphan()
+    @Test fun wrongBackupCodeKeepsCurrentVaultAndBackupBytesUnchanged() = runBlocking {
         assertNull(app.verifyStorage())
-        val fixture = backup()
-        val snapshot = fixture.file.readBytes()
-        assertNull(app.recoverVaultOnDevice(fixture.folder, "2468", VaultArchive.newCode()))
-        val profiles = VaultRecoveryProfiles(app)
-        assertNull(profiles.selected())
-        assertTrue(app.vaultRecoveryRequired.value)
-        val root = File(app.noBackupFilesDir, "vault-recovery-profiles")
-        assertTrue(root.list().orEmpty().isEmpty())
-        assertArrayEquals(snapshot, fixture.file.readBytes())
-        assertArrayEquals(byteArrayOf(1, 2, 3), oldFile.readBytes())
+        val local = VaultCrypto.generateRandomAes256Key()
+        try {
+            val current = addLocal(local, UUID.randomUUID().toString(), byteArrayOf(10, 20))
+            val localSnapshot = File(current.encryptedFilePath).readBytes()
+            val fixture = backup()
+            val snapshot = fixture.file.readBytes()
+            val backups = VaultBackups(app, app.vaultDao) { null }
+            backups.run(local, fixture.folder, VaultArchive.newCode(), recover = true, trashedIds = emptySet())
+            assertTrue(backups.message.value.orEmpty().contains("Nothing changed"))
+            assertEquals(listOf(current), app.vaultDao.observeAll().first())
+            assertArrayEquals(localSnapshot, File(current.encryptedFilePath).readBytes())
+            assertArrayEquals(snapshot, fixture.file.readBytes())
+        } finally { local.fill(0) }
     }
 
-    @Test fun authenticatedTreeRestoresIntoPrivateNewDatabaseAndPointerIsSeparate() = runBlocking {
-        val oldFile = orphan()
-        val fixture = backup()
-        val snapshot = fixture.file.readBytes()
-        val profiles = VaultRecoveryProfiles(app)
-        val earlier = profiles.stage()
-        val oldState = File(earlier.root, "preserved").apply { writeText("older profile") }
-        profiles.activate(earlier)
-        val profile = profiles.stage()
-        val db = AppDatabase.build(app, profile.database.absolutePath) { error("Unexpected corruption") }
+    @Test fun restoreMergesIntoCurrentVaultAndPreservesConflictingIdAndName() = runBlocking {
+        assertNull(app.verifyStorage())
         val local = VaultCrypto.generateRandomAes256Key()
-        val secret = VaultArchive.parseCode(fixture.code)
         try {
-            assertEquals(1 to 0, VaultBackups(app, db.vaultDao(), profile) { null }
-                .restoreIntoFreshProfile(fixture.folder, local, secret))
-            assertEquals(earlier, profiles.selected())
-            val restored = requireNotNull(db.vaultDao().getById(fixture.id))
-            val recoveredMedia = File(restored.encryptedFilePath)
-            assertEquals(profile.media.canonicalFile, recoveredMedia.parentFile?.canonicalFile)
-            assertArrayEquals(fixture.clearBytes, VaultCrypto.decryptBytes(recoveredMedia, local))
-            profiles.activate(profile)
-            assertEquals(profile, VaultRecoveryProfiles(app).selected())
-            assertEquals("older profile", oldState.readText())
+            val original = addLocal(local, UUID.randomUUID().toString(), byteArrayOf(10, 20))
+            val originalFile = File(original.encryptedFilePath)
+            val localSnapshot = originalFile.readBytes()
+            val fixture = backup(id = original.id)
+            val snapshot = fixture.file.readBytes()
+            val backups = VaultBackups(app, app.vaultDao) { null }
+            repeat(2) { backups.run(local, fixture.folder, fixture.code, recover = true, trashedIds = emptySet()) }
+            val merged = app.vaultDao.observeAll().first()
+            assertEquals(2, merged.size)
+            assertEquals(original, app.vaultDao.getById(original.id))
+            assertArrayEquals(localSnapshot, originalFile.readBytes())
+            val restored = merged.single { it.id != original.id }
+            val restoredFile = File(restored.encryptedFilePath)
+            assertEquals(originalFile.parentFile, restoredFile.parentFile)
+            assertArrayEquals(fixture.clearBytes, VaultCrypto.decryptBytes(restoredFile, local))
             assertArrayEquals(snapshot, fixture.file.readBytes())
-            assertArrayEquals(byteArrayOf(1, 2, 3), oldFile.readBytes())
-        } finally {
-            secret.fill(0)
-            local.fill(0)
-            db.close()
-        }
+        } finally { local.fill(0) }
+    }
+
+    @Test fun sameBytesOnDifferentPhoneDoNotCreateDuplicateRows() = runBlocking {
+        assertNull(app.verifyStorage())
+        val fixture = backup()
+        val local = VaultCrypto.generateRandomAes256Key()
+        try {
+            val original = addLocal(local, UUID.randomUUID().toString(), fixture.clearBytes)
+            val backups = VaultBackups(app, app.vaultDao) { null }
+            backups.run(local, fixture.folder, fixture.code, recover = true, trashedIds = emptySet())
+            assertNotEquals(original.id, fixture.id)
+            assertEquals(listOf(original), app.vaultDao.observeAll().first())
+            assertTrue(backups.message.value.orEmpty().contains("1 already present"))
+        } finally { local.fill(0) }
+    }
+
+    private suspend fun addLocal(key: ByteArray, id: String, source: ByteArray): VaultVideoEntity {
+        val directory = File(app.filesDir, "vault").apply { mkdirs() }
+        val encrypted = File(directory, "$id.vlt")
+        VaultCrypto.encryptStreamToFile(source.inputStream(), encrypted, key)
+        return VaultVideoEntity(id, "Video", 1000, source.size.toLong(), 640, 320,
+            "video/mp4", encrypted.absolutePath, null, "Test").also { app.vaultDao.insert(it) }
     }
 
     private fun orphan(): File = File(app.filesDir, "vault").apply { mkdirs() }
@@ -124,14 +139,13 @@ class SameDeviceVaultRecoveryTest {
 
     private data class Fixture(val file: File, val code: String, val folder: Uri, val id: String, val clearBytes: ByteArray)
 
-    private fun backup(): Fixture {
+    private fun backup(id: String = UUID.randomUUID().toString()): Fixture {
         val key = VaultCrypto.generateRandomAes256Key()
         val code = VaultArchive.newCode()
         val secret = VaultArchive.parseCode(code)
         val clear = ByteArray(1024) { it.toByte() }
         val source = File(app.cacheDir, "synthetic.vlt")
         val archive = File(app.cacheDir, "backup.velo")
-        val id = UUID.randomUUID().toString()
         try {
             VaultCrypto.encryptStreamToFile(clear.inputStream(), source, key)
             val item = VaultVideoEntity(id, "Video", 1000, clear.size.toLong(), 640, 320,

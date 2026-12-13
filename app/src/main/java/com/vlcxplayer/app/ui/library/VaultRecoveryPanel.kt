@@ -252,7 +252,7 @@ internal fun VaultRecoveryPanel(items: List<VaultVideoEntity>, vm: LibraryViewMo
                         OutlinedButton(onClick = { page = RecoveryPage.TEACH_SETUP }, modifier = Modifier.fillMaxWidth()) {
                             Text(if (enabled) "Change backup folder" else "Set up automatic backup")
                         }
-                        OutlinedButton(onClick = { pick(true) }, modifier = Modifier.fillMaxWidth()) { Text("Recover from folder") }
+                        OutlinedButton(onClick = { pick(true) }, modifier = Modifier.fillMaxWidth()) { Text("Restore from backup") }
                     }
                     RecoveryPage.TEACH_SETUP -> {
                         RecoveryModelExplanation()
@@ -260,6 +260,7 @@ internal fun VaultRecoveryPanel(items: List<VaultVideoEntity>, vm: LibraryViewMo
                     }
                     RecoveryPage.SETUP, RecoveryPage.RECOVER -> {
                         if (current == RecoveryPage.SETUP) RecoveryModelExplanation()
+                        else Text("Restore adds files to this Vault. It keeps your current files and PIN and skips duplicate files.", color = XTextPrimary)
                         if (folderProbe?.appearsLocal == true) {
                             Text("This looks like device storage. Choose a synced folder or a separate drive if you want protection from losing this phone.", color = AccentText)
                         }

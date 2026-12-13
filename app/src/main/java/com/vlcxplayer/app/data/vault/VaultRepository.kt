@@ -64,12 +64,11 @@ class VaultRepository internal constructor(
     private val context: Context,
     private val vaultDao: VaultDao,
     private val prefs: UserPreferences,
-    private val profile: VaultProfile? = null,
     private val available: () -> Boolean = { true },
     private val onKeyUnavailable: () -> Unit = {}
 ) {
     private val vaultFileOperations = Mutex()
-    internal val backups = VaultBackups(context, vaultDao, profile, readConfig = available()) {
+    internal val backups = VaultBackups(context, vaultDao, readConfig = available()) {
         prefs.settings.first().localSubtitleFolderUri.takeIf(String::isNotBlank)?.let(Uri::parse)
     }
 
@@ -116,7 +115,7 @@ class VaultRepository internal constructor(
     }
 
     private val vaultDir: File
-        get() = (profile?.media ?: File(context.filesDir, "vault")).apply { if (!exists()) mkdirs() }
+        get() = File(context.filesDir, "vault").apply { if (!exists()) mkdirs() }
 
     @Volatile
     private var unlockedMasterKey: ByteArray? = null
@@ -132,10 +131,10 @@ class VaultRepository internal constructor(
     internal suspend fun hasConfiguredPin(): Boolean = available() && pinState.first()
 
     private fun wrapVaultKey(key: ByteArray): String =
-        profile?.let { VaultCrypto.wrapMasterKeyWithKeystore(key, it.keyAlias) } ?: VaultCrypto.wrapMasterKeyWithKeystore(key)
+        VaultCrypto.wrapMasterKeyWithKeystore(key)
 
     private fun unwrapVaultKey(wrapped: String): ByteArray =
-        profile?.let { VaultCrypto.unwrapMasterKeyWithKeystore(wrapped, it.keyAlias) } ?: VaultCrypto.unwrapMasterKeyWithKeystore(wrapped)
+        VaultCrypto.unwrapMasterKeyWithKeystore(wrapped)
 
     @Synchronized
     private fun finishUnlock(generation: Long, key: ByteArray): Boolean {
@@ -165,7 +164,7 @@ class VaultRepository internal constructor(
         }.getOrDefault(false)
     }
 
-    private val attempts = context.getSharedPreferences(profile?.attemptsName ?: "vault_attempts", Context.MODE_PRIVATE)
+    private val attempts = context.getSharedPreferences("vault_attempts", Context.MODE_PRIVATE)
     private val pinMutex = kotlinx.coroutines.sync.Mutex()
 
     suspend fun verifyAndUnlock(pin: String): Boolean = pinMutex.withLock {

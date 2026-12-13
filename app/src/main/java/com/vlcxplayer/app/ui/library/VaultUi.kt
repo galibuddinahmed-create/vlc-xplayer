@@ -121,8 +121,7 @@ fun VaultPinPadScreen(
     titleOverride: String? = null,
     subtitleOverride: String? = null,
     onSetupPin: (String, (Boolean) -> Unit) -> Unit,
-    onUnlockPin: (String, (Boolean) -> Unit) -> Unit,
-    onStartSameDeviceRecovery: (() -> Unit)? = null
+    onUnlockPin: (String, (Boolean) -> Unit) -> Unit
 ) {
     val colors = LocalXColors.current
     var entered by remember { mutableStateOf("") }
@@ -278,35 +277,28 @@ fun VaultPinPadScreen(
         }
         Spacer(Modifier.height(72.dp))
     }
-    if (recoveryHelp) RecoveryHelpDialog(isSetupMode, onStartSameDeviceRecovery) { recoveryHelp = false }
+    if (recoveryHelp) RecoveryHelpDialog(isSetupMode) { recoveryHelp = false }
 
 }
 
 @Composable
-private fun RecoveryHelpDialog(setup: Boolean, onStartSameDeviceRecovery: (() -> Unit)?, onClose: () -> Unit) {
+private fun RecoveryHelpDialog(setup: Boolean, onClose: () -> Unit) {
     AlertDialog(
         onDismissRequest = onClose,
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
-        title = { Text(if (setup) "Restore to a new Vault" else "What a recovery code can do") },
+        title = { Text(if (setup) "Restore your backup" else "What a recovery code can do") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("The recovery code opens encrypted backup files. It cannot reset your PIN or unlock the existing Vault.")
                 Text(if (setup)
-                    "Create a new Vault PIN here. Then open Backup & recovery → Recover from folder and select the folder containing your .velo files. Enter that folder’s recovery code."
+                    "Create a new Vault PIN here. Then open Backup & recovery → Restore from backup and select the folder containing your .velo files. Enter that folder’s recovery code."
                 else
-                    "If you have the backup folder and its saved code, set up Velo on another device with a new PIN. Then choose Backup & recovery → Recover from folder. Keep this installation and its local data intact.")
+                    "On the phone where you want to add the backup, unlock its Vault. Then choose Backup & recovery → Restore from backup. Files are added without replacing the current files or PIN.")
                 Text("Your storage account gets you to the files; entering the saved recovery code opens them. Velo has no account and cannot reset this code.")
                 Text("Do not uninstall Velo or clear its storage to try to recover a forgotten PIN.")
             }
         },
-        confirmButton = {
-            if (!setup && onStartSameDeviceRecovery != null) {
-                TextButton(onClick = { onClose(); onStartSameDeviceRecovery() }) { Text("Recover on this device") }
-            } else TextButton(onClick = onClose) { Text("Got it") }
-        },
-        dismissButton = {
-            if (!setup && onStartSameDeviceRecovery != null) TextButton(onClick = onClose) { Text("Not now") }
-        }
+        confirmButton = { TextButton(onClick = onClose) { Text("Got it") } }
     )
 }
 

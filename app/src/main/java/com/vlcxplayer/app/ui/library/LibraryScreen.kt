@@ -218,7 +218,6 @@ fun LibraryScreen(
     val inPublicSelection = state.selectedVideoIds.isNotEmpty()
     var vaultFilter by remember(state.isVaultUnlocked) { mutableStateOf(VaultFilter.ALL) }
     val inVaultSelection = state.selectedVaultIds.isNotEmpty()
-    var voluntaryVaultRecovery by remember(state.activeTab, state.isVaultUnlocked) { mutableStateOf(false) }
     val folderPlaylist = remember(state.selectedFolder?.videos) {
         naturalPlaylist(state.selectedFolder?.videos.orEmpty().map { it.video })
     }
@@ -298,14 +297,13 @@ fun LibraryScreen(
             ) {
                 when {
                     state.activeTab == LibraryTab.VAULT -> {
-                        if (state.vaultRecoveryRequired || voluntaryVaultRecovery) {
-                            SameDeviceVaultRecovery(required = state.vaultRecoveryRequired, onBack = { voluntaryVaultRecovery = false })
+                        if (state.vaultRecoveryRequired) {
+                            VaultUnavailableNotice()
                         } else if (!state.isVaultPinConfigured) {
                             VaultPinPadScreen(
                                 isSetupMode = true,
                                 onSetupPin = onSetupVaultPin,
-                                onUnlockPin = onUnlockVault,
-                                onStartSameDeviceRecovery = { voluntaryVaultRecovery = true }
+                                onUnlockPin = onUnlockVault
                             )
                         } else if (!state.isVaultUnlocked) {
                             VaultPinPadScreen(
