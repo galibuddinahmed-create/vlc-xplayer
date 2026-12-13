@@ -59,7 +59,6 @@ internal class StartupStorageGate(private val activity: ComponentActivity) {
                     // and cancel its scopes before allowing another action.
                     app.storageFailure.filterNotNull().first()
                     ready = false
-                    app.vaultRepository.lock()
                     if (!activity.isFinishing && !activity.isDestroyed) activity.recreate()
                 } else failure = problem
             }
@@ -79,11 +78,10 @@ internal class StartupStorageGate(private val activity: ComponentActivity) {
                         } else {
                             Text("Velo storage is locked", style = MaterialTheme.typography.headlineSmall)
                             Text(
-                                if (problem.area == StorageArea.SETTINGS) "Velo couldn't read its saved settings and Vault key."
-                                else "Velo couldn't open or validate its media and Vault database."
+                                if (problem.area == StorageArea.SETTINGS) "Velo couldn't read its saved settings."
+                                else "Velo couldn't open or validate its playback database."
                             )
                             Text("Velo did not reset its data. Do not clear app storage or uninstall this copy.")
-                            Text("If you have a verified encrypted Vault backup, use its recovery code to restore on a separate device. Keep this installation untouched.")
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 if (!problem.corruption) Button(onClick = { check() }) { Text("Retry") }
                                 TextButton(onClick = { activity.finish() }) { Text("Close") }

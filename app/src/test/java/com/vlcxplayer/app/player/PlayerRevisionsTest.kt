@@ -71,10 +71,9 @@ class PlayerRevisionsTest {
     }
 
     @Test fun privateOrDisabledBackgroundPlaybackCannotUseEvenAnActiveService() {
-        assertFalse(mayPlayInBackground(vault = true, enabled = true, serviceRunning = true))
-        assertFalse(mayPlayInBackground(vault = false, enabled = false, serviceRunning = true))
-        assertFalse(mayPlayInBackground(vault = false, enabled = true, serviceRunning = false))
-        assertTrue(mayPlayInBackground(vault = false, enabled = true, serviceRunning = true))
+        assertFalse(mayPlayInBackground(enabled = false, serviceRunning = true))
+        assertFalse(mayPlayInBackground(enabled = true, serviceRunning = false))
+        assertTrue(mayPlayInBackground(enabled = true, serviceRunning = true))
     }
 
     @Test fun lateEmbeddedTracksExtendBaselineWithoutNegativeControlIds() {

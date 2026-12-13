@@ -80,7 +80,7 @@ internal fun PortableBackupActions(enabled: Boolean, onBusy: (Boolean) -> Unit, 
 
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text("Settings and playback backup", fontSize = 13.sp)
-        Text("The JSON includes filenames and watch positions. It never includes Vault data or recovery codes.",
+        Text("The JSON includes filenames and watch positions. It never includes private media or its credentials.",
             color = XTextSecondary, fontSize = 11.sp)
         OutlinedButton(enabled = enabled, onClick = { exportPrivate = false; exportPrompt = true },
             modifier = Modifier.fillMaxWidth()) { Text("Export saved settings and playback") }

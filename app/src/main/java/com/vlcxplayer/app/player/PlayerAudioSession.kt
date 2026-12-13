@@ -106,7 +106,7 @@ internal class PlayerAudioSession(
     }
 
     fun pipActions(state: PlayerUiState): List<RemoteAction> {
-        if (!transportRegistered || state.isVaultSession || state.uriString.isBlank()) return emptyList()
+        if (!transportRegistered || state.uriString.isBlank()) return emptyList()
         val mayPause = state.isPlaying || state.waitingForAudioFocus || (state.isBuffering && state.isPlayRequested)
         fun action(res: Int, label: String, command: String) =
             RemoteAction(Icon.createWithResource(context, res), label, label, pending(command))
@@ -153,13 +153,12 @@ internal class PlayerAudioSession(
 
     fun update(state: PlayerUiState, visible: Boolean, positionMs: Long) {
         if (closed) return
-        PublicPlaybackService.updatePlaying(transportKey, visible && !state.isVaultSession && state.isPlaying)
-        if (state.isVaultSession || state.uriString.isBlank() || !visible) {
+        PublicPlaybackService.updatePlaying(transportKey, visible && state.isPlaying)
+        if (state.uriString.isBlank() || !visible) {
             if (active) {
                 session.isActive = false
                 active = false
             }
-            if (state.isVaultSession) stopBackground()
             if (metadataTitle != null) {
                 metadataTitle = null
                 metadataDuration = -1L

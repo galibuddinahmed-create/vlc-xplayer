@@ -612,7 +612,7 @@ fun PlayerScreen(
                             GlassCircleButton(onClick = onToggleLock, size = 38.dp) {
                                 Icon(Icons.Default.LockOpen, contentDescription = "Lock", tint = Color.White, modifier = Modifier.size(18.dp))
                             }
-                            if (!state.isVaultSession) GlassCircleButton(onClick = onEnterPip, size = 38.dp) {
+                            GlassCircleButton(onClick = onEnterPip, size = 38.dp) {
                                 Icon(Icons.Default.PictureInPictureAlt, contentDescription = "PiP", tint = Color.White, modifier = Modifier.size(18.dp))
                             }
                         }

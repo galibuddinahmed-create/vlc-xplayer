@@ -33,7 +33,7 @@ class StorageMigrationTest {
         }
         AppDatabase.build(app, "test-v1.db") { error("Unexpected corruption") }.useDatabase { room ->
             val db = room.openHelper.writableDatabase
-            assertEquals(6, db.version)
+            assertEquals(7, db.version)
             db.query("SELECT positionMs,durationMs,externalSubtitlePath,subtitleDelayMs,audioDelayMs,playbackSpeed,lastPlayedAt,completed,hasPlayed FROM playback_states WHERE uriString='partially-watched'").use {
                 assertTrue(it.moveToFirst())
                 assertEquals(250L, it.getLong(0))
@@ -55,21 +55,32 @@ class StorageMigrationTest {
                 assertEquals(listOf(0, 0, 1), (0..2).map(it::getInt))
             }
             assertEquals(1, count(db, "SELECT count(*) FROM stream_history"))
-            assertEquals(0, count(db, "SELECT count(*) FROM vault_videos"))
+            assertEquals(0, count(db, "SELECT count(*) FROM sqlite_master WHERE name='vault_videos'"))
             assertEquals(0, count(db, "SELECT count(*) FROM hidden_playback_history"))
             assertEquals(1, count(db, "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='index_playback_states_lastPlayedAt'"))
         }
     }
 
-    @Test fun migrationFromV2V4AndV5KeepsVaultIndexUnchanged() {
-        for (version in listOf(2, 4, 5)) {
+    @Test fun freshInstallDoesNotCreateRetiredMediaIndex() {
+        AppDatabase.build(app, "fresh-player.db") { error("Unexpected corruption") }.useDatabase { room ->
+            val db = room.openHelper.writableDatabase
+            assertEquals(7, db.version)
+            assertEquals(0, count(db, "SELECT count(*) FROM sqlite_master WHERE name='vault_videos'"))
+            assertEquals(0, count(db, "SELECT count(*) FROM playback_states"))
+        }
+    }
+
+    @Test fun migrationLeavesRetiredMediaIndexUntouched() {
+        for (version in listOf(2, 4, 5, 6)) {
             val filename = "test-v$version.db"
             openLegacy(filename, version) { db ->
+                db.execSQL("INSERT INTO stream_history VALUES ('https://example.invalid/video', 'Saved stream', 800)")
                 db.execSQL("INSERT INTO vault_videos VALUES ('v1', 'Private', 444, 123, 1, 2, 'video/mp4', '/locked.vlt', '/locked.tmb', 'Camera', 321)")
             }
             AppDatabase.build(app, filename) { error("Unexpected corruption") }.useDatabase { room ->
                 val db = room.openHelper.writableDatabase
-                assertEquals(6, db.version)
+                assertEquals(7, db.version)
+                assertEquals(1, count(db, "SELECT count(*) FROM stream_history"))
                 db.query("SELECT id,displayName,encryptedFilePath,encryptedThumbPath,originalFolderName,addedAt FROM vault_videos").use {
                     assertTrue(it.moveToFirst())
                     assertEquals(listOf("v1","Private","/locked.vlt","/locked.tmb","Camera"), (0..4).map(it::getString))
@@ -81,6 +92,7 @@ class StorageMigrationTest {
 
     @Test fun wrongSchemaIdentityDoesNotEraseVaultRows() {
         val name = "foreign-schema.db"
+        openLegacy(name, 6) { }
         AppDatabase.build(app, name) { error("Unexpected physical corruption") }.useDatabase { room ->
             val db = room.openHelper.writableDatabase
             db.execSQL("INSERT INTO vault_videos VALUES ('preserve', 'Private', 1, 1, 1, 2, 'video/mp4', '/vault.vlt', NULL, 'Camera', 1)")
@@ -114,7 +126,7 @@ class StorageMigrationTest {
         assertTrue(failures.any { it == StorageFailure(StorageArea.DATABASE, true) })
     }
 
-    @Test fun corruptPreferencesCannotBeResetOrOverwriteVaultCredentials() = runBlocking {
+    @Test fun corruptPreferencesCannotBeResetOrOverwritten() = runBlocking {
         val original = byteArrayOf(0x80.toByte()) // truncated protobuf varint
         val source = app.preferencesDataStoreFile("xplayer_prefs")
         source.parentFile!!.mkdirs()
@@ -122,7 +134,7 @@ class StorageMigrationTest {
         val failures = mutableListOf<StorageFailure>()
         val prefs = UserPreferences(app) { failures += it }
         assertTrue(runCatching { prefs.verifyStorage() }.exceptionOrNull() is CorruptionException)
-        assertTrue(runCatching { prefs.setVaultCredentials("new salt", "new hash", "new key") }.exceptionOrNull() is CorruptionException)
+        assertTrue(runCatching { prefs.saveSettings(AppSettings(oledDarkMode = false)) }.exceptionOrNull() is CorruptionException)
         assertTrue(failures.all { it == StorageFailure(StorageArea.SETTINGS, true) })
         assertFalse(failures.isEmpty())
         assertArrayEquals(original, source.readBytes())
@@ -159,6 +171,7 @@ class StorageMigrationTest {
                 db.execSQL("CREATE TABLE hidden_playback_history (uriString TEXT NOT NULL PRIMARY KEY)")
                 db.execSQL("INSERT INTO hidden_playback_history VALUES ('kept-hidden')")
             }
+            if (version >= 6) db.execSQL("CREATE INDEX index_playback_states_lastPlayedAt ON playback_states(lastPlayedAt)")
             insertData(db)
             db.version = version
         }

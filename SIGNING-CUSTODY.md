@@ -18,5 +18,4 @@ unless the build uses another Android user home or signing configuration.
 After signing, run `apksigner verify --verbose --print-certs <apk>` and compare
 the signer fingerprint before testing or publishing. Use package
 `com.vlcxplayer.app` and a higher version code. Install as an update without
-uninstalling or clearing storage. Keep a separately verified Velo Vault
-backup and its recovery code: a signing-key backup is not a media backup.
+uninstalling or clearing storage. Before updating from a build with Vault, export any files you want to keep and verify the copies. A signing-key backup is not a media backup.

@@ -25,7 +25,6 @@ enum class SortOrder(val label: String) {
 enum class LibraryTab {
     FOLDERS,
     ALL_VIDEOS,
-    VAULT,
     STREAMS
 }
 
@@ -41,17 +40,11 @@ data class AppSettings(
     val hardwareAcceleration: Boolean = true,
     val isGridView: Boolean = false,
     val sortOrder: SortOrder = SortOrder.DATE_DESC,
-    val vaultPinSalt: String = "",
-    val vaultPinHash: String = "",
-    val vaultWrappedMasterKey: String = "",
     val autoFetchOnlineSubtitles: Boolean = false,
     val subtitleAppearance: SubtitleAppearance = SubtitleAppearance(),
     val autoFetchTitleFallback: Boolean = false,
     val useSeriesPlaybackDefaults: Boolean = false
-) {
-    val isVaultPinConfigured: Boolean
-        get() = vaultPinSalt.isNotBlank() && vaultPinHash.isNotBlank() && vaultWrappedMasterKey.isNotBlank()
-}
+)
 
 class UserPreferences internal constructor(private val store: DataStore<Preferences>) {
     internal constructor(context: Context, report: (StorageFailure) -> Unit) :
@@ -92,9 +85,6 @@ class UserPreferences internal constructor(private val store: DataStore<Preferen
         val GRID_VIEW = booleanPreferencesKey("grid_view")
         val SORT_ORDER = stringPreferencesKey("sort_order")
         val PENDING_PORTABLE_IMPORT = stringPreferencesKey("pending_portable_import_v2")
-        val VAULT_PIN_SALT = stringPreferencesKey("vault_pin_salt")
-        val VAULT_PIN_HASH = stringPreferencesKey("vault_pin_hash")
-        val VAULT_WRAPPED_KEY = stringPreferencesKey("vault_wrapped_master_key")
     }
 
     val settings: Flow<AppSettings> = store.data.map { prefs ->
@@ -120,30 +110,11 @@ class UserPreferences internal constructor(private val store: DataStore<Preferen
             isGridView = prefs[Keys.GRID_VIEW] ?: false,
             sortOrder = runCatching {
                 SortOrder.valueOf(prefs[Keys.SORT_ORDER] ?: SortOrder.DATE_DESC.name)
-            }.getOrDefault(SortOrder.DATE_DESC),
-            vaultPinSalt = prefs[Keys.VAULT_PIN_SALT] ?: "",
-            vaultPinHash = prefs[Keys.VAULT_PIN_HASH] ?: "",
-            vaultWrappedMasterKey = prefs[Keys.VAULT_WRAPPED_KEY] ?: ""
+            }.getOrDefault(SortOrder.DATE_DESC)
         )
     }
 
-    suspend fun setVaultCredentials(salt: String, pinHash: String, wrappedMasterKey: String) {
-        store.edit {
-            it[Keys.VAULT_PIN_SALT] = salt
-            it[Keys.VAULT_PIN_HASH] = pinHash
-            check(it[Keys.VAULT_WRAPPED_KEY].isNullOrBlank())
-            it[Keys.VAULT_WRAPPED_KEY] = wrappedMasterKey
-        }
-    }
-
-    suspend fun updateVaultPinHash(salt: String, pinHash: String) {
-        store.edit {
-            it[Keys.VAULT_PIN_SALT] = salt
-            it[Keys.VAULT_PIN_HASH] = pinHash
-        }
-    }
-
-    /** Saves only fields edited together by Settings; concurrent Vault, grid and sort writes are preserved. */
+    /** Saves only fields edited together by Settings; concurrent grid and sort writes are preserved. */
     suspend fun saveSettings(settings: AppSettings) {
         store.edit {
             it[Keys.OLED_DARK_MODE] = settings.oledDarkMode
@@ -237,7 +208,7 @@ class UserPreferences internal constructor(private val store: DataStore<Preferen
         store.edit { if (it[Keys.PENDING_PORTABLE_IMPORT] == pending) it.remove(Keys.PENDING_PORTABLE_IMPORT) }
     }
 
-    /** Apply settings and durably queue the matching Room import without touching Vault credentials. */
+    /** Apply settings and durably queue the matching Room import without touching unrelated preference keys. */
     internal suspend fun stagePortableImport(
         settings: PortableSettings, extras: PortableExtras?, grantedFolder: String?, pending: String
     ) {

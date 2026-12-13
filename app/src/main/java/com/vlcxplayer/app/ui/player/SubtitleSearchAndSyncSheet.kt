@@ -114,11 +114,11 @@ fun SubtitleSearchAndSyncSheet(
     onBakeDelayIntoSrt: () -> Unit
 ) {
     val colors = LocalXColors.current
-    val tabs = if (state.isVaultSession) listOf(0, 2) else listOf(0, 1, 2)
-    val initialTab = if (state.isVaultSession || state.subtitleTool.activeExternalSrtPath != null ||
+    val tabs = listOf(0, 1, 2)
+    val initialTab = if (state.subtitleTool.activeExternalSrtPath != null ||
         state.subtitleTool.localMatches.isNotEmpty()
     ) 0 else 1
-    var activeTab by remember(state.uriString, state.isVaultSession) { mutableIntStateOf(initialTab) }
+    var activeTab by remember(state.uriString) { mutableIntStateOf(initialTab) }
 
     Surface(
         modifier = Modifier
@@ -142,7 +142,7 @@ fun SubtitleSearchAndSyncSheet(
                 }
             }
 
-            if (!state.isVaultSession && state.subtitleTool.activeExternalSrtPath != null) {
+            if (state.subtitleTool.activeExternalSrtPath != null) {
                 SubtitleExportButton(
                     path = state.subtitleTool.activeExternalSrtPath,
                     sourceName = state.subtitleTool.activeExternalSrtName

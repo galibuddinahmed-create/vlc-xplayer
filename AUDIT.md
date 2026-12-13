@@ -1,5 +1,7 @@
 # Velo 2.2.1 audit follow-up
 
+> Historical audit of the previous app. Vault findings below apply only to builds that still include it.
+
 Baseline [69e11e8](https://github.com/galibuddinahmed-create/vlc-xplayer/tree/69e11e857ba66a66bb6bca45d5dcbc75f483f50d). Each row separates what the source establishes from the changes in 2.3.0. Device-dependent effects require testing with Android storage providers and LibVLC. This is not a security certification.
 
 ## Vault and Android

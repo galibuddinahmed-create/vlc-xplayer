@@ -22,24 +22,6 @@ A modern, ultra-smooth, **OLED pure-black** Android video player powered underne
 
 ## Installation
 
-Get the APK from the [latest release](https://github.com/galibuddinahmed-create/vlc-xplayer/releases/latest) for Android 8.0 or newer. Install over the existing version. Never uninstall, clear storage, or reset your phone to troubleshoot a vault that has no other copy.
+Get the APK from the [latest release](https://github.com/galibuddinahmed-create/vlc-xplayer/releases/latest) for Android 8.0 or newer. Install over the existing version.
 
-## Protect your vault
-
-1. Unlock **Vault** and open **Backup & recovery**. Choose **Set up automatic backup** and pick a dedicated folder using Android's folder picker. A local folder is still on the same phone. For device loss, use a separate drive or a folder that syncs off-device.
-2. Save the recovery code separately in a password manager, then enter it to confirm. Anyone with the code and backup can read your files. Neither the PIN nor Velo can recreate a lost code on a new phone.
-3. Keep Velo open until verification finishes. Check that the count includes every item. If you use sync, also check the remote copy. The app can verify a provider read, but cannot prove a cloud transfer finished.
-4. New imports automatically create a verified copy when the folder is available. If a backup fails or is off, originals remain visible in their original location. Use **Back up & verify** after interruptions, storage changes or a disconnected drive. Keep enough space for both copies.
-5. Before relying on the backup, test recovery on a separate device using a non-sensitive file. Leave the working installation intact.
-
-### Recovery on another phone
-
-Set up a new PIN in Velo 2.3.0 or later. Open **Vault > Backup & recovery > Recover from folder**. Select the folder directly containing the .velo files and enter its recovery code. No original Android key is required. Recovery re-encrypts media locally for normal vault playback, skips identical items, and preserves conflicting copies. Allow free space for the restored files plus temporary space for checking duplicates. Configure automatic backup separately after recovery.
-
-**Trash and retention.** Local deletion moves media to encrypted trash until you explicitly erase it. Backups include trash items. Erasing or unhiding locally leaves separate backups in place. Recovering the folder may bring previously deleted items back into the vault. Changing folders creates a new code. Keep the old code for older copies. Backups contain media, metadata and available thumbnails, excluding player settings, history and external subtitles.
-
-**Storage boundaries.** The Android system backup excludes device-bound vault data, the shared playback database and the preference file containing credentials. Keep your own encrypted copies. A local-only vault still depends on this installation and the Android Keystore. An unreadable source or a lost key cannot be repaired retroactively by enabling backup.
-
-### Backup format
-
-Each file starts with VBB1 and a random 32-byte salt. The recovery code contains 128 random bits and a short transcription checksum. HMAC-SHA-256 derives a per-file key from the secret and salt. AES-256-GCM authenticates a metadata frame and ordered 1 MiB media frames. The reader checks the authenticated size and exact end of stream. No plaintext media staging file is required.
+**Upgrading from a version with Vault?** Before installing the media-player-only update, use your current version to export any Vault files you want to keep and verify that the exported copies open. Export makes those copies visible to other apps; store them somewhere you trust. The update leaves the old encrypted files and backups alone, but it cannot open or restore them. Do not uninstall or clear the current app to install the update.

@@ -158,7 +158,7 @@ class OnlineSubtitleRepository(private val context: Context) {
         )
     }
 
-    /** No automatic requests are made for a Vault session, stream, or ambiguous episode. */
+    /** No automatic requests are made for a stream or ambiguous episode. */
     suspend fun findAutomaticSubtitle(
         videoUri: Uri,
         preferredLanguage: String,

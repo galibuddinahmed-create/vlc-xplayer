@@ -285,14 +285,12 @@ fun MoreOptionsSheet(
                     OptionChip(chapter.title, false, Modifier.fillMaxWidth()) { onSeekChapter(chapter.startMs) }
                 }
             }
-            if (!state.isVaultSession) {
-                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Background audio", color = XTextPrimary, fontSize = 14.sp)
-                        Text("Keep this session playing with the screen off.", color = XTextSecondary, fontSize = 11.sp)
-                    }
-                    Switch(checked = state.backgroundAudio, onCheckedChange = onToggleBackgroundAudio)
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Background audio", color = XTextPrimary, fontSize = 14.sp)
+                    Text("Keep this session playing with the screen off.", color = XTextSecondary, fontSize = 11.sp)
                 }
+                Switch(checked = state.backgroundAudio, onCheckedChange = onToggleBackgroundAudio)
             }
             OptionChip("Use system brightness", false, Modifier.fillMaxWidth(), onResetBrightness)
             Spacer(Modifier.height(6.dp))

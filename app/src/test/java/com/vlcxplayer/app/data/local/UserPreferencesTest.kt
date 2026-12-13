@@ -3,6 +3,8 @@ package com.vlcxplayer.app.data.local
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
 import java.io.IOException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -35,7 +37,8 @@ class UserPreferencesTest {
         prefs.setGridView(true)
         prefs.setSortOrder(SortOrder.NAME_ASC)
         prefs.setLocalSubtitleFolderUri("content://example/folder")
-        prefs.setVaultCredentials("salt", "hash", "wrapped")
+        val retiredKey = stringPreferencesKey("vault_wrapped_master_key")
+        store.edit { it[retiredKey] = "wrapped" }
         val before = store.attempts
 
         prefs.saveSettings(AppSettings(
@@ -57,7 +60,7 @@ class UserPreferencesTest {
         assertTrue(saved.isGridView)
         assertEquals(SortOrder.NAME_ASC, saved.sortOrder)
         assertEquals("content://example/folder", saved.localSubtitleFolderUri)
-        assertEquals("wrapped", saved.vaultWrappedMasterKey)
+        assertEquals("wrapped", store.data.first()[retiredKey])
     }
 
     @Test fun failedSettingsTransactionEmitsNoPartialSnapshot() = runBlocking {

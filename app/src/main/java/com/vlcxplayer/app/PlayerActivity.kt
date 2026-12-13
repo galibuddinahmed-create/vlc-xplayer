@@ -10,14 +10,12 @@ import android.media.AudioManager
 import android.media.session.MediaSession
 import android.os.SystemClock
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.os.CancellationSignal
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.util.Rational
 import android.view.WindowManager
-import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -82,7 +80,6 @@ class PlayerActivity : ComponentActivity() {
         const val EXTRA_START_INDEX = "extra_start_index"
         const val EXTRA_RESUME_EXISTING_HISTORY = "extra_resume_existing_history"
         const val EXTRA_SAVE_NETWORK_STREAM = "extra_save_network_stream"
-        const val EXTRA_IS_VAULT_VIDEO = "extra_is_vault_video"
     }
 
     private lateinit var app: XPlayerApplication
@@ -99,7 +96,6 @@ class PlayerActivity : ComponentActivity() {
     private var playlistUris: List<String> = emptyList()
     private var playlistTitles: List<String> = emptyList()
     private var currentIndex: Int = 0
-    private var isVaultSession: Boolean = false
     private var pickingSubtitle = false
     private var pickerMediaRevision: Long? = null
     private var resumeAfterPicker = false
@@ -199,6 +195,12 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Android may retain a Recents task from before private playback was removed.
+        // Do not treat its stale title or local stream URL as ordinary media.
+        if (intent.getBooleanExtra("extra_is_vault_video", false)) {
+            finish()
+            return
+        }
         storageGate.start { openPlayer(savedInstanceState) }
     }
 
@@ -278,13 +280,13 @@ class PlayerActivity : ComponentActivity() {
             onPlaybackStateChanged = { playing, buffering ->
                 updateScreenAwake(!switchingMedia && playing && !buffering)
                 if (!playing && sleepFadeMultiplier < 1f) applyVolumeFade(1f)
-                if (!switchingMedia && playing && foregroundResumed && backgroundAudioEnabled && !isVaultSession) {
+                if (!switchingMedia && playing && foregroundResumed && backgroundAudioEnabled) {
                     ensureBackgroundAudio()
                 }
                 if (!switchingMedia && playing && !openedForHistory) {
                     openedForHistory = true
                     finishedPlayback = false
-                    historyToken?.takeUnless { isVaultSession || (currentStream != null && !saveNetworkStream) }
+                    historyToken?.takeUnless { (currentStream != null && !saveNetworkStream) }
                         ?.let { app.playbackHistory.markReplayStarted(it) }
                     savePlaybackStateNow(includeStream = true)
                 }
@@ -337,12 +339,8 @@ class PlayerActivity : ComponentActivity() {
             }
         )
 
-        if (rejectPinnedVaultIntent(intent)) {
-            finish()
-            return
-        }
         parseIntentPlaylist(intent)
-        if (!isVaultSession) restoreLocalPlaylist(restoreState)
+        restoreLocalPlaylist(restoreState)
 
         loadMediaJob = lifecycleScope.launch {
             appSettings = try {
@@ -546,12 +544,12 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (intent.getBooleanExtra("extra_is_vault_video", false)) return
         if (!::vlcController.isInitialized) {
             newIntentDuringStorageCheck = true
             setIntent(intent)
             return
         }
-        if (rejectPinnedVaultIntent(intent)) return
         savePlaybackStateNow()
         setIntent(intent)
         episodeSpeed.resetSession()
@@ -565,14 +563,6 @@ class PlayerActivity : ComponentActivity() {
         queuePlaylistLoad()
     }
 
-    private fun rejectPinnedVaultIntent(incoming: Intent): Boolean {
-        if (!incoming.getBooleanExtra(EXTRA_IS_VAULT_VIDEO, false) ||
-            (!isInPictureInPictureMode && !requestingPip && !uiState.value.isInPipMode)
-        ) return false
-        // Don't replace the current intent, title, playback input, or vault session.
-        Toast.makeText(this, "Expand the player before opening a Vault video.", Toast.LENGTH_LONG).show()
-        return true
-    }
 
     private fun queuePlaylistLoad(carryDisabled: Boolean = false, automaticAdvance: Boolean = false) {
         loadMediaJob?.cancel()
@@ -594,7 +584,7 @@ class PlayerActivity : ComponentActivity() {
         hideSystemBars()
         vlcController.setAudioWithoutVideoOutput(false)
         vlcController.setHostPlaybackActive(true)
-        if (backgroundAudioEnabled && !isVaultSession && uiState.value.uriString.isNotBlank()) ensureBackgroundAudio()
+        if (backgroundAudioEnabled && uiState.value.uriString.isNotBlank()) ensureBackgroundAudio()
         updateScreenAwake(uiState.value.isPlaying && !uiState.value.isBuffering)
         resumeAfterSubtitlePicker()
         updateTransportControls()
@@ -635,15 +625,11 @@ class PlayerActivity : ComponentActivity() {
         }
         updateTransportControls()
         super.onStop()
-        if (isVaultSession && !isChangingConfigurations && !isFinishing && !pickingSubtitle) {
-            app.vaultRepository.lock()
-            finish()
-        }
     }
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (::vlcController.isInitialized && !isVaultSession && !isFinishing && !isDestroyed && vlcController.isPlaying) {
+        if (::vlcController.isInitialized && !isFinishing && !isDestroyed && vlcController.isPlaying) {
             enterPipIfSupported()
         }
     }
@@ -652,21 +638,6 @@ class PlayerActivity : ComponentActivity() {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         requestingPip = false
         pipActionSignature = null
-        if (isInPictureInPictureMode && isVaultSession) {
-            // Defensive backstop for a platform-driven PiP transition racing a new intent.
-            switchingMedia = true
-            loadMediaJob?.cancel()
-            if (::vlcController.isInitialized) {
-                vlcController.setHostPlaybackActive(false)
-                vlcController.stopVideoOutput()
-                vlcController.clearInput()
-            }
-            uiState.update { it.copy(title = "", uriString = "", isInPipMode = true,
-                subtitleTool = SubtitleToolState()) }
-            app.vaultRepository.lock()
-            finish()
-            return
-        }
         uiState.update { it.copy(isInPipMode = isInPictureInPictureMode) }
         if (::vlcController.isInitialized) {
             vlcController.setHostPlaybackActive(mayUseAudio())
@@ -677,7 +648,7 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        if (isVaultSession || playlistUris.getOrNull(currentIndex)?.let(::isRestorableMediaStoreUri) != true) return
+        if (playlistUris.getOrNull(currentIndex)?.let(::isRestorableMediaStoreUri) != true) return
         val start = (currentIndex - 25).coerceAtLeast(0)
         val end = (currentIndex + 26).coerceAtMost(playlistUris.size)
         val local = (start until end).filter { isRestorableMediaStoreUri(playlistUris[it]) }
@@ -725,29 +696,7 @@ class PlayerActivity : ComponentActivity() {
     private fun parseIntentPlaylist(intent: Intent) {
         saveNetworkStream = intent.getBooleanExtra(EXTRA_SAVE_NETWORK_STREAM, false)
         resumeExistingHistory = intent.getBooleanExtra(EXTRA_RESUME_EXISTING_HISTORY, false)
-        val nextVaultSession = intent.getBooleanExtra(EXTRA_IS_VAULT_VIDEO, false)
-        if (isVaultSession && !nextVaultSession) {
-            // Keep FLAG_SECURE on this existing window until it closes; its Surface
-            // can retain the previous private frame while a new provider is opening.
-            vlcController.clearInput()
-            app.vaultRepository.lock()
-            // Do not persist the previous private URI during the asynchronous media switch.
-            uiState.update { it.copy(uriString = "", title = "", subtitleTool = SubtitleToolState()) }
-        }
-        isVaultSession = nextVaultSession
-        if (isVaultSession) {
-            // A public foreground service/transport may never outlive a switch to Vault.
-            waitingForAudioFocus = false
-            resumeOnAudioFocus = false
-            if (::audioSession.isInitialized) {
-                audioSession.stopBackground()
-                audioSession.abandon()
-            }
-            if (::vlcController.isInitialized) vlcController.setAudioWithoutVideoOutput(false)
-        }
-        uiState.update { it.copy(isVaultSession = isVaultSession) }
         updateTransportControls()
-        if (isVaultSession) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         val playlist = intent.getStringExtra("velo.playlist")?.let(app::playlist)
         val uris = playlist?.first ?: intent.getStringArrayListExtra(EXTRA_PLAYLIST_URIS)
         val titles = playlist?.second ?: intent.getStringArrayListExtra(EXTRA_PLAYLIST_TITLES)
@@ -780,10 +729,9 @@ class PlayerActivity : ComponentActivity() {
                 title = "", uriString = "", errorMessage = "Choose a video to play.") }
             return
         }
-        val privatePlayback = isVaultSession
-        val stream = if (privatePlayback) null else StreamAddress.parse(rawUri)
+        val stream = StreamAddress.parse(rawUri)
         val uriStr = stream?.url ?: rawUri
-        val permitResume = !privatePlayback && (stream == null || saveNetworkStream || resumeExistingHistory)
+        val permitResume = stream == null || saveNetworkStream || resumeExistingHistory
         val duringRestore = frameworkRestore
         var token = when {
             !permitResume || duringRestore -> null
@@ -830,13 +778,11 @@ class PlayerActivity : ComponentActivity() {
         ) }
         val uri = Uri.parse(uriStr)
         val suppliedTitle = playlistTitles.getOrNull(currentIndex)?.takeIf { it.isNotBlank() }
-        val title = if (privatePlayback) suppliedTitle ?: "Vault video" else (
-            stream?.label ?: suppliedTitle ?: when (uri.scheme) {
-                "content" -> withTimeoutOrNull(3_000L) { queryMediaTitle(uri) }
-                "file" -> uri.lastPathSegment
-                else -> null
-            } ?: "Video"
-        )
+        val title = stream?.label ?: suppliedTitle ?: when (uri.scheme) {
+            "content" -> withTimeoutOrNull(3_000L) { queryMediaTitle(uri) }
+            "file" -> uri.lastPathSegment
+            else -> null
+        } ?: "Video"
         var historyReadFinished = false
         val saved = try {
             withTimeoutOrNull(5_000L) {
@@ -856,7 +802,7 @@ class PlayerActivity : ComponentActivity() {
             null
         }
         val parsed = MediaFilenameParser.parse(title)
-        val scopedSeries = if (appSettings.useSeriesPlaybackDefaults && !isVaultSession && stream == null)
+        val scopedSeries = if (appSettings.useSeriesPlaybackDefaults && stream == null)
             SeriesPlaybackKey.fromFilename(title) else null
         val (series, preferredTracks) = if (scopedSeries == null) null to null else try {
             withTimeoutOrNull(400L) {
@@ -992,7 +938,7 @@ class PlayerActivity : ComponentActivity() {
         val search = searchRevision
         val state = uiState.value
         val uri = Uri.parse(state.uriString)
-        if (!appSettings.autoFetchOnlineSubtitles || isVaultSession || currentStream != null ||
+        if (!appSettings.autoFetchOnlineSubtitles || currentStream != null ||
             uri.scheme !in setOf("content", "file") || !localScanFinished || localMatchViable ||
             trackChoice != null || pendingRestoredTrack != null || state.subtitleTool.activeExternalSrtPath != null ||
             autoEligibleSubtitleRevision != selection || autoAttemptedRevision == media || autoSubtitleJob?.isActive == true ||
@@ -1003,7 +949,7 @@ class PlayerActivity : ComponentActivity() {
         fun stillEligible(): Boolean {
             val current = uiState.value
             return mediaRevision == media && subtitleRevision == selection && searchRevision == search &&
-                !isVaultSession && !switchingMedia && !pickingSubtitle && current.uriString == state.uriString &&
+                !switchingMedia && !pickingSubtitle && current.uriString == state.uriString &&
                 current.subtitleTool.languageIso3 == state.subtitleTool.languageIso3 &&
                 current.subtitleTool.activeExternalSrtPath == null && current.activeSheet != ActiveSheet.SUBTITLES &&
                 !localMatchViable && mayUseAudio() && vlcController.getSubtitleTracks().none { it.id >= 0 }
@@ -1181,7 +1127,7 @@ class PlayerActivity : ComponentActivity() {
         if (switchingMedia) return
         hideControlsJob?.cancel()
         uiState.update { it.copy(activeSheet = sheet) }
-        if (!isVaultSession && sheet == ActiveSheet.SUBTITLES && uiState.value.subtitleTool.candidates.isEmpty() && !uiState.value.subtitleTool.isSearching) {
+        if (sheet == ActiveSheet.SUBTITLES && uiState.value.subtitleTool.candidates.isEmpty() && !uiState.value.subtitleTool.isSearching) {
             runOnlineSubtitleSearch(null)
         }
         if (sheet == ActiveSheet.NONE && uiState.value.isPlaying) {
@@ -1190,7 +1136,7 @@ class PlayerActivity : ComponentActivity() {
     }
 
     private fun runOnlineSubtitleSearch(forcedTitle: TitleMatch?) {
-        if (isVaultSession || switchingMedia) return
+        if (switchingMedia) return
         autoSubtitleJob?.cancel()
         val state = uiState.value
         if (state.uriString.isBlank()) return
@@ -1254,7 +1200,7 @@ class PlayerActivity : ComponentActivity() {
     }
 
     private fun downloadAndApplySubtitle(candidate: OnlineSubtitleCandidate, automatic: Boolean = false) {
-        if (isVaultSession || switchingMedia || (!automatic && candidate !in uiState.value.subtitleTool.candidates)) return
+        if (switchingMedia || (!automatic && candidate !in uiState.value.subtitleTool.candidates)) return
         val revision = beginSubtitleChange()
         val delayRevision = manualDelayEdits.snapshot()
         val state = uiState.value
@@ -1459,7 +1405,7 @@ class PlayerActivity : ComponentActivity() {
     ) {
         val key = activeSeriesKey ?: return
         val uri = uiState.value.uriString.takeIf(String::isNotBlank) ?: return
-        if (switchingMedia || isVaultSession) return
+        if (switchingMedia) return
         lifecycleScope.launch {
             try {
                 if (perFile) app.preferences.updateFileTrackDefaults(uri, change)
@@ -1571,7 +1517,7 @@ class PlayerActivity : ComponentActivity() {
     }
 
     private fun enterPipIfSupported() {
-        if (isVaultSession || switchingMedia || isFinishing || isDestroyed) return
+        if (switchingMedia || isFinishing || isDestroyed) return
         requestingPip = true
         val entered = runCatching { enterPictureInPictureMode(pipParams()) }.getOrDefault(false)
         if (!entered) requestingPip = false
@@ -1638,14 +1584,14 @@ class PlayerActivity : ComponentActivity() {
     }
 
     private fun canKeepBackgroundAudio(): Boolean = ::audioSession.isInitialized && mayPlayInBackground(
-        vault = isVaultSession, enabled = backgroundAudioEnabled, serviceRunning = audioSession.hasBackground()
+        enabled = backgroundAudioEnabled, serviceRunning = audioSession.hasBackground()
     )
 
     private fun mayUseAudio(): Boolean = foregroundResumed ||
-        (!isVaultSession && (isInPictureInPictureMode || requestingPip || canKeepBackgroundAudio()))
+        isInPictureInPictureMode || requestingPip || canKeepBackgroundAudio()
 
     private fun ensureBackgroundAudio(): Boolean {
-        if (isVaultSession || !foregroundResumed || !backgroundAudioEnabled) return false
+        if (!foregroundResumed || !backgroundAudioEnabled) return false
         if (!audioSession.startBackground()) {
             backgroundAudioEnabled = false
             uiState.update { it.copy(backgroundAudio = false) }
@@ -1656,14 +1602,14 @@ class PlayerActivity : ComponentActivity() {
     }
 
     private fun setBackgroundAudio(enabled: Boolean) {
-        if (isVaultSession || !foregroundResumed) return
+        if (!foregroundResumed) return
         backgroundAudioEnabled = enabled
         uiState.update { it.copy(backgroundAudio = enabled) }
         if (enabled) ensureBackgroundAudio() else audioSession.stopBackground()
     }
 
     private fun onTransportCommand(command: String) {
-        if (isVaultSession || !::vlcController.isInitialized) return
+        if (!::vlcController.isInitialized) return
         when (command) {
             PlayerAudioSession.BACKGROUND_ENDED -> {
                 if (!foregroundResumed && !isInPictureInPictureMode) {
@@ -1692,7 +1638,7 @@ class PlayerActivity : ComponentActivity() {
         if (!::audioSession.isInitialized) return
         val state = uiState.value
         audioSession.update(state, mayUseAudio(), playbackPosition.value)
-        if (isInPictureInPictureMode && !isVaultSession) {
+        if (isInPictureInPictureMode) {
             val signature = "${state.isPlaying}:${state.waitingForAudioFocus}:${state.isBuffering}:${state.isPlayRequested}:${state.hasPrevious}:${state.hasNext}:${state.isSeekable}:${state.videoWidth}:${state.videoHeight}"
             if (signature != pipActionSignature) {
                 pipActionSignature = signature
@@ -1869,7 +1815,7 @@ class PlayerActivity : ComponentActivity() {
 
     private fun savePlaybackStateNow(includeStream: Boolean = false) {
         val token = historyToken ?: return
-        if (isVaultSession || switchingMedia || !openedForHistory ||
+        if (switchingMedia || !openedForHistory ||
             (currentStream != null && !saveNetworkStream)
         ) return
         val state = uiState.value

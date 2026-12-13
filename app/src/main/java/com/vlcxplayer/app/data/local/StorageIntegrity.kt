@@ -8,7 +8,7 @@ import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import java.io.File
 
-internal enum class StorageArea { SETTINGS, DATABASE, VAULT }
+internal enum class StorageArea { SETTINGS, DATABASE }
 
 internal data class StorageFailure(val area: StorageArea, val corruption: Boolean)
 
@@ -20,7 +20,7 @@ internal class PreservePreferencesCorruption(
     /** Never returns replacement preferences to DataStore. */
     fun preserveAndThrow(ex: CorruptionException): Nothing {
         // Keep the active file at its original path; a missing file could be
-        // mistaken for a new install and allow an unrelated Vault key.
+        // mistaken for a new install.
         // Keep one private diagnostic copy, never in Android backup or sharing.
         runCatching {
             if (source.isFile && (quarantineDir.isDirectory || quarantineDir.mkdirs())) {
@@ -45,7 +45,7 @@ internal class PreservePreferencesCorruption(
 
 internal fun Context.storageQuarantineDir(): File = File(noBackupFilesDir, "storage-quarantine")
 
-/** AndroidX's default corruption callback deletes the database and sidecars. Never do that to the Vault index. */
+/** AndroidX's default corruption callback deletes the database and sidecars. Do not discard existing playback data. */
 internal class PreserveDatabaseOnCorruption(
     private val report: (StorageFailure) -> Unit
 ) : SupportSQLiteOpenHelper.Factory {

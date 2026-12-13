@@ -20,7 +20,6 @@ class PortableImportJournalTest {
     @Test fun confirmedImportCanResumeAfterInterruptionAndNeverOverwritesExistingEntries() = runBlocking {
         val app: Application = RuntimeEnvironment.getApplication()
         val preferences = UserPreferences(app) { error("Unexpected settings corruption") }
-        preferences.setVaultCredentials("salt", "hash", "wrapped")
         val s = PortableSettings.from(AppSettings(paletteId = "IRIS", subtitleLanguage = "ara"))
         val old = StreamHistoryEntity("https://existing.invalid/video", "Existing", 10)
         val added = StreamHistoryEntity("https://new.invalid/video", "New", 20)
@@ -29,7 +28,6 @@ class PortableImportJournalTest {
         preferences.stagePortableImport(s, PortableExtras("my-key"), null, journal)
         val staged = preferences.settings.first()
         assertEquals("my-key", staged.openSubtitlesApiKey)
-        assertEquals("wrapped", staged.vaultWrappedMasterKey)
         assertNotNull(preferences.pendingPortableImport())
 
         val room = AppDatabase.build(app, "portable-import.db") { error("Unexpected database corruption") }

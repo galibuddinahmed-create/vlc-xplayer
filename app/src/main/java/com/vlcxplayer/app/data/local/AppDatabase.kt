@@ -8,13 +8,12 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
-    entities = [PlaybackStateEntity::class, StreamHistoryEntity::class, VaultVideoEntity::class, HiddenPlaybackHistoryEntity::class],
-    version = 6,
+    entities = [PlaybackStateEntity::class, StreamHistoryEntity::class, HiddenPlaybackHistoryEntity::class],
+    version = 7,
     exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun playbackStateDao(): PlaybackStateDao
-    abstract fun vaultDao(): VaultDao
 
     companion object {
         internal const val DATABASE_NAME = "vlcxplayer.db"
@@ -22,26 +21,7 @@ abstract class AppDatabase : RoomDatabase() {
         private var INSTANCE: AppDatabase? = null
 
         private val MIGRATION_1_2 = object : Migration(1, 2) {
-            override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL(
-                    """
-                    CREATE TABLE IF NOT EXISTS `vault_videos` (
-                        `id` TEXT NOT NULL,
-                        `displayName` TEXT NOT NULL,
-                        `durationMs` INTEGER NOT NULL,
-                        `sizeBytes` INTEGER NOT NULL,
-                        `width` INTEGER NOT NULL,
-                        `height` INTEGER NOT NULL,
-                        `mimeType` TEXT NOT NULL,
-                        `encryptedFilePath` TEXT NOT NULL,
-                        `encryptedThumbPath` TEXT,
-                        `originalFolderName` TEXT NOT NULL,
-                        `addedAt` INTEGER NOT NULL,
-                        PRIMARY KEY(`id`)
-                    )
-                    """.trimIndent()
-                )
-            }
+            override fun migrate(db: SupportSQLiteDatabase) = Unit
         }
 
         private val MIGRATION_2_3 = object : Migration(2, 3) {
@@ -78,10 +58,16 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        // The player no longer models the retired private-media table. Intentionally leave
+        // it untouched on existing installs rather than dropping records to encrypted files.
+        private val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) = Unit
+        }
+
         internal fun build(context: Context, name: String, report: (StorageFailure) -> Unit): AppDatabase =
             Room.databaseBuilder(context.applicationContext, AppDatabase::class.java, name)
                 .openHelperFactory(PreserveDatabaseOnCorruption(report))
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
                 .build()
 
         internal fun getInstance(context: Context, report: (StorageFailure) -> Unit): AppDatabase {

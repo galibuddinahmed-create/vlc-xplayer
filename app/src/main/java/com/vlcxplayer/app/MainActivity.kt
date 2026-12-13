@@ -12,7 +12,6 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.Settings
-import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -30,13 +29,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
-import com.vlcxplayer.app.data.local.LibraryTab
 import com.vlcxplayer.app.data.media.StreamAddress
 import com.vlcxplayer.app.data.media.VideoItem
 import com.vlcxplayer.app.data.media.Formatters
@@ -70,11 +67,6 @@ class MainActivity : ComponentActivity() {
     )
     private data class LegacyDeleteAttempt(val removed: Boolean = false, val consent: IntentSender? = null)
     private val pendingDelete = mutableStateOf<DeleteBatch?>(null)
-    private var openingVaultPlayer: Boolean = false
-
-    internal fun pickingVaultFolder() {
-        openingVaultPlayer = true
-    }
 
     private val storagePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -91,7 +83,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 // Show the player immediately. It looks up the provider name on cancellable I/O.
-                launchPlayer(uri, null, listOf(uri.toString()), emptyList(), 0, isVaultVideo = false)
+                launchPlayer(uri, null, listOf(uri.toString()), emptyList(), 0)
             }
         }
     }
@@ -108,16 +100,6 @@ class MainActivity : ComponentActivity() {
                     )
                 }
                 viewModel.setLocalSubtitleFolderUri(treeUri.toString())
-            }
-        }
-    }
-
-    private val importToVaultLauncher = registerForActivityResult(
-        ActivityResultContracts.OpenMultipleDocuments()
-    ) { uris: List<Uri> ->
-        storageGate.whenReady {
-            if (uris.isNotEmpty()) {
-                viewModel.handleSharedMediaToVault(uris)
             }
         }
     }
@@ -159,11 +141,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val initialIntent = intent
-        storageGate.start { openLibrary(savedInstanceState, initialIntent) }
+        storageGate.start { openLibrary(savedInstanceState) }
     }
 
-    private fun openLibrary(savedInstanceState: Bundle?, initialIntent: Intent) {
+    private fun openLibrary(savedInstanceState: Bundle?) {
         pendingDelete.value = restoreDeleteBatch(savedInstanceState)
         pendingDelete.value?.let { batch ->
             if (batch.step == DeleteStep.LEGACY_DELETE || batch.step == DeleteStep.ANDROID_11_PREPARE) {
@@ -176,48 +157,17 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.BLACK)
         )
         checkAndRefreshPermission()
-        if (savedInstanceState == null) handleIncomingShareIntent(initialIntent)
         lifecycleScope.launch {
             viewModel.events.collect { event ->
                 when (event) {
                     is LibraryOneShotEvent.RequestOsDelete -> requestPublicDelete(event.videos)
                     is LibraryOneShotEvent.ShareVideos -> shareVideoUris(event.uris)
-                    is LibraryOneShotEvent.PlayVaultVideo -> {
-                        openingVaultPlayer = true
-                        launchPlayer(
-                            uri = Uri.parse(event.streamUrl),
-                            title = event.title,
-                            playlistUris = listOf(event.streamUrl),
-                            playlistTitles = listOf(event.title),
-                            startIndex = 0,
-                            isVaultVideo = true
-                        )
-                    }
                 }
             }
         }
 
         setContent {
             val state by viewModel.uiState.collectAsState()
-
-            // Visible Vault file work should not be interrupted by ordinary screen timeout.
-            LaunchedEffect(state.vaultBusyMessage != null) {
-                if (state.vaultBusyMessage != null) {
-                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                } else {
-                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                }
-            }
-
-            // Protect Vault screen against screenshots & Recent Apps thumbnails
-            val shouldBeSecure = state.activeTab == LibraryTab.VAULT
-            LaunchedEffect(shouldBeSecure) {
-                if (shouldBeSecure) {
-                    window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                } else {
-                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                }
-            }
 
             VlcXPlayerTheme(oledDarkMode = state.settings.oledDarkMode, paletteId = state.settings.paletteId) {
                 LibraryScreen(
@@ -240,13 +190,13 @@ class MainActivity : ComponentActivity() {
                         val uris = playlist.map { it.uri.toString() }
                         val titles = playlist.map { it.displayName }
                         val index = playlist.indexOfFirst { it.id == video.id }.coerceAtLeast(0)
-                        launchPlayer(video.uri, video.displayName, uris, titles, index, isVaultVideo = false)
+                        launchPlayer(video.uri, video.displayName, uris, titles, index)
                     },
                     onResumeWatched = { item ->
                         val stream = StreamAddress.parse(item.uriString)
                         val uri = Uri.parse(item.uriString)
                         if (stream == null) {
-                            launchPlayer(uri, item.title, listOf(item.uriString), listOf(item.title), 0, isVaultVideo = false)
+                            launchPlayer(uri, item.title, listOf(item.uriString), listOf(item.title), 0)
                         } else {
                             lifecycleScope.launch {
                                 val remembered = try {
@@ -257,7 +207,7 @@ class MainActivity : ComponentActivity() {
                                     false
                                 }
                                 launchPlayer(uri, stream.label, listOf(stream.url), listOf(stream.label),
-                                    0, isVaultVideo = false, saveNetworkStream = remembered, resumeExistingHistory = true)
+                                    0, saveNetworkStream = remembered, resumeExistingHistory = true)
                             }
                         }
                     },
@@ -270,27 +220,6 @@ class MainActivity : ComponentActivity() {
                     onShareSelected = viewModel::shareSelectedVideos,
                     onDeleteSingle = { v -> viewModel.requestDeleteVideos(listOf(v)) },
                     onDeleteSelected = viewModel::requestDeleteSelectedVideos,
-                    onEncryptSingle = { v -> viewModel.requestEncryptVideos(listOf(v)) },
-                    onEncryptSelected = viewModel::requestEncryptSelectedVideos,
-                    onSetupVaultPin = viewModel::setupVaultPin,
-                    onDismissPinSetupModal = viewModel::dismissPinSetupModal,
-                    onUnlockVault = viewModel::unlockVault,
-                    onLockVault = viewModel::lockVault,
-                    onChangeVaultPin = viewModel::changeVaultPin,
-                    onToggleVaultSelect = viewModel::toggleVaultSelection,
-                    onSelectAllVault = viewModel::selectAllVaultVideos,
-                    onPlayVaultVideo = viewModel::playVaultVideo,
-                    onRestoreVault = viewModel::restoreVaultVideos,
-                    onAcknowledgeImportResult = viewModel::acknowledgeImportResult,
-                    onCancelVaultImport = viewModel::cancelVaultImport,
-                    onDeleteVaultSingle = { item -> viewModel.deleteVaultVideos(listOf(item)) },
-                    onDeleteVaultSelected = viewModel::deleteSelectedVaultVideos,
-                    onLoadVaultThumb = { item -> viewModel.loadVaultThumb(item) },
-                    onLoadVaultFullPhoto = { item -> viewModel.loadVaultFullPhoto(item) },
-                    onImportToVault = {
-                        openingVaultPlayer = true
-                        importToVaultLauncher.launch(arrayOf("image/*", "video/*"))
-                    },
                     onPlayStream = { url, title, remember ->
                         val address = StreamAddress.parse(url)
                         if (address == null) {
@@ -298,7 +227,7 @@ class MainActivity : ComponentActivity() {
                         } else {
                             val cleanTitle = title.trim().ifBlank { address.label }
                             launchPlayer(Uri.parse(address.url), cleanTitle, listOf(address.url), listOf(cleanTitle),
-                                0, isVaultVideo = false, saveNetworkStream = remember)
+                                0, saveNetworkStream = remember)
                         }
                     },
                     onDeleteStream = viewModel::deleteStream,
@@ -317,7 +246,7 @@ class MainActivity : ComponentActivity() {
                                 val known = Formatters.formatFileSize(batch.totalBytes)
                                 Text(if (batch.hasUnknownSize) "$known known; some sizes unavailable" else "$known total")
                                 Text(if (batch.trash) "These files can be recovered from your phone’s trash while Android retains them."
-                                    else "This permanently deletes these videos. A Vault copy, if any, is untouched.")
+                                    else "This permanently deletes these videos.")
                                 LazyColumn(Modifier.heightIn(max = 222.dp)) {
                                     items(batch.names) { name -> Text("• $name", maxLines = 2, overflow = TextOverflow.Ellipsis) }
                                 }
@@ -337,56 +266,9 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        storageGate.whenReady { handleIncomingShareIntent(intent) }
-    }
-
-    private fun handleIncomingShareIntent(intent: Intent?) {
-        if (intent == null) return
-        val action = intent.action
-        val mime = intent.type
-        when (action) {
-            Intent.ACTION_SEND -> {
-                val uri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-                } else {
-                    @Suppress("DEPRECATION")
-                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
-                }
-                if (uri != null) {
-                    viewModel.handleSharedMediaToVault(listOf(uri), mime)
-                    intent.action = null
-                }
-            }
-            Intent.ACTION_SEND_MULTIPLE -> {
-                val uris: List<Uri> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java) ?: emptyList()
-                } else {
-                    @Suppress("DEPRECATION")
-                    intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM) ?: emptyList()
-                }
-                if (uris.isNotEmpty()) {
-                    viewModel.handleSharedMediaToVault(uris, mime)
-                    intent.action = null
-                }
-            }
-        }
-    }
-
     override fun onResume() {
         super.onResume()
-        openingVaultPlayer = false
         if (storageGate.ready) checkAndRefreshPermission()
-    }
-
-    override fun onStop() {
-        super.onStop()
-        // Auto-lock Private Vault when app moves to background (unless launching Vault Player!)
-        if (storageGate.ready && !isChangingConfigurations && !openingVaultPlayer) {
-            viewModel.lockVault()
-        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -628,7 +510,6 @@ class MainActivity : ComponentActivity() {
         playlistUris: List<String>,
         playlistTitles: List<String>,
         startIndex: Int,
-        isVaultVideo: Boolean,
         saveNetworkStream: Boolean = false,
         resumeExistingHistory: Boolean = false
     ) {
@@ -640,7 +521,6 @@ class MainActivity : ComponentActivity() {
                 putExtra("velo.playlist", token)
             }
             putExtra(PlayerActivity.EXTRA_START_INDEX, startIndex)
-            putExtra(PlayerActivity.EXTRA_IS_VAULT_VIDEO, isVaultVideo)
             putExtra(PlayerActivity.EXTRA_SAVE_NETWORK_STREAM, saveNetworkStream)
             putExtra(PlayerActivity.EXTRA_RESUME_EXISTING_HISTORY, resumeExistingHistory)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)

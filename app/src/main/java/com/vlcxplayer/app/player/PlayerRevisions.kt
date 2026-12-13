@@ -58,8 +58,8 @@ internal class EpisodeSpeed {
     fun resetSession() { sessionSpeed = null }
 }
 
-internal fun mayPlayInBackground(vault: Boolean, enabled: Boolean, serviceRunning: Boolean): Boolean =
-    !vault && enabled && serviceRunning
+internal fun mayPlayInBackground(enabled: Boolean, serviceRunning: Boolean): Boolean =
+    enabled && serviceRunning
 
 internal fun embeddedIdsFromSource(baseline: Set<Int>, sourceTextTrackIds: Iterable<Int>): Set<Int> =
     baseline + sourceTextTrackIds.filter { it >= 0 }

@@ -1,13 +1,7 @@
 package com.vlcxplayer.app.ui.library
 
-import android.Manifest
-import android.content.pm.PackageManager
-import android.graphics.Bitmap
-import android.os.Build
 import android.net.Uri
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -53,7 +47,6 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
@@ -61,8 +54,6 @@ import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -72,7 +63,6 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material.icons.filled.Wifi
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -106,9 +96,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.DialogProperties
-import androidx.compose.ui.window.SecureFlagPolicy
-import androidx.core.content.ContextCompat
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import coil3.request.crossfade
@@ -118,7 +105,6 @@ import com.vlcxplayer.app.data.local.LibraryTab
 import com.vlcxplayer.app.data.local.PlaybackStateEntity
 import com.vlcxplayer.app.data.local.SortOrder
 import com.vlcxplayer.app.data.local.StreamHistoryEntity
-import com.vlcxplayer.app.data.local.VaultVideoEntity
 import com.vlcxplayer.app.data.media.Formatters
 import com.vlcxplayer.app.data.media.StreamAddress
 import com.vlcxplayer.app.data.media.VideoThumbRequest
@@ -130,7 +116,6 @@ import com.vlcxplayer.app.ui.theme.XBadgeBg
 import com.vlcxplayer.app.ui.theme.SecondaryAccent
 import com.vlcxplayer.app.ui.theme.XGlassBorder
 import com.vlcxplayer.app.ui.theme.XGlassPill
-import com.vlcxplayer.app.ui.theme.XGreenSuccess
 import com.vlcxplayer.app.ui.theme.AccentFill
 import com.vlcxplayer.app.ui.theme.AccentText
 import com.vlcxplayer.app.ui.theme.AccentTint
@@ -173,24 +158,6 @@ fun LibraryScreen(
     onShareSelected: () -> Unit,
     onDeleteSingle: (VideoItem) -> Unit,
     onDeleteSelected: () -> Unit,
-    onEncryptSingle: (VideoItem) -> Unit,
-    onEncryptSelected: () -> Unit,
-    onSetupVaultPin: (String, (Boolean) -> Unit) -> Unit,
-    onDismissPinSetupModal: () -> Unit,
-    onUnlockVault: (String, (Boolean) -> Unit) -> Unit,
-    onLockVault: () -> Unit,
-    onChangeVaultPin: (String, String, String, (Boolean) -> Unit) -> Unit,
-    onToggleVaultSelect: (String) -> Unit,
-    onSelectAllVault: (Set<String>) -> Unit,
-    onPlayVaultVideo: (VaultVideoEntity) -> Unit,
-    onRestoreVault: (List<VaultVideoEntity>) -> Unit,
-    onAcknowledgeImportResult: (String) -> Unit,
-    onCancelVaultImport: () -> Unit,
-    onDeleteVaultSingle: (VaultVideoEntity) -> Unit,
-    onDeleteVaultSelected: () -> Unit,
-    onLoadVaultThumb: suspend (VaultVideoEntity) -> Bitmap?,
-    onLoadVaultFullPhoto: suspend (VaultVideoEntity) -> Bitmap?,
-    onImportToVault: () -> Unit,
     onPlayStream: (url: String, title: String, remember: Boolean) -> Unit,
     onDeleteStream: (String) -> Unit,
     onSaveSettings: (AppSettings, (Boolean) -> Unit) -> Unit
@@ -199,25 +166,7 @@ fun LibraryScreen(
     var sortMenuOpen by remember { mutableStateOf(false) }
     var settingsOpen by remember { mutableStateOf(false) }
     var historyExpanded by remember { mutableStateOf(false) }
-    var confirmBulkVaultDelete by remember { mutableStateOf(false) }
-    val context = LocalContext.current
-    var confirmExport by remember(state.isVaultUnlocked) { mutableStateOf<List<VaultVideoEntity>>(emptyList()) }
-    var awaitingExportPermission by remember(state.isVaultUnlocked) { mutableStateOf<List<VaultVideoEntity>>(emptyList()) }
-    var exportPermissionError by remember { mutableStateOf<String?>(null) }
-    val exportPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        val approved = awaitingExportPermission
-        awaitingExportPermission = emptyList()
-        if (granted && state.isVaultUnlocked && approved.isNotEmpty()) onRestoreVault(approved)
-        else exportPermissionError = if (granted) {
-            "Nothing was exported. Unlock Vault and confirm the export again."
-        } else {
-            "Nothing was exported. Gallery write permission is required on this Android version."
-        }
-    }
-
     val inPublicSelection = state.selectedVideoIds.isNotEmpty()
-    var vaultFilter by remember(state.isVaultUnlocked) { mutableStateOf(VaultFilter.ALL) }
-    val inVaultSelection = state.selectedVaultIds.isNotEmpty()
     val folderPlaylist = remember(state.selectedFolder?.videos) {
         naturalPlaylist(state.selectedFolder?.videos.orEmpty().map { it.video })
     }
@@ -232,9 +181,9 @@ fun LibraryScreen(
         else -> "All videos · current sort"
     }
 
-    BackHandler(enabled = inPublicSelection || inVaultSelection || state.selectedFolder != null || state.isSearchActive) {
+    BackHandler(enabled = inPublicSelection || state.selectedFolder != null || state.isSearchActive) {
         when {
-            inPublicSelection || inVaultSelection -> onClearSelection()
+            inPublicSelection -> onClearSelection()
             state.isSearchActive -> onToggleSearch(false)
             state.selectedFolder != null -> onCloseFolder()
         }
@@ -257,13 +206,6 @@ fun LibraryScreen(
                     onCancel = onClearSelection,
                     onSelectAll = onSelectAllVideos
                 )
-                inVaultSelection -> SelectionHeader(
-                    count = state.selectedVaultIds.size,
-                    onCancel = onClearSelection,
-                    onSelectAll = {
-                        onSelectAllVault(state.vaultVideos.filter(vaultFilter::includes).map { it.id }.toSet())
-                    }
-                )
                 else -> VeloHeader(
                     state = state,
                     sortMenuOpen = sortMenuOpen,
@@ -280,7 +222,7 @@ fun LibraryScreen(
                 )
             }
 
-            if (state.usingSeparatePublicStorage && state.activeTab != LibraryTab.VAULT) {
+            if (state.usingSeparatePublicStorage) {
                 Text("Some saved settings or history could not be read. They were kept; new activity can use separate storage.",
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
                     color = XTextSecondary, fontSize = 12.sp)
@@ -296,42 +238,6 @@ fun LibraryScreen(
                     .weight(1f)
             ) {
                 when {
-                    state.activeTab == LibraryTab.VAULT -> {
-                        if (state.vaultRecoveryRequired) {
-                            VaultUnavailableNotice()
-                        } else if (!state.isVaultPinConfigured) {
-                            VaultPinPadScreen(
-                                isSetupMode = true,
-                                onSetupPin = onSetupVaultPin,
-                                onUnlockPin = onUnlockVault
-                            )
-                        } else if (!state.isVaultUnlocked) {
-                            VaultPinPadScreen(
-                                isSetupMode = false,
-                                onSetupPin = onSetupVaultPin,
-                                onUnlockPin = onUnlockVault
-                            )
-                        } else {
-                            VaultUnlockedGallery(
-                                activeFilter = vaultFilter,
-                                onFilter = { next ->
-                                    if (next != vaultFilter) onClearSelection()
-                                    vaultFilter = next
-                                },
-                                items = state.vaultVideos,
-                                selectedIds = state.selectedVaultIds,
-                                onToggleSelect = onToggleVaultSelect,
-                                onPlayVaultVideo = onPlayVaultVideo,
-                                onRestoreSingle = { confirmExport = listOf(it) },
-                                onDeleteSingle = onDeleteVaultSingle,
-                                onLoadThumb = onLoadVaultThumb,
-                                onLoadFullPhoto = onLoadVaultFullPhoto,
-                                onLockNow = onLockVault,
-                                onImportPhotosOrVideos = onImportToVault,
-                                onChangePin = onChangeVaultPin
-                            )
-                        }
-                    }
                     state.activeTab == LibraryTab.STREAMS -> {
                         NetworkStreamTab(
                             streams = state.streamHistory,
@@ -382,7 +288,6 @@ fun LibraryScreen(
                                                 onToggleSelect = onToggleVideoSelect,
                                                 onVideoClick = { video -> onPlayVideo(video, playbackQueue.ifEmpty { listOf(video) }) },
                                                 onShareSingle = onShareSingle,
-                                                onEncryptSingle = onEncryptSingle,
                                                 onDeleteSingle = onDeleteSingle
                                             )
                                         }
@@ -474,22 +379,7 @@ fun LibraryScreen(
                         .padding(bottom = 16.dp),
                     actions = listOf(
                         BulkActionSpec(Icons.Default.Share, "Share", XTextPrimary, onShareSelected),
-                        BulkActionSpec(Icons.Default.Lock, "Copy to Vault", SecondaryAccent, onEncryptSelected),
                         BulkActionSpec(Icons.Default.Delete, "Delete", XRedDanger, onDeleteSelected)
-                    )
-                )
-            }
-            inVaultSelection -> {
-                BulkActionDock(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .navigationBarsPadding()
-                        .padding(bottom = 16.dp),
-                    actions = listOf(
-                        BulkActionSpec(Icons.Default.LockOpen, "Unhide", XGreenSuccess, {
-                            confirmExport = state.vaultVideos.filter { it.id in state.selectedVaultIds }
-                        }),
-                        BulkActionSpec(Icons.Default.DeleteForever, "Delete", XRedDanger) { confirmBulkVaultDelete = true }
                     )
                 )
             }
@@ -505,127 +395,6 @@ fun LibraryScreen(
             }
         }
     }
-
-    if (state.isVaultUnlocked && confirmExport.isNotEmpty()) {
-        val approved = confirmExport
-        val destinations = if (Build.VERSION.SDK_INT < 29) {
-            "your phone’s Gallery"
-        } else {
-            listOfNotNull("Pictures/Velo Restored".takeIf { approved.any { it.isImage } },
-                "Movies/Velo Restored".takeIf { approved.any { !it.isImage } }).joinToString(" and ")
-        }
-        AlertDialog(
-            onDismissRequest = { confirmExport = emptyList() },
-            properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
-            containerColor = colors.surface,
-            title = { Text("Export to Gallery?", color = XTextPrimary) },
-            text = {
-                Text("Export ${approved.size} private file(s) to $destinations? They will be visible outside Vault. " +
-                    "Encrypted copies move to Vault trash only after export is verified.", color = XTextSecondary)
-            },
-            confirmButton = {
-                Button(onClick = {
-                    confirmExport = emptyList()
-                    if (Build.VERSION.SDK_INT < 29 && ContextCompat.checkSelfPermission(
-                            context, Manifest.permission.WRITE_EXTERNAL_STORAGE
-                        ) != PackageManager.PERMISSION_GRANTED
-                    ) {
-                        awaitingExportPermission = approved
-                        exportPermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                    } else {
-                        onRestoreVault(approved)
-                    }
-                }) { Text("Export to Gallery") }
-            },
-            dismissButton = { TextButton(onClick = { confirmExport = emptyList() }) { Text("Cancel") } }
-        )
-    }
-    exportPermissionError?.let { error ->
-        AlertDialog(
-            onDismissRequest = { exportPermissionError = null },
-            title = { Text("Gallery export not started") },
-            text = { Text(error) },
-            confirmButton = { TextButton(onClick = { exportPermissionError = null }) { Text("Done") } }
-        )
-    }
-    state.importNotice?.takeIf {
-        state.vaultBusyMessage == null && !state.showPinSetupModal && exportPermissionError == null && !settingsOpen
-    }?.let { notice ->
-        AlertDialog(
-            onDismissRequest = { onAcknowledgeImportResult(notice.id) },
-            properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
-            containerColor = colors.surface,
-            title = { Text("Vault file operation", color = XTextPrimary) },
-            text = { Text(notice.message, color = XTextSecondary) },
-            confirmButton = { TextButton(onClick = { onAcknowledgeImportResult(notice.id) }) { Text("Done") } }
-        )
-    }
-
-    // Encryption / Decryption Progress Modal
-    state.vaultBusyMessage?.let { msg ->
-        AlertDialog(
-            onDismissRequest = {},
-            containerColor = colors.surface,
-            properties = DialogProperties(dismissOnBackPress = false, dismissOnClickOutside = false,
-                securePolicy = SecureFlagPolicy.SecureOn),
-            title = { Text("Velo Vault", color = XTextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp) },
-            text = {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(14.dp)
-                ) {
-                    CircularProgressIndicator(color = AccentText, strokeWidth = 2.5.dp, modifier = Modifier.size(24.dp))
-                    Text(msg, color = XTextSecondary, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                }
-            },
-            confirmButton = {
-                if (msg.startsWith("Copying") || msg.startsWith("Verifying backup for")) {
-                    TextButton(onClick = onCancelVaultImport) { Text("Cancel this batch") }
-                }
-            }
-        )
-    }
-
-    // First-time Vault PIN Setup Modal (triggered if encrypting before setting a PIN)
-    if (state.showPinSetupModal) {
-        VaultPinSetupDialog(
-            onDismiss = onDismissPinSetupModal,
-            onSetupPin = onSetupVaultPin
-        )
-    }
-
-    // Confirm Permanent Bulk Delete inside Vault
-    if (confirmBulkVaultDelete) {
-        AlertDialog(
-            onDismissRequest = { confirmBulkVaultDelete = false },
-            containerColor = colors.surface,
-            title = { Text("Move ${state.selectedVaultIds.size} items to trash?", color = XTextPrimary, fontWeight = FontWeight.Bold) },
-            text = {
-                Text(
-                    "Items stay encrypted in Vault trash until you restore or erase them. Backups are kept.",
-                    color = XTextSecondary,
-                    fontSize = 13.sp
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        confirmBulkVaultDelete = false
-                        onDeleteVaultSelected()
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = XRedDanger)
-                ) {
-                    Text("Move to trash", color = Color.White, fontWeight = FontWeight.SemiBold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmBulkVaultDelete = false }) {
-                    Text("Cancel", color = XTextSecondary)
-                }
-            }
-        )
-    }
-
     if (settingsOpen) {
         SettingsDialog(
             settings = state.settings,
@@ -904,12 +673,6 @@ private fun FloatingVeloDock(
                 label = "Videos",
                 selected = activeTab == LibraryTab.ALL_VIDEOS,
                 onClick = { onSelectTab(LibraryTab.ALL_VIDEOS) }
-            )
-            DockItem(
-                icon = Icons.Default.Lock,
-                label = "Vault",
-                selected = activeTab == LibraryTab.VAULT,
-                onClick = { onSelectTab(LibraryTab.VAULT) }
             )
             DockItem(
                 icon = Icons.Default.Wifi,
@@ -1458,7 +1221,6 @@ private fun VideoCollectionView(
     onToggleSelect: (Long) -> Unit,
     onVideoClick: (VideoItem) -> Unit,
     onShareSingle: (VideoItem) -> Unit,
-    onEncryptSingle: (VideoItem) -> Unit,
     onDeleteSingle: (VideoItem) -> Unit
 ) {
     val inSelectionMode = selectedIds.isNotEmpty()
@@ -1481,7 +1243,6 @@ private fun VideoCollectionView(
                     },
                     onLongClick = { onToggleSelect(row.video.id) },
                     onShare = { onShareSingle(row.video) },
-                    onEncrypt = { onEncryptSingle(row.video) },
                     onDelete = { onDeleteSingle(row.video) }
                 )
             }
@@ -1503,7 +1264,6 @@ private fun VideoCollectionView(
                     },
                     onLongClick = { onToggleSelect(row.video.id) },
                     onShare = { onShareSingle(row.video) },
-                    onEncrypt = { onEncryptSingle(row.video) },
                     onDelete = { onDeleteSingle(row.video) }
                 )
             }
@@ -1520,7 +1280,6 @@ private fun VideoListCard(
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onShare: () -> Unit,
-    onEncrypt: () -> Unit,
     onDelete: () -> Unit
 ) {
     val colors = LocalXColors.current
@@ -1586,7 +1345,6 @@ private fun VideoListCard(
                         expanded = menuOpen,
                         onDismiss = { menuOpen = false },
                         onShare = { menuOpen = false; onShare() },
-                        onEncrypt = { menuOpen = false; onEncrypt() },
                         onSelect = { menuOpen = false; onLongClick() },
                         onDelete = { menuOpen = false; onDelete() }
                     )
@@ -1605,7 +1363,6 @@ private fun VideoGridCard(
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onShare: () -> Unit,
-    onEncrypt: () -> Unit,
     onDelete: () -> Unit
 ) {
     val colors = LocalXColors.current
@@ -1655,7 +1412,6 @@ private fun VideoGridCard(
                             expanded = menuOpen,
                             onDismiss = { menuOpen = false },
                             onShare = { menuOpen = false; onShare() },
-                            onEncrypt = { menuOpen = false; onEncrypt() },
                             onSelect = { menuOpen = false; onLongClick() },
                             onDelete = { menuOpen = false; onDelete() }
                         )
@@ -1671,7 +1427,6 @@ private fun VideoOverflowMenu(
     expanded: Boolean,
     onDismiss: () -> Unit,
     onShare: () -> Unit,
-    onEncrypt: () -> Unit,
     onSelect: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -1685,11 +1440,6 @@ private fun VideoOverflowMenu(
             text = { Text("Share", color = XTextPrimary) },
             leadingIcon = { Icon(Icons.Default.Share, null, tint = XTextPrimary, modifier = Modifier.size(18.dp)) },
             onClick = onShare
-        )
-        DropdownMenuItem(
-            text = { Text("Copy to Vault", color = SecondaryAccent) },
-            leadingIcon = { Icon(Icons.Default.Lock, null, tint = SecondaryAccent, modifier = Modifier.size(18.dp)) },
-            onClick = onEncrypt
         )
         DropdownMenuItem(
             text = { Text("Select Multiple", color = XTextSecondary) },

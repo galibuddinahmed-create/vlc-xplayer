@@ -222,7 +222,7 @@ fun SettingsDialog(
 
                     SettingsSwitchRow(
                         title = "Find Missing Subtitles Online",
-                        subtitle = "Uses only the non-Vault video's fingerprint and language when no local or embedded track is available. Requires an OpenSubtitles API key. Never runs in Vault.",
+                        subtitle = "Uses only the video's fingerprint and language when no local or embedded track is available. Requires an OpenSubtitles API key.",
                         checked = autoFetch,
                         onCheckedChange = { autoFetch = it }
                     )

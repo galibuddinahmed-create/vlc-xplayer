@@ -85,7 +85,7 @@ internal class PortableImportResult(
 
 internal class PortableImportPending : IllegalStateException()
 
-/** Explicit allowlist; even full export never contains Vault data, grants, or private subtitle files. */
+/** Explicit allowlist; even full export never contains platform grants, legacy private data, or subtitle files. */
 internal object PortableBackupCodec {
     fun encode(backup: PortableBackup): ByteArray = JsonObject().apply {
         addProperty("version", backup.version)

@@ -9,7 +9,6 @@ import org.junit.Test
 class PortableBackupTest {
     private val settings = PortableSettings.from(AppSettings(
         openSubtitlesApiKey = "provider-secret", subDlApiKey = "other-secret",
-        vaultPinHash = "pin-secret", vaultWrappedMasterKey = "vault-secret",
         localSubtitleFolderUri = "content://private/folder"
     ))
     private val row = PortablePlayback(PortableMediaKey("Episode 10.mp4", 200L), 45000L, 120000L,
