@@ -19,7 +19,7 @@ import org.robolectric.annotation.SQLiteMode
 import java.io.File
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34], manifest = Config.NONE, application = Application::class)
+@Config(sdk = [35], manifest = Config.NONE, application = Application::class)
 @SQLiteMode(SQLiteMode.Mode.NATIVE)
 class StorageMigrationTest {
     private val app: Application get() = RuntimeEnvironment.getApplication()

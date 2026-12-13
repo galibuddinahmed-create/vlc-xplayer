@@ -117,5 +117,5 @@ dependencies {
 
     testImplementation(libs.junit)
     testImplementation("org.robolectric:robolectric:4.14.1")
-    migrationTestSdk("org.robolectric:android-all-instrumented:14-robolectric-10818077-i7")
+    migrationTestSdk("org.robolectric:android-all-instrumented:15-robolectric-12650502-i7")
 }
