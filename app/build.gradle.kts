@@ -15,8 +15,8 @@ android {
         applicationId = "com.vlcxplayer.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 11
-        versionName = "2.3.3"
+        versionCode = 12
+        versionName = "2.3.4"
 
         if (arm64Only.get()) ndk { abiFilters += "arm64-v8a" }
 

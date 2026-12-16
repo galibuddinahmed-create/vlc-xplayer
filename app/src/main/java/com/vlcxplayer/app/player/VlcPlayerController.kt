@@ -56,6 +56,7 @@ class VlcPlayerController(
     private var hostActive = false
     private var audioWithoutVideoOutput = false
     private var nativeInputStarted = false
+    private var needsVideoRebind = false
     private var resumeOpeningInput = false
     private var pauseWhenReady = false
     private var requestedVolumePercent = 100
@@ -294,6 +295,7 @@ class VlcPlayerController(
 
     fun stopVideoOutput() {
         if (released.get()) return
+        if (nativeInputStarted) needsVideoRebind = true
         output.visible = false
         output.detach()
     }
@@ -306,8 +308,23 @@ class VlcPlayerController(
         layout.post {
             if (released.get() || !output.visible || output.layout !== layout) return@post
             if (bindOutput()) {
-                mediaPlayer.updateVideoSurfaces()
-                mediaPlayer.setVideoTrackEnabled(true)
+                runCatching { mediaPlayer.updateVideoSurfaces() }
+                if (needsVideoRebind && hostActive && nativeInputStarted && playbackReady &&
+                    layout.isAttachedToWindow && layout.width > 0 && layout.height > 0
+                ) {
+                    needsVideoRebind = false
+                    runCatching {
+                        mediaPlayer.setVideoTrackEnabled(false)
+                        mediaPlayer.setVideoTrackEnabled(true)
+                        mediaPlayer.updateVideoSurfaces()
+                        if (!mediaPlayer.isPlaying && seekable && durationMs > 0L) {
+                            val pos = positionForCheckpoint().coerceIn(0L, durationMs)
+                            mediaPlayer.setTime(pos, false)
+                        }
+                    }
+                } else {
+                    runCatching { mediaPlayer.setVideoTrackEnabled(true) }
+                }
             } else {
                 onError("Could not reconnect the video display. Reopen this video.")
             }
@@ -413,6 +430,7 @@ class VlcPlayerController(
         closeAsset(currentAsset)
         currentAsset = null
         nativeInputStarted = false
+        needsVideoRebind = false
         playbackReady = false
         resumeOpeningInput = false
         isPlaying = false
@@ -541,7 +559,14 @@ class VlcPlayerController(
         if (released.get() || !hostActive) return
         pauseWhenReady = false
         runCatching {
-            if (bindOutput() && nativeInputStarted && !mediaPlayer.isPlaying && !pauseWhenReady) startNativePlayback()
+            if (bindOutput() && nativeInputStarted && !pauseWhenReady) {
+                if (needsVideoRebind && output.visible) refreshVideoOutput()
+                if (!mediaPlayer.isPlaying) {
+                    startNativePlayback()
+                } else {
+                    mediaPlayer.volume = requestedVolumePercent
+                }
+            }
         }
     }
 

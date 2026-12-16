@@ -110,6 +110,22 @@ internal fun shouldUseCompactUpNext(
     gestureMode: GestureMode
 ): Boolean = isLocked || activeSheet != ActiveSheet.NONE || gestureMode != GestureMode.NONE
 
+internal fun isInsideSystemGestureEdge(
+    x: Float,
+    y: Float,
+    width: Float,
+    height: Float,
+    topMarginPx: Float,
+    bottomMarginPx: Float,
+    sideMarginPx: Float
+): Boolean {
+    if (width <= 0f || height <= 0f) return false
+    return y < topMarginPx ||
+        y > height - bottomMarginPx ||
+        x < sideMarginPx ||
+        x > width - sideMarginPx
+}
+
 @Composable
 fun PlayerScreen(
     state: PlayerUiState,
@@ -165,6 +181,7 @@ fun PlayerScreen(
     var seekDeltaMs by remember(state.mediaToken) { mutableLongStateOf(0L) }
     var pendingGestureX by remember(state.mediaToken) { mutableFloatStateOf(0f) }
     var pendingGestureY by remember(state.mediaToken) { mutableFloatStateOf(0f) }
+    var ignoreCurrentDrag by remember(state.mediaToken) { mutableStateOf(false) }
     var doubleTapFeedback by remember { mutableStateOf<String?>(null) }
 
     var isScrubbingSlider by remember(state.mediaToken) { mutableStateOf(false) }
@@ -248,11 +265,21 @@ fun PlayerScreen(
                     }
                     .pointerInput(state.mediaToken) {
                         detectDragGestures(
-                            onDragStart = {
-                                if (latestState.isLocked) {
-                                    gestureMode = GestureMode.NONE
-                                    return@detectDragGestures
-                                }
+                            onDragStart = { startOffset ->
+                                val w = latestContainerSize.width.toFloat()
+                                val h = latestContainerSize.height.toFloat()
+                                val edgeTop = 48.dp.toPx()
+                                val edgeBottom = 40.dp.toPx()
+                                val edgeSide = 24.dp.toPx()
+                                ignoreCurrentDrag = latestState.isLocked || isInsideSystemGestureEdge(
+                                    x = startOffset.x,
+                                    y = startOffset.y,
+                                    width = w,
+                                    height = h,
+                                    topMarginPx = edgeTop,
+                                    bottomMarginPx = edgeBottom,
+                                    sideMarginPx = edgeSide
+                                )
                                 seekStartPositionMs = playbackPosition.value
                                 seekDeltaMs = 0L
                                 pendingGestureX = 0f
@@ -260,23 +287,26 @@ fun PlayerScreen(
                                 gestureMode = GestureMode.NONE
                             },
                             onDragEnd = {
-                                if (gestureMode == GestureMode.SEEK && seekDeltaMs != 0L &&
+                                if (!ignoreCurrentDrag && gestureMode == GestureMode.SEEK && seekDeltaMs != 0L &&
                                     latestState.mediaToken == state.mediaToken && latestState.isSeekable
                                 ) {
                                     latestSeekTo((seekStartPositionMs + seekDeltaMs).coerceAtLeast(0L), state.mediaToken)
                                 }
+                                ignoreCurrentDrag = false
                                 gestureMode = GestureMode.NONE
                                 seekDeltaMs = 0L
                             },
                             onDragCancel = {
+                                ignoreCurrentDrag = false
                                 gestureMode = GestureMode.NONE
                                 seekDeltaMs = 0L
                             },
                             onDrag = { change, dragAmount ->
-                                if (latestState.isLocked || latestState.mediaToken != state.mediaToken) return@detectDragGestures
+                                if (ignoreCurrentDrag || latestState.isLocked || latestState.mediaToken != state.mediaToken) return@detectDragGestures
                                 change.consume()
                                 val w = latestContainerSize.width.coerceAtLeast(1).toFloat()
                                 val h = latestContainerSize.height.coerceAtLeast(1).toFloat()
+                                val dragSlopPx = 12.dp.toPx()
 
                                 var x = dragAmount.x
                                 var y = dragAmount.y
@@ -285,11 +315,11 @@ fun PlayerScreen(
                                     pendingGestureY += y
                                     x = pendingGestureX
                                     y = pendingGestureY
-                                    if (abs(x) > abs(y) * 1.25f && abs(x) > 5f) {
+                                    if (abs(x) > abs(y) * 1.25f && abs(x) > dragSlopPx) {
                                         if (latestState.isSeekable && latestState.durationMs > 0L) {
                                             gestureMode = GestureMode.SEEK
                                         }
-                                    } else if (abs(y) > 5f) {
+                                    } else if (abs(y) > dragSlopPx) {
                                         gestureMode = if (change.position.x < w / 2f) {
                                             latestBrightnessGestureStart()
                                             GestureMode.BRIGHTNESS

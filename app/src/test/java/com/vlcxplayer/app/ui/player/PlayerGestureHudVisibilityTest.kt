@@ -26,4 +26,15 @@ class PlayerGestureHudVisibilityTest {
         assertTrue(shouldUseCompactUpNext(isLocked = true, activeSheet = ActiveSheet.NONE, gestureMode = GestureMode.NONE))
         assertTrue(shouldUseCompactUpNext(isLocked = false, activeSheet = ActiveSheet.SUBTITLES, gestureMode = GestureMode.NONE))
     }
+
+    @Test
+    fun systemGestureEdgeExcludesNotificationShadeAndNavSwipes() {
+        val w = 2400f
+        val h = 1080f
+        assertTrue(isInsideSystemGestureEdge(1800f, 30f, w, h, topMarginPx = 120f, bottomMarginPx = 100f, sideMarginPx = 60f))
+        assertTrue(isInsideSystemGestureEdge(1800f, 1020f, w, h, topMarginPx = 120f, bottomMarginPx = 100f, sideMarginPx = 60f))
+        assertTrue(isInsideSystemGestureEdge(20f, 500f, w, h, topMarginPx = 120f, bottomMarginPx = 100f, sideMarginPx = 60f))
+        assertTrue(isInsideSystemGestureEdge(2370f, 500f, w, h, topMarginPx = 120f, bottomMarginPx = 100f, sideMarginPx = 60f))
+        assertFalse(isInsideSystemGestureEdge(1800f, 540f, w, h, topMarginPx = 120f, bottomMarginPx = 100f, sideMarginPx = 60f))
+    }
 }
