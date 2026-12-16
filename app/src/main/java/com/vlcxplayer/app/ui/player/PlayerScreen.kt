@@ -99,7 +99,16 @@ import kotlinx.coroutines.flow.StateFlow
 import org.videolan.libvlc.util.VLCVideoLayout
 import kotlin.math.abs
 
-private enum class GestureMode { NONE, BRIGHTNESS, VOLUME, SEEK }
+internal enum class GestureMode { NONE, BRIGHTNESS, VOLUME, SEEK }
+
+internal fun shouldShowCenterTransport(upNextInSeconds: Int?, gestureMode: GestureMode): Boolean =
+    upNextInSeconds == null && gestureMode == GestureMode.NONE
+
+internal fun shouldUseCompactUpNext(
+    isLocked: Boolean,
+    activeSheet: ActiveSheet,
+    gestureMode: GestureMode
+): Boolean = isLocked || activeSheet != ActiveSheet.NONE || gestureMode != GestureMode.NONE
 
 @Composable
 fun PlayerScreen(
@@ -180,6 +189,13 @@ fun PlayerScreen(
         if (doubleTapFeedback != null) {
             delay(650L)
             doubleTapFeedback = null
+        }
+    }
+
+    LaunchedEffect(state.isInPipMode, state.activeSheet, state.errorMessage, state.isLocked) {
+        if (state.isInPipMode || state.activeSheet != ActiveSheet.NONE || state.errorMessage != null || state.isLocked) {
+            gestureMode = GestureMode.NONE
+            seekDeltaMs = 0L
         }
     }
 
@@ -310,7 +326,7 @@ fun PlayerScreen(
         }
 
         // 3. Buffering Spinner
-        if (state.isBuffering && state.errorMessage == null && !state.isInPipMode) {
+        if (state.isBuffering && state.errorMessage == null && !state.isInPipMode && gestureMode == GestureMode.NONE) {
             Row(
                 modifier = Modifier.align(Alignment.Center).offset(y = (-62).dp)
                     .clip(RoundedCornerShape(6.dp)).background(XHudScrim).padding(horizontal = 10.dp, vertical = 6.dp),
@@ -364,85 +380,7 @@ fun PlayerScreen(
             }
         }
 
-        // 5. Gesture HUD Overlays
-        if (gestureMode == GestureMode.BRIGHTNESS) {
-            CenterHudPill(
-                modifier = Modifier.align(Alignment.Center),
-                icon = { Icon(Icons.Default.BrightnessHigh, contentDescription = null, tint = AccentText) },
-                text = "Brightness ${(brightnessHudValue * 100).toInt()}%",
-                fraction = brightnessHudValue
-            )
-        } else if (gestureMode == GestureMode.VOLUME) {
-            CenterHudPill(
-                modifier = Modifier.align(Alignment.Center),
-                icon = {
-                    Icon(
-                        Icons.AutoMirrored.Filled.VolumeUp,
-                        contentDescription = null,
-                        tint = if (volumeHudValue > 100) SecondaryAccent else XTextPrimary
-                    )
-                },
-                text = if (volumeHudValue > 100) "Boost ${volumeHudValue}%" else "Volume ${volumeHudValue}%",
-                fraction = (volumeHudValue / 200f).coerceIn(0f, 1f)
-            )
-        } else if (gestureMode == GestureMode.SEEK) {
-            val targetMs = (seekStartPositionMs + seekDeltaMs).coerceIn(0L, state.durationMs.coerceAtLeast(1L))
-            val sign = if (seekDeltaMs >= 0) "+" else "−"
-            Box(
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(XGlassPill)
-                    .border(0.75.dp, XGlassBorder, RoundedCornerShape(8.dp))
-                    .padding(horizontal = 22.dp, vertical = 14.dp)
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(
-                        text = Formatters.formatDuration(targetMs),
-                        color = Color.White,
-                        fontSize = 24.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = "$sign${Formatters.formatDuration(abs(seekDeltaMs))}",
-                        color = AccentText,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-            }
-        }
-
-        doubleTapFeedback?.let { label ->
-            Box(
-                modifier = Modifier
-                    .align(if (label.startsWith("−")) Alignment.CenterStart else Alignment.CenterEnd)
-                    .padding(horizontal = 44.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(XGlassPill)
-                    .border(0.75.dp, XGlassBorder, RoundedCornerShape(10.dp))
-                    .padding(horizontal = 18.dp, vertical = 10.dp)
-            ) {
-                Text(label, color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-            }
-        }
-
-        // Toast Pill
-        state.toastMessage?.let { msg ->
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 68.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(XGlassPill)
-                    .border(0.75.dp, XGlassBorder, RoundedCornerShape(10.dp))
-                    .padding(horizontal = 16.dp, vertical = 8.dp)
-            ) {
-                Text(msg, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-            }
-        }
-
-        // 6. Lock Screen Floating Unlock Pill
+        // 5. Lock Screen Floating Unlock Pill
         if (state.isLocked && state.controlsVisible && !state.isInPipMode) {
             IconButton(
                 onClick = onToggleLock,
@@ -458,7 +396,7 @@ fun PlayerScreen(
             }
         }
 
-        // 7. Modern 2026 Cinema Player HUD
+        // 6. Modern 2026 Cinema Player HUD
         AnimatedVisibility(
             visible = state.controlsVisible && !state.isLocked && !state.isInPipMode && state.activeSheet == ActiveSheet.NONE && state.errorMessage == null,
             enter = fadeIn(),
@@ -519,8 +457,8 @@ fun PlayerScreen(
                     }
                 }
 
-                // Centered Frosted Cinema Transport Cluster
-                if (state.upNextInSeconds == null) {
+                // Centered Frosted Cinema Transport Cluster (hidden whenever a drag gesture HUD is active)
+                if (shouldShowCenterTransport(state.upNextInSeconds, gestureMode)) {
                     Row(
                         modifier = Modifier.align(Alignment.Center),
                         verticalAlignment = Alignment.CenterVertically,
@@ -648,6 +586,88 @@ fun PlayerScreen(
                 Modifier.align(Alignment.TopCenter).padding(top = 62.dp))
         }
 
+        // 7. Gesture HUD Overlays (rendered above Cinema Player HUD so controls never obscure seek/brightness/volume feedback)
+        if (!state.isInPipMode) {
+            if (gestureMode == GestureMode.BRIGHTNESS) {
+                CenterHudPill(
+                    modifier = Modifier.align(Alignment.Center),
+                    icon = { Icon(Icons.Default.BrightnessHigh, contentDescription = null, tint = AccentText) },
+                    text = "Brightness ${(brightnessHudValue * 100).toInt()}%",
+                    fraction = brightnessHudValue
+                )
+            } else if (gestureMode == GestureMode.VOLUME) {
+                CenterHudPill(
+                    modifier = Modifier.align(Alignment.Center),
+                    icon = {
+                        Icon(
+                            Icons.AutoMirrored.Filled.VolumeUp,
+                            contentDescription = null,
+                            tint = if (volumeHudValue > 100) SecondaryAccent else XTextPrimary
+                        )
+                    },
+                    text = if (volumeHudValue > 100) "Boost ${volumeHudValue}%" else "Volume ${volumeHudValue}%",
+                    fraction = (volumeHudValue / 200f).coerceIn(0f, 1f)
+                )
+            } else if (gestureMode == GestureMode.SEEK) {
+                val targetMs = (seekStartPositionMs + seekDeltaMs).coerceIn(0L, state.durationMs.coerceAtLeast(1L))
+                val sign = if (seekDeltaMs >= 0) "+" else "−"
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(XGlassPill)
+                        .border(0.75.dp, XGlassBorder, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 22.dp, vertical = 14.dp)
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            text = Formatters.formatDuration(targetMs),
+                            color = Color.White,
+                            fontSize = 24.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "$sign${Formatters.formatDuration(abs(seekDeltaMs))}",
+                            color = AccentText,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+
+            if (gestureMode == GestureMode.NONE) {
+                doubleTapFeedback?.let { label ->
+                    Box(
+                        modifier = Modifier
+                            .align(if (label.startsWith("−")) Alignment.CenterStart else Alignment.CenterEnd)
+                            .padding(horizontal = 44.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(XGlassPill)
+                            .border(0.75.dp, XGlassBorder, RoundedCornerShape(10.dp))
+                            .padding(horizontal = 18.dp, vertical = 10.dp)
+                    ) {
+                        Text(label, color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+
+            // Toast Pill
+            state.toastMessage?.let { msg ->
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 68.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(XGlassPill)
+                        .border(0.75.dp, XGlassBorder, RoundedCornerShape(10.dp))
+                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                ) {
+                    Text(msg, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                }
+            }
+        }
+
         // 8. Bottom Sheets
         if (state.activeSheet != ActiveSheet.NONE && !state.isInPipMode) {
             Box(
@@ -714,7 +734,7 @@ fun PlayerScreen(
             }
         }
         if (!state.isInPipMode) state.upNextInSeconds?.let { seconds ->
-            val compact = state.isLocked || state.activeSheet != ActiveSheet.NONE
+            val compact = shouldUseCompactUpNext(state.isLocked, state.activeSheet, gestureMode)
             Row(
                 modifier = Modifier.align(if (compact) Alignment.TopCenter else Alignment.Center)
                     .zIndex(10f).padding(12.dp).clip(RoundedCornerShape(10.dp))

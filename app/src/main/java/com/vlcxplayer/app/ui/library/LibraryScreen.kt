@@ -79,8 +79,11 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -123,6 +126,7 @@ import com.vlcxplayer.app.ui.theme.XRedDanger
 import com.vlcxplayer.app.ui.theme.XTextMuted
 import com.vlcxplayer.app.ui.theme.XTextPrimary
 import com.vlcxplayer.app.ui.theme.XTextSecondary
+import kotlinx.coroutines.delay
 
 private val CardShape = RoundedCornerShape(8.dp)
 private val ThumbShape = RoundedCornerShape(5.dp)
@@ -259,9 +263,29 @@ fun LibraryScreen(
                         }
                     }
                     else -> {
+                        val pullToRefreshState = rememberPullToRefreshState()
+                        var manualRefreshTick by remember { mutableIntStateOf(0) }
+                        val triggerManualRefresh: () -> Unit = {
+                            manualRefreshTick++
+                            onRefresh()
+                        }
+                        LaunchedEffect(state.isRefreshing, state.activeTab, state.selectedFolder, state.isSearchActive) {
+                            if (!state.isRefreshing && pullToRefreshState.distanceFraction > 0f) {
+                                pullToRefreshState.animateToHidden()
+                            }
+                        }
+                        LaunchedEffect(manualRefreshTick, state.isRefreshing) {
+                            if (manualRefreshTick > 0 && !state.isRefreshing) {
+                                delay(500L)
+                                if (!state.isRefreshing && pullToRefreshState.distanceFraction > 0f) {
+                                    pullToRefreshState.animateToHidden()
+                                }
+                            }
+                        }
                         PullToRefreshBox(
                             isRefreshing = state.isRefreshing,
-                            onRefresh = onRefresh,
+                            onRefresh = triggerManualRefresh,
+                            state = pullToRefreshState,
                             modifier = Modifier.fillMaxSize()
                         ) {
                             when {
@@ -275,7 +299,7 @@ fun LibraryScreen(
                                 }
                                 searching || state.selectedFolder != null || state.activeTab != LibraryTab.FOLDERS -> {
                                     if (state.videos.isEmpty() && state.selectedFolder == null) {
-                                        EmptyLibraryView(onRefresh = onRefresh, onPickSingleVideo = onPickSingleVideo)
+                                        EmptyLibraryView(onRefresh = triggerManualRefresh, onPickSingleVideo = onPickSingleVideo)
                                     } else {
                                         Column(Modifier.fillMaxSize()) {
                                             Text("Playback queue: $queueScope (${playbackQueue.size})",
@@ -297,7 +321,7 @@ fun LibraryScreen(
                                     if (state.folders.isEmpty() && state.recentlyWatched.isEmpty() &&
                                         state.continueWatching.isEmpty()
                                     ) {
-                                        EmptyLibraryView(onRefresh = onRefresh, onPickSingleVideo = onPickSingleVideo)
+                                        EmptyLibraryView(onRefresh = triggerManualRefresh, onPickSingleVideo = onPickSingleVideo)
                                     } else {
                                         FolderCollectionView(
                                             folders = state.folders,

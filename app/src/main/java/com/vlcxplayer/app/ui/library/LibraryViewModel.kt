@@ -79,8 +79,9 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     private val preferencesFlow = app.monitorStorageReads(prefs.settings, StorageArea.SETTINGS)
     private fun <T> watchedStorage(flow: Flow<T>): Flow<T> = app.monitorStorageReads(flow, StorageArea.DATABASE)
     private val rawVideos = MutableStateFlow<List<VideoItem>>(emptyList())
-    private val isInitialLoading = MutableStateFlow(true)
-    private val isRefreshing = MutableStateFlow(false)
+    private val refreshController = LibraryRefreshController(viewModelScope)
+    private val isInitialLoading get() = refreshController.isInitialLoading
+    private val isRefreshing get() = refreshController.isRefreshing
     private val selectedFolderId = MutableStateFlow<String?>(null)
     private val activeTab = MutableStateFlow(LibraryTab.FOLDERS)
     private val searchQuery = MutableStateFlow("")
@@ -93,7 +94,6 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
 
     private var observerStarted = false
     private var bannerJob: Job? = null
-    private var refreshJob: Job? = null
     private var libraryAccess = true
 
     private val historyUndo = MutableStateFlow<Set<String>>(emptySet())
@@ -184,7 +184,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 librarySearchMatches(indexed[index].searchText, words)
         }
         MediaProjection(visibleRows, folders, selectedFolder, query)
-    }
+    }.flowOn(Dispatchers.Default)
 
     val uiState: StateFlow<LibraryUiState> = combine(
         combine(mediaProjection, isInitialLoading, isRefreshing, activeTab) { projection, initLoad, refreshing, tab ->
@@ -217,7 +217,6 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             usingSeparatePublicStorage = app.usingSeparatePublicStorage,
         )
     }
-        .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), LibraryUiState())
 
     fun startAutoRefreshObserver() {
@@ -234,20 +233,17 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
 
     fun onVideoPermissionRevoked() {
         libraryAccess = false
-        refreshJob?.cancel()
+        refreshController.cancelAndReset()
         rawVideos.value = emptyList()
         selectedVideoIds.value = emptySet()
-        isInitialLoading.value = false
-        isRefreshing.value = false
     }
 
     fun refreshLibrary(silent: Boolean = false, fromObserver: Boolean = false) {
         if (fromObserver && !libraryAccess) return
         if (!fromObserver) libraryAccess = true
-        refreshJob?.cancel()
-        refreshJob = viewModelScope.launch {
-            if (!silent && !isInitialLoading.value) isRefreshing.value = true
-            try {
+        refreshController.refresh(
+            silent = silent,
+            work = {
                 val oldIds = rawVideos.value.map { it.id }.toSet()
                 val updated = mediaRepo.loadAllVideos()
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
@@ -258,17 +254,11 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 if (fromObserver && added > 0) {
                     showBanner(if (added == 1) "1 new video found" else "$added new videos found")
                 }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
+            },
+            onError = {
                 if (!silent) showBanner("Could not refresh videos. Try again.")
-            } finally {
-                if (kotlinx.coroutines.currentCoroutineContext().isActive) {
-                    isInitialLoading.value = false
-                    isRefreshing.value = false
-                }
             }
-        }
+        )
     }
 
     fun showBanner(text: String) {
