@@ -556,6 +556,9 @@ class PlayerActivity : ComponentActivity() {
         episodeSpeed.resetSession()
         frameworkRestore = false
         parseIntentPlaylist(intent)
+        waitingForAudioFocus = false
+        resumeOnAudioFocus = false
+        requestingPip = false
         if (playlistUris.isEmpty()) {
             switchingMedia = true
             finish()
@@ -619,7 +622,7 @@ class PlayerActivity : ComponentActivity() {
             if (!keepAudio) vlcController.setHostPlaybackActive(false)
             vlcController.stopVideoOutput()
         }
-        if (!keepAudio) {
+        if (!keepAudio || (!vlcController.isPlaying && keepAudio)) {
             waitingForAudioFocus = false
             resumeOnAudioFocus = false
             if (::audioSession.isInitialized) audioSession.abandon()
@@ -1617,6 +1620,8 @@ class PlayerActivity : ComponentActivity() {
                     userPause()
                     vlcController.setAudioWithoutVideoOutput(false)
                     vlcController.setHostPlaybackActive(false)
+                    waitingForAudioFocus = false
+                    resumeOnAudioFocus = false
                     updateTransportControls()
                 }
             }
@@ -1625,6 +1630,8 @@ class PlayerActivity : ComponentActivity() {
                 backgroundAudioEnabled = false
                 uiState.update { it.copy(backgroundAudio = false) }
                 audioSession.stopBackground()
+                waitingForAudioFocus = false
+                resumeOnAudioFocus = false
             }
             else -> if (mayUseAudio()) when (command) {
                 PlayerAudioSession.PLAY -> userPlay()

@@ -3,6 +3,7 @@ package com.vlcxplayer.app.data.subtitle
 import java.io.File
 import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
+import java.util.Locale
 
 data class SubtitleCue(
     val index: Int,
@@ -61,17 +62,63 @@ object SrtParser {
         }
         val utf8 = runCatching { Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString() }
         if (utf8.isSuccess) return utf8.getOrThrow()
-        val legacy = when (language.lowercase()) {
-            "ara", "ar" -> "windows-1256"
-            "rus", "ru" -> "windows-1251"
-            "gre", "ell", "el" -> "windows-1253"
-            "jpn", "ja" -> "Shift_JIS"
-            "chi", "zho", "zh" -> "GBK"
-            "tur", "tr" -> "windows-1254"
-            else -> "windows-1252"
+        val languageKey = language.lowercase(Locale.ROOT).substringBefore('-').substringBefore('_')
+        return when (languageKey) {
+            "ara", "ar" -> decodeLegacy(bytes, "windows-1256")
+            "rus", "ru" -> decodeLegacy(bytes, "windows-1251")
+            "gre", "ell", "el" -> decodeLegacy(bytes, "windows-1253")
+            "jpn", "ja" -> decodeLegacy(bytes, "Shift_JIS")
+            "kor", "ko" -> decodeLegacy(bytes, "x-windows-949", "EUC-KR")
+            "chi", "zho", "zh" -> decodeChinese(bytes)
+            "tur", "tr" -> decodeLegacy(bytes, "windows-1254")
+            else -> decodeLegacy(bytes, "windows-1252")
         }
-        return String(bytes, Charset.forName(legacy))
     }
+
+    private fun decodeLegacy(bytes: ByteArray, primary: String, fallback: String = primary): String {
+        var last: String? = null
+        for (name in listOf(primary, fallback).distinct()) {
+            val charset = runCatching { Charset.forName(name) }.getOrNull() ?: continue
+            val decoded = String(bytes, charset)
+            last = decoded
+            if ('\uFFFD' !in decoded) return decoded
+        }
+        return last ?: String(bytes, charsetOrUtf8(fallback))
+    }
+
+    private fun decodeChinese(bytes: ByteArray): String {
+        val gbk = runCatching { String(bytes, Charset.forName("GBK")) }.getOrNull()
+        val big5 = runCatching { String(bytes, Charset.forName("Big5")) }.getOrNull()
+        return when {
+            gbk == null -> big5 ?: String(bytes, Charsets.UTF_8)
+            big5 == null -> gbk
+            legacyDecodeScore(big5) > legacyDecodeScore(gbk) -> big5
+            else -> gbk
+        }
+    }
+
+    private fun legacyDecodeScore(text: String): Int {
+        var score = 0
+        for (ch in text) {
+            val code = ch.code
+            score += when {
+                code == 0xFFFD -> -30
+                code < 0x20 && ch != '\n' && ch != '\r' && ch != '\t' -> -10
+                code in 0x80..0x9F -> -6
+                code in 0xE000..0xF8FF -> -12
+                code in 0x4E00..0x9FFF -> 4
+                code in 0x3400..0x4DBF -> 2
+                code in 0x3000..0x303F || code in 0xFF00..0xFFEF -> 3
+                code in 0x3040..0x30FF || code in 0xAC00..0xD7AF -> 2
+                code in 0x20..0x7E -> 1
+                else -> 0
+            }
+        }
+        return score
+    }
+
+    private fun charsetOrUtf8(name: String): Charset =
+        runCatching { Charset.forName(name) }.getOrDefault(Charsets.UTF_8)
 
     private fun readText(file: File): String {
         // Styled files may embed fonts. Keep the larger limit local to ASS/SSA parsing.
@@ -146,8 +193,13 @@ object SrtParser {
             if (next != null || arrowLine.containsMatchIn(line)) {
                 if (strict) require(next != null) { "Some SRT timestamps could not be read. The current subtitle was kept." }
                 val tailIndex = body.lastOrNull()?.trim()?.toLongOrNull()
-                if (tailIndex != null && (current == null || currentIndex?.let { it + 1 == tailIndex } == true ||
-                        (body.size >= 2 && body[body.lastIndex - 1].isBlank()))) {
+                val hasDialogueBefore = body.dropLast(1).any { it.isNotBlank() }
+                val separatedByBlank = body.size >= 2 && body[body.lastIndex - 1].isBlank()
+                val isIndex = tailIndex != null && (
+                    current == null ||
+                        (hasDialogueBefore && (separatedByBlank || currentIndex?.let { it + 1 == tailIndex } == true))
+                    )
+                if (tailIndex != null && isIndex) {
                     body.removeAt(body.lastIndex)
                     currentIndex = tailIndex
                 } else {

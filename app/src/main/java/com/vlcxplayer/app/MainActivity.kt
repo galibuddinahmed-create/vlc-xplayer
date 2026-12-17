@@ -474,7 +474,7 @@ class MainActivity : ComponentActivity() {
         if (access == VideoAccess.NONE) {
             viewModel.onVideoPermissionRevoked()
         } else {
-            if (lostFullAccess || (access == VideoAccess.SELECTED && (force || settingsReturn))) {
+            if (lostFullAccess) {
                 viewModel.onVideoPermissionRevoked()
             }
             viewModel.startAutoRefreshObserver()

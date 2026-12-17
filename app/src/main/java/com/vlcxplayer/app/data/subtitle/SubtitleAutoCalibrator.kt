@@ -190,28 +190,36 @@ object SubtitleAutoCalibrator {
     }
 
     // Use each rate's nearest standard representation for real conversions, but don't
-    // manufacture drift from a rounded hint when the two rates are in the same NTSC family.
-    private val rateFamilies = listOf(24.0, 30.0, 48.0, 60.0)
+    // manufacture drift from a rounded hint when the two rates share a family. Families
+    // keep integer multiples together (24/48, 30/60, 25/50).
+    private val rateFamilies = listOf(
+        setOf(24.0, 48.0),
+        setOf(30.0, 60.0),
+        setOf(25.0, 50.0)
+    )
+    private val normalizedRates = rateFamilies.flatten()
     private const val FPS_TOLERANCE = 0.003
     private fun normalizedFps(fps: Double): Double {
-        for (whole in rateFamilies) {
+        for (whole in normalizedRates) {
             val fractional = whole * 1000 / 1001
             if (abs(fps - whole) <= FPS_TOLERANCE) return whole
             if (abs(fps - fractional) <= FPS_TOLERANCE) return fractional
         }
-        if (abs(fps - 25.0) <= FPS_TOLERANCE) return 25.0
-        if (abs(fps - 50.0) <= FPS_TOLERANCE) return 50.0
         return fps
     }
+
+    private fun rateMatches(value: Double, whole: Double): Boolean =
+        value == whole || value == whole * 1000 / 1001
 
     internal fun needsScaling(video: Double, subtitle: Double): Boolean {
         if (video !in 15.0..65.0 || subtitle !in 15.0..65.0) return false
         val v = normalizedFps(video)
         val s = normalizedFps(subtitle)
-        return rateFamilies.none { whole ->
-            val fractional = whole * 1000 / 1001
-            (v == whole || v == fractional) && (s == whole || s == fractional)
-        } && abs(s / v - 1.0) > 0.0005
+        val sameFamily = rateFamilies.any { family ->
+            family.any { rateMatches(v, it) } && family.any { rateMatches(s, it) }
+        }
+        if (sameFamily) return false
+        return abs(s / v - 1.0) > 0.0005
     }
 
     /**

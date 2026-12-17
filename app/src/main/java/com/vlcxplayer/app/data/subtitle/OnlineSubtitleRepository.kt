@@ -35,6 +35,29 @@ class OnlineSubtitleRepository(private val context: Context) {
             """<tr[^>]*data-id="(\d+)"[^>]*>.*?<span class="sub-lang">([^<]+)</span>.*?<a[^>]+href="(/subtitles/[^"]+)"[^>]*>.*?</span>\s*([^<]+)</a>""",
             setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
         )
+
+        /** Build the searched/selected title used to rank files inside downloaded archives. */
+        internal fun buildArchiveVideoName(
+            title: String,
+            year: Int?,
+            isSeries: Boolean,
+            season: Int?,
+            episode: Int?
+        ): String? {
+            val cleanTitle = title.trim()
+                .replace('/', ' ')
+                .replace('\\', ' ')
+                .replace(Regex("""\s+"""), " ")
+                .trim()
+            if (cleanTitle.isBlank()) return null
+            val yearSuffix = year?.let { ".$it" }.orEmpty()
+            return if (isSeries) {
+                if (season == null || episode == null) return null
+                "$cleanTitle$yearSuffix.S${season.toString().padStart(2, '0')}E${episode.toString().padStart(2, '0')}.mkv"
+            } else {
+                "$cleanTitle$yearSuffix.mkv"
+            }
+        }
     }
 
     private val client = OkHttpClient.Builder()
@@ -130,11 +153,15 @@ class OnlineSubtitleRepository(private val context: Context) {
             (osV3Deferred.await() + yifyDeferred.await() + rest.candidates + subDlDeferred.await()) to rest.failure
         }
 
-        val archiveVideoName = if (parsed.isSeries && effectiveSeason != null && effectiveEpisode != null &&
-            (effectiveSeason != parsedBase.season || effectiveEpisode != parsedBase.episode || forcedTitleMatch != null)) {
-            val year = selectedTitle?.year?.let { ".$it" }.orEmpty()
-            "$effectiveQuery$year.S${effectiveSeason}E${effectiveEpisode}.mkv"
-        } else null
+        val archiveTitle = selectedTitle?.title?.takeIf { it.isNotBlank() } ?: effectiveQuery
+        val archiveYear = selectedTitle?.year ?: parsed.year
+        val archiveVideoName = buildArchiveVideoName(
+            title = archiveTitle,
+            year = archiveYear,
+            isSeries = parsed.isSeries,
+            season = effectiveSeason,
+            episode = effectiveEpisode
+        )
         val scored = OnlineSubtitleSupport.rankAndDeduplicate(
             allResults.filterNot { OnlineSubtitleSupport.isUnsupportedArchive(it.fileName) ||
                 OnlineSubtitleSupport.isUnsupportedArchive(it.downloadUrl) }
