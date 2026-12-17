@@ -51,6 +51,7 @@ import com.vlcxplayer.app.player.PlayerAudioSession
 import com.vlcxplayer.app.player.EpisodeSpeed
 import com.vlcxplayer.app.player.mayPlayInBackground
 import com.vlcxplayer.app.player.SubtitleToolState
+import com.vlcxplayer.app.player.shouldShowControlsOnPlaybackState
 import com.vlcxplayer.app.player.VlcPlayerController
 import com.vlcxplayer.app.player.VolumeGesture
 import com.vlcxplayer.app.ui.player.PlayerScreen
@@ -296,8 +297,8 @@ class PlayerActivity : ComponentActivity() {
                         isPlayRequested = vlcController.isPlayRequested(),
                         isBuffering = buffering,
                         errorMessage = if (playing) null else it.errorMessage,
-                        // Always keep controls visible when paused or buffering so user never gets stuck!
-                        controlsVisible = if (!playing || buffering) true else it.controlsVisible
+                        // Keep controls visible when paused, but not for seek buffering.
+                        controlsVisible = shouldShowControlsOnPlaybackState(playing, it.controlsVisible)
                     )
                 }
                 if (!switchingMedia && playing && !buffering) {

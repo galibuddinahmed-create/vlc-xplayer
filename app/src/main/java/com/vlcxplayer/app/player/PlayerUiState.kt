@@ -94,3 +94,10 @@ data class PlayerUiState(
     val activeSheet: ActiveSheet = ActiveSheet.NONE,
     val subtitleTool: SubtitleToolState = SubtitleToolState()
 )
+
+/**
+ * A transient buffering event (for example while seeking) must not pop the full
+ * controls overlay back up. Only a paused/stopped state forces controls visible.
+ */
+internal fun shouldShowControlsOnPlaybackState(playing: Boolean, currentVisible: Boolean): Boolean =
+    !playing || currentVisible

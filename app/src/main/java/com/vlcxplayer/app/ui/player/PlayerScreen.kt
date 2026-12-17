@@ -183,6 +183,9 @@ fun PlayerScreen(
     var pendingGestureY by remember(state.mediaToken) { mutableFloatStateOf(0f) }
     var ignoreCurrentDrag by remember(state.mediaToken) { mutableStateOf(false) }
     var doubleTapFeedback by remember { mutableStateOf<String?>(null) }
+    var doubleTapSide by remember(state.mediaToken) { mutableIntStateOf(0) }
+    var doubleTapAccumSec by remember(state.mediaToken) { mutableIntStateOf(0) }
+    var doubleTapSeq by remember(state.mediaToken) { mutableIntStateOf(0) }
 
     var isScrubbingSlider by remember(state.mediaToken) { mutableStateOf(false) }
     var sliderPositionMs by remember(state.mediaToken) { mutableFloatStateOf(0f) }
@@ -202,10 +205,12 @@ fun PlayerScreen(
     val canSeek = state.isSeekable && state.durationMs > 0L
     BackHandler(enabled = !state.isInPipMode, onBack = onBack)
 
-    LaunchedEffect(doubleTapFeedback) {
+    LaunchedEffect(doubleTapSeq) {
         if (doubleTapFeedback != null) {
-            delay(650L)
+            delay(750L)
             doubleTapFeedback = null
+            doubleTapSide = 0
+            doubleTapAccumSec = 0
         }
     }
 
@@ -237,7 +242,29 @@ fun PlayerScreen(
                     .fillMaxSize()
                     .pointerInput(state.mediaToken) {
                         detectTapGestures(
-                            onTap = { latestToggleControls() },
+                            onTap = { offset ->
+                                val w = latestContainerSize.width.coerceAtLeast(1)
+                                val tapSide = when {
+                                    offset.x < w * 0.34f -> -1
+                                    offset.x > w * 0.66f -> 1
+                                    else -> 0
+                                }
+                                if (!latestState.isLocked &&
+                                    doubleTapFeedback != null &&
+                                    tapSide != 0 &&
+                                    tapSide == doubleTapSide &&
+                                    latestState.mediaToken == state.mediaToken &&
+                                    latestState.isSeekable &&
+                                    latestState.durationMs > 0L
+                                ) {
+                                    latestSeekBy(tapSide * 10_000L, state.mediaToken)
+                                    doubleTapAccumSec += 10
+                                    doubleTapFeedback = if (tapSide < 0) "−${doubleTapAccumSec}s" else "+${doubleTapAccumSec}s"
+                                    doubleTapSeq++
+                                } else {
+                                    latestToggleControls()
+                                }
+                            },
                             onDoubleTap = { offset ->
                                 if (latestState.mediaToken != state.mediaToken) return@detectTapGestures
                                 if (latestState.isLocked) {
@@ -249,13 +276,19 @@ fun PlayerScreen(
                                     offset.x < w * 0.34f -> {
                                         if (latestState.isSeekable && latestState.durationMs > 0L) {
                                             latestSeekBy(-10_000L, state.mediaToken)
-                                            doubleTapFeedback = "−10s"
+                                            doubleTapAccumSec = if (doubleTapSide == -1 && doubleTapFeedback != null) doubleTapAccumSec + 10 else 10
+                                            doubleTapSide = -1
+                                            doubleTapFeedback = "−${doubleTapAccumSec}s"
+                                            doubleTapSeq++
                                         }
                                     }
                                     offset.x > w * 0.66f -> {
                                         if (latestState.isSeekable && latestState.durationMs > 0L) {
                                             latestSeekBy(10_000L, state.mediaToken)
-                                            doubleTapFeedback = "+10s"
+                                            doubleTapAccumSec = if (doubleTapSide == 1 && doubleTapFeedback != null) doubleTapAccumSec + 10 else 10
+                                            doubleTapSide = 1
+                                            doubleTapFeedback = "+${doubleTapAccumSec}s"
+                                            doubleTapSeq++
                                         }
                                     }
                                     else -> latestTogglePlayPause()
