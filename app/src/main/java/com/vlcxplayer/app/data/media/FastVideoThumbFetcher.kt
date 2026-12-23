@@ -6,12 +6,15 @@ import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
+import android.os.CancellationSignal
+import android.os.OperationCanceledException
 import android.os.SystemClock
 import android.util.LruCache
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Size
+import androidx.annotation.RequiresApi
 import coil3.asImage
 import coil3.ImageLoader
 import coil3.decode.DataSource
@@ -22,6 +25,7 @@ import coil3.request.Options
 import coil3.size.Dimension
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.withContext
@@ -80,9 +84,7 @@ class FastVideoThumbFetcher(
             coroutineContext.ensureActive()
             var bitmap: Bitmap? = null
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && uri.scheme.equals("content", ignoreCase = true)) {
-                bitmap = bestEffort {
-                    context.contentResolver.loadThumbnail(uri, Size(thumbWidth, thumbHeight), null)
-                }
+                bitmap = loadThumbnailCancellable(uri, Size(thumbWidth, thumbHeight))
             }
 
             if (bitmap == null) {
@@ -151,6 +153,28 @@ class FastVideoThumbFetcher(
         null
     }
 
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private suspend fun loadThumbnailCancellable(uri: Uri, size: Size): Bitmap? {
+        val signal = CancellationSignal()
+        val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) signal.cancel()
+        }
+        return try {
+            context.contentResolver.loadThumbnail(uri, size, signal)
+        } catch (cancelled: OperationCanceledException) {
+            coroutineContext.ensureActive()
+            null
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        } catch (_: OutOfMemoryError) {
+            null
+        } finally {
+            cancelHandle?.dispose()
+        }
+    }
+
     private fun extractKeyframeFallback(context: Context, uri: Uri): Bitmap? {
         val retriever = MediaMetadataRetriever()
         return try {
@@ -164,7 +188,13 @@ class FastVideoThumbFetcher(
                         thumbHeight
                     )
                 } else {
-                    retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    val width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+                    val height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                    if (width > 0 && height > 0 && width.toLong() * height.toLong() > 3840L * 2160L) {
+                        null
+                    } else {
+                        retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    }
                 }
             }
         } finally {

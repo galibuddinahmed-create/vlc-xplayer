@@ -49,6 +49,13 @@ internal class SubtitleAssetStore(private val filesDir: File) {
                     stage.delete()
                 }
             }
+            if (automaticKey != null) {
+                for (otherExt in extensions) {
+                    if (otherExt != ext) {
+                        File(parent, "matched_$automaticKey.$otherExt").delete()
+                    }
+                }
+            }
             destination.setLastModified(System.currentTimeMillis())
             destination
         }
@@ -57,7 +64,7 @@ internal class SubtitleAssetStore(private val filesDir: File) {
         if (!matchKeyPattern.matches(key)) return@synchronized null
         extensions.mapNotNull { ext ->
             exportSource(File(downloads, "matched_$key.$ext").absolutePath)
-        }.singleOrNull()?.also { it.setLastModified(System.currentTimeMillis()) }
+        }.maxByOrNull(File::lastModified)?.also { it.setLastModified(System.currentTimeMillis()) }
     }
 
     fun exportSource(path: String): File? {

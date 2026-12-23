@@ -92,7 +92,7 @@ object LocalSubtitleMatcher {
             .distinctBy { it.uri }
             .distinctBy {
                 val folder = normalizePath(it.folderPath)
-                if (folder.isBlank()) it.uri.toString() else "$folder/${it.fileName.lowercase()}"
+                if (folder.isBlank()) it.uri.toString() else "$folder/${it.fileName.lowercase(Locale.ROOT)}"
             }
             .mapNotNull { raw ->
                 val (score, reason) = scoreLocalSubtitle(
@@ -129,18 +129,29 @@ object LocalSubtitleMatcher {
                 ?: return@recoverableResult null
             if (bytes.isEmpty()) return@recoverableResult null
 
-            val ext = candidate.fileName.substringAfterLast('.', "srt").lowercase()
-            val dir = File(context.filesDir, "subtitles").apply { mkdirs() }
-            val outFile = File.createTempFile("local_", ".$ext", dir)
-
-            if (ext == "srt" || ext == "vtt") {
+            val rawExt = candidate.fileName.substringAfterLast('.', "srt").lowercase(Locale.ROOT)
+            val ext = if (rawExt in SUBTITLE_EXTS) rawExt else "srt"
+            val decodedUtf8 = if (ext == "srt" || ext == "vtt") {
                 val utf8 = SrtParser.decodeBytesToUtf8(bytes, language)
                 if (SrtParser.parseText(utf8).isEmpty()) return@recoverableResult null
-                outFile.writeText(utf8, StandardCharsets.UTF_8)
+                utf8
             } else {
-                outFile.writeBytes(bytes)
+                null
             }
-            outFile
+
+            val dir = File(context.filesDir, "subtitles").apply { mkdirs() }
+            val outFile = File.createTempFile("local_", ".$ext", dir)
+            try {
+                if (decodedUtf8 != null) {
+                    outFile.writeText(decodedUtf8, StandardCharsets.UTF_8)
+                } else {
+                    outFile.writeBytes(bytes)
+                }
+                outFile
+            } catch (e: Exception) {
+                outFile.delete()
+                throw e
+            }
         }.getOrNull()
     }
 
@@ -154,7 +165,7 @@ object LocalSubtitleMatcher {
         subFolderPath: String,
         preferredLanguageIso3: String = "eng"
     ): Pair<Int, String> {
-        val ext = subFilename.substringAfterLast('.', "").lowercase()
+        val ext = subFilename.substringAfterLast('.', "").lowercase(Locale.ROOT)
         if (ext !in SUBTITLE_EXTS) return 0 to ""
 
         val videoStem = videoFilename.substringBeforeLast('.').trim()
@@ -366,7 +377,7 @@ object LocalSubtitleMatcher {
                         val nextPath = if (currentRelPath.isBlank()) name else "$currentRelPath/$name"
                         collectFromSafTree(context, treeUri, docId, nextPath, depth + 1, out)
                     } else {
-                        val ext = name.substringAfterLast('.', "").lowercase()
+                        val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
                         if (ext in SUBTITLE_EXTS) {
                             val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
                             out.add(RawLocalSub(docUri, name, currentRelPath))
@@ -403,33 +414,31 @@ object LocalSubtitleMatcher {
         val special: Boolean,
         val unknownLanguage: Boolean = false
     )
-    private val trailingTag = Regex("""(?i)(?:^|[. _-]+)([a-z][a-z0-9]*)(?:[)\]])?$""")
-    private val trailingFlag = Regex("""(?i)(?:[. _-]+|\s*[(\[])(forced|default|cc|sdh|hi)[)\]]$""")
-    private val regionTag = Regex("""(?i)(?:^|[. _-]+)([a-z]{2,3})[-_]([a-z]{2}|\d{3})$""")
-    private val languageAliases: Map<String, String> by lazy {
-        buildMap {
-            for (iso2 in Locale.getISOLanguages()) {
-                val locale = Locale.forLanguageTag(iso2)
-                val iso3 = recoverableResult { locale.isO3Language }.getOrNull() ?: continue
-                put(iso2, iso3)
-                put(iso3, iso3)
-                val name = locale.getDisplayLanguage(Locale.ENGLISH).lowercase(Locale.ROOT)
-                if (name.all(Char::isLetter)) put(name, iso3)
-            }
-            putAll(mapOf("fre" to "fra", "ger" to "deu", "dut" to "nld", "chi" to "zho",
-                "cze" to "ces", "gre" to "ell", "rum" to "ron", "per" to "fas", "may" to "msa",
-                "slo" to "slk", "baq" to "eus", "alb" to "sqi", "arm" to "hye", "geo" to "kat",
-                "ice" to "isl", "mac" to "mkd", "wel" to "cym", "espanol" to "spa", "pob" to "por"))
+    private val trailingTag = Regex("""(?i)(?:(?:^|[. _-]*)\(([a-z][a-z0-9]*)\)|(?:^|[. _-]*)\[([a-z][a-z0-9]*)\]|(?:^|[. _-]+)([a-z][a-z0-9]*))$""")
+    private val trailingFlag = Regex("""(?i)\s*(?:\((forced|default|cc|sdh|hi)\)|\[(forced|default|cc|sdh|hi)\])$""")
+    private val regionTag = Regex("""(?i)(?:(?:^|[. _-]*)\(([a-z]{2,3})[-_]([a-z]{2}|\d{3})\)|(?:^|[. _-]*)\[([a-z]{2,3})[-_]([a-z]{2}|\d{3})\]|(?:^|[. _-]+)([a-z]{2,3})[-_]([a-z]{2}|\d{3}))$""")
+    private val exactRegionTag = Regex("""(?i)^([a-z]{2,3})[-_]([a-z]{2}|\d{3})$""")
+
+    private fun MatchResult.firstCaptured(vararg indices: Int): String? {
+        for (idx in indices) {
+            val value = groupValues.getOrNull(idx)
+            if (!value.isNullOrEmpty()) return value
         }
+        return null
     }
 
-    private fun canonicalLanguage(language: String): String? {
-        val key = fold(language)
-        return languageAliases[key] ?: regionTag.matchEntire(key)?.groupValues?.get(1)?.let(languageAliases::get)
+    internal fun canonicalLanguage(language: String): String? {
+        val key = fold(language).trim()
+        return OnlineSubtitleSupport.languageToIso3[key]
+            ?: exactRegionTag.matchEntire(key)?.groupValues?.get(1)?.let(OnlineSubtitleSupport.languageToIso3::get)
     }
 
-    private val releaseTag = setOf("ts", "tc", "hd", "web", "cam", "hdr", "dv", "sd", "fhd", "uhd", "dts", "aac",
-        "av1", "ac3", "yts", "nf", "evo", "ntb")
+    private val releaseTag = setOf(
+        "ts", "tc", "hd", "web", "cam", "hdr", "dv", "sd", "fhd", "uhd", "dts", "aac",
+        "av1", "ac3", "yts", "nf", "evo", "ntb", "dl", "rip", "mkv", "psa", "mp4", "avi",
+        "h264", "h265", "x264", "x265", "hevc", "webdl", "bdrip", "brrip", "dvdrip",
+        "hdtv", "rarbg", "yify", "flux"
+    )
     private val unknownSuffix = Regex("""[._][A-Za-z]{2,3}(?:[)\]])?$""")
     private val genericIndex = Regex("""\d{1,3}""")
 
@@ -448,24 +457,25 @@ object LocalSubtitleMatcher {
         while (stem.isNotEmpty() && !isTitle(stem)) {
             val wrappedFlag = trailingFlag.find(stem)
             if (wrappedFlag != null) {
-                special = special || wrappedFlag.groupValues[1].lowercase(Locale.ROOT) != "default"
+                val flag = wrappedFlag.firstCaptured(1, 2).orEmpty().lowercase(Locale.ROOT)
+                special = special || flag != "default"
                 stem = stem.substring(0, wrappedFlag.range.first).trimEnd()
                 continue
             }
             val region = regionTag.find(stem)
-            val regional = region?.groupValues?.get(1)?.let(::canonicalLanguage)
+            val regional = region?.firstCaptured(1, 3, 5)?.let(::canonicalLanguage)
             if (region != null && regional != null && language == null) {
                 language = regional
                 stem = stem.substring(0, region.range.first).trimEnd()
                 continue
             }
             val match = trailingTag.find(stem) ?: break
-            val literal = match.groupValues[1]
+            val literal = match.firstCaptured(1, 2, 3) ?: break
             val tag = literal.lowercase(Locale.ROOT)
             val before = stem.substring(0, match.range.first).trimEnd()
             val hiFlag = tag == "hi" && !isTitle(before) &&
-                (regionTag.find(before)?.groupValues?.get(1)?.let(::canonicalLanguage) != null ||
-                    trailingTag.find(before)?.groupValues?.get(1)?.let(::canonicalLanguage) != null)
+                (regionTag.find(before)?.firstCaptured(1, 3, 5)?.let(::canonicalLanguage) != null ||
+                    trailingTag.find(before)?.firstCaptured(1, 2, 3)?.let(::canonicalLanguage) != null)
             if (tag in specialTags || hiFlag) {
                 special = special || tag != "default"
             } else {
@@ -479,7 +489,7 @@ object LocalSubtitleMatcher {
                         break
                     }
                     language = code
-                } else if (before.isNotEmpty() && tag !in releaseTag && unknownSuffix.containsMatchIn(stem) && !unknownLanguage) {
+                } else if (before.isNotEmpty() && tag !in releaseTag && unknownSuffix.containsMatchIn(stem) && language == null && !unknownLanguage) {
                     unknownLanguage = true
                 } else break
             }
@@ -528,5 +538,5 @@ object LocalSubtitleMatcher {
             .toSet()
 
     private fun normalizePath(path: String): String =
-        path.replace('\\', '/').trim('/').lowercase().removePrefix("storage/emulated/0/").removePrefix("sdcard/")
+        path.replace('\\', '/').trim('/').lowercase(Locale.ROOT).removePrefix("storage/emulated/0/").removePrefix("sdcard/")
 }

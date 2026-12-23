@@ -86,6 +86,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -164,11 +165,12 @@ fun LibraryScreen(
     onDeleteSelected: () -> Unit,
     onPlayStream: (url: String, title: String, remember: Boolean) -> Unit,
     onDeleteStream: (String) -> Unit,
-    onSaveSettings: (AppSettings, (Boolean) -> Unit) -> Unit
+    onSaveSettings: (AppSettings, (Boolean) -> Unit) -> Unit,
+    backupActions: (@Composable (enabled: Boolean, onBusy: (Boolean) -> Unit, onRestored: () -> Unit) -> Unit)? = null
 ) {
     val colors = LocalXColors.current
     var sortMenuOpen by remember { mutableStateOf(false) }
-    var settingsOpen by remember { mutableStateOf(false) }
+    var settingsOpen by rememberSaveable { mutableStateOf(false) }
     var historyExpanded by remember { mutableStateOf(false) }
     val inPublicSelection = state.selectedVideoIds.isNotEmpty()
     val folderPlaylist = remember(state.selectedFolder?.videos) {
@@ -269,7 +271,7 @@ fun LibraryScreen(
                             manualRefreshTick++
                             onRefresh()
                         }
-                        LaunchedEffect(state.isRefreshing, state.activeTab, state.selectedFolder, state.isSearchActive) {
+                        LaunchedEffect(state.isRefreshing, state.activeTab, state.selectedFolder?.bucketId, state.isSearchActive) {
                             if (!state.isRefreshing && pullToRefreshState.distanceFraction > 0f) {
                                 pullToRefreshState.animateToHidden()
                             }
@@ -424,7 +426,8 @@ fun LibraryScreen(
             settings = state.settings,
             onPickSubtitleFolder = onPickSubtitleFolder,
             onDismiss = { settingsOpen = false },
-            onSave = onSaveSettings
+            onSave = onSaveSettings,
+            backupActions = backupActions
         )
     }
 }
@@ -726,7 +729,7 @@ private fun DockItem(
     ) {
         Icon(
             imageVector = icon,
-            contentDescription = label,
+            contentDescription = if (selected) null else label,
             tint = if (selected) Color.White else XTextSecondary,
             modifier = Modifier.size(18.dp)
         )
@@ -1224,8 +1227,11 @@ private fun PreviouslyWatchedRow(
                 )
                 Spacer(Modifier.height(3.dp))
                 Text(
-                    text = if (item.completed) "Completed" else
-                        "${Formatters.formatDuration(item.positionMs)} / ${Formatters.formatDuration(item.durationMs)}",
+                    text = when {
+                        item.completed -> "Completed"
+                        item.durationMs > 0L -> "${Formatters.formatDuration(item.positionMs)} / ${Formatters.formatDuration(item.durationMs)}"
+                        else -> Formatters.formatDuration(item.positionMs)
+                    },
                     color = XTextSecondary,
                     fontSize = 11.sp
                 )
@@ -1603,10 +1609,10 @@ private fun NetworkStreamTab(
     onPickSingleVideo: () -> Unit
 ) {
     val colors = LocalXColors.current
-    var urlInput by remember { mutableStateOf("") }
-    var titleInput by remember { mutableStateOf("") }
-    var rememberStream by remember { mutableStateOf(false) }
-    var invalidInput by remember { mutableStateOf(false) }
+    var urlInput by rememberSaveable { mutableStateOf("") }
+    var titleInput by rememberSaveable { mutableStateOf("") }
+    var rememberStream by rememberSaveable { mutableStateOf(false) }
+    var invalidInput by rememberSaveable { mutableStateOf(false) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -1636,7 +1642,7 @@ private fun NetworkStreamTab(
                         onValueChange = { urlInput = it; invalidInput = false },
                         isError = invalidInput,
                         supportingText = if (invalidInput) {
-                            { Text("Enter a valid HTTP, HTTPS or RTSP URL with a host.") }
+                            { Text("Enter a valid HTTP, HTTPS, RTSP, RTMP, UDP or RTP URL with a host.") }
                         } else null,
                         label = { Text("Stream URL") },
                         placeholder = { Text("https://example.com/video.m3u8", color = XTextMuted) },

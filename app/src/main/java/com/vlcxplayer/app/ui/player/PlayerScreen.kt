@@ -54,6 +54,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -171,7 +172,8 @@ fun PlayerScreen(
     onSelectAspectMode: (AspectMode) -> Unit,
     onSetSleepTimerMinutes: (Int?) -> Unit,
     onToggleBackgroundAudio: (Boolean) -> Unit,
-    onToggleHwDecoding: (Boolean) -> Unit
+    onToggleHwDecoding: (Boolean) -> Unit,
+    onScrubbingChange: (Boolean) -> Unit = {}
 ) {
     var containerSize by remember { mutableStateOf(IntSize.Zero) }
     var gestureMode by remember(state.mediaToken) { mutableStateOf(GestureMode.NONE) }
@@ -182,7 +184,7 @@ fun PlayerScreen(
     var pendingGestureX by remember(state.mediaToken) { mutableFloatStateOf(0f) }
     var pendingGestureY by remember(state.mediaToken) { mutableFloatStateOf(0f) }
     var ignoreCurrentDrag by remember(state.mediaToken) { mutableStateOf(false) }
-    var doubleTapFeedback by remember { mutableStateOf<String?>(null) }
+    var doubleTapFeedback by remember(state.mediaToken) { mutableStateOf<String?>(null) }
     var doubleTapSide by remember(state.mediaToken) { mutableIntStateOf(0) }
     var doubleTapAccumSec by remember(state.mediaToken) { mutableIntStateOf(0) }
     var doubleTapSeq by remember(state.mediaToken) { mutableIntStateOf(0) }
@@ -201,6 +203,7 @@ fun PlayerScreen(
     val latestVolumeGestureStart by rememberUpdatedState(onVolumeGestureStart)
     val latestBrightnessDrag by rememberUpdatedState(onBrightnessDrag)
     val latestVolumeDrag by rememberUpdatedState(onVolumeDrag)
+    val latestOnScrubbingChange by rememberUpdatedState(onScrubbingChange)
 
     val canSeek = state.isSeekable && state.durationMs > 0L
     BackHandler(enabled = !state.isInPipMode, onBack = onBack)
@@ -218,6 +221,19 @@ fun PlayerScreen(
         if (state.isInPipMode || state.activeSheet != ActiveSheet.NONE || state.errorMessage != null || state.isLocked) {
             gestureMode = GestureMode.NONE
             seekDeltaMs = 0L
+            doubleTapFeedback = null
+            doubleTapSide = 0
+            doubleTapAccumSec = 0
+        }
+    }
+
+    LaunchedEffect(state.controlsVisible, state.isLocked, state.isInPipMode, state.activeSheet, state.errorMessage, canSeek) {
+        if ((!state.controlsVisible || state.isLocked || state.isInPipMode ||
+                state.activeSheet != ActiveSheet.NONE || state.errorMessage != null || !canSeek) &&
+            isScrubbingSlider
+        ) {
+            isScrubbingSlider = false
+            latestOnScrubbingChange(false)
         }
     }
 
@@ -351,6 +367,9 @@ fun PlayerScreen(
                                     if (abs(x) > abs(y) * 1.25f && abs(x) > dragSlopPx) {
                                         if (latestState.isSeekable && latestState.durationMs > 0L) {
                                             gestureMode = GestureMode.SEEK
+                                        } else {
+                                            ignoreCurrentDrag = true
+                                            return@detectDragGestures
                                         }
                                     } else if (abs(y) > dragSlopPx) {
                                         gestureMode = if (change.position.x < w / 2f) {
@@ -473,6 +492,7 @@ fun PlayerScreen(
                         .align(Alignment.TopCenter)
                         .fillMaxWidth()
                         .background(Brush.verticalGradient(listOf(Color(0xCC000000), Color.Transparent)))
+                        .pointerInput(Unit) { detectDragGestures { change, _ -> change.consume() } }
                         .padding(horizontal = 14.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -558,11 +578,21 @@ fun PlayerScreen(
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xE0000000))))
+                        .pointerInput(Unit) { detectDragGestures { change, _ -> change.consume() } }
                         .padding(horizontal = 16.dp, vertical = 12.dp)
                 ) {
                     val positionMs by playbackPosition.collectAsState()
                     val effectivePos = if (isScrubbingSlider) sliderPositionMs.toLong() else positionMs
                     val maxDuration = state.durationMs.coerceAtLeast(1L)
+
+                    DisposableEffect(state.mediaToken) {
+                        onDispose {
+                            if (isScrubbingSlider) {
+                                isScrubbingSlider = false
+                                latestOnScrubbingChange(false)
+                            }
+                        }
+                    }
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -578,14 +608,22 @@ fun PlayerScreen(
                             value = effectivePos.coerceIn(0L, maxDuration).toFloat(),
                             enabled = canSeek,
                             onValueChange = {
-                                isScrubbingSlider = true
+                                if (!isScrubbingSlider) {
+                                    isScrubbingSlider = true
+                                    latestOnScrubbingChange(true)
+                                }
                                 sliderPositionMs = it
                             },
                             onValueChangeFinished = {
-                                if (isScrubbingSlider && canSeek && latestState.mediaToken == state.mediaToken) {
-                                    onSeekTo(sliderPositionMs.toLong(), state.mediaToken)
+                                if (isScrubbingSlider && latestState.isSeekable && latestState.durationMs > 0L &&
+                                    latestState.mediaToken == state.mediaToken
+                                ) {
+                                    latestSeekTo(sliderPositionMs.toLong(), state.mediaToken)
                                 }
-                                isScrubbingSlider = false
+                                if (isScrubbingSlider) {
+                                    isScrubbingSlider = false
+                                    latestOnScrubbingChange(false)
+                                }
                             },
                             valueRange = 0f..maxDuration.toFloat(),
                             modifier = Modifier
@@ -642,11 +680,6 @@ fun PlayerScreen(
                     }
                 }
             }
-        }
-
-        if (!state.isInPipMode && !state.isLocked && state.activeSheet == ActiveSheet.NONE) {
-            SleepNotice(sleepRemaining, state.sleepAtEpisodeEnd, state.controlsVisible,
-                Modifier.align(Alignment.TopCenter).padding(top = 62.dp))
         }
 
         // 7. Gesture HUD Overlays (rendered above Cinema Player HUD so controls never obscure seek/brightness/volume feedback)
@@ -715,18 +748,27 @@ fun PlayerScreen(
                 }
             }
 
-            // Toast Pill
-            state.toastMessage?.let { msg ->
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(top = 68.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(XGlassPill)
-                        .border(0.75.dp, XGlassBorder, RoundedCornerShape(10.dp))
-                        .padding(horizontal = 16.dp, vertical = 8.dp)
-                ) {
-                    Text(msg, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+            // Top-center Sleep Notice + Toast stacked so they never overlap
+            Column(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 62.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (!state.isLocked && state.activeSheet == ActiveSheet.NONE) {
+                    SleepNotice(sleepRemaining, state.sleepAtEpisodeEnd, state.controlsVisible, Modifier)
+                }
+                state.toastMessage?.let { msg ->
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(XGlassPill)
+                            .border(0.75.dp, XGlassBorder, RoundedCornerShape(10.dp))
+                            .padding(horizontal = 16.dp, vertical = 8.dp)
+                    ) {
+                        Text(msg, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    }
                 }
             }
         }

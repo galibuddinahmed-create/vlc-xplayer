@@ -1,5 +1,6 @@
 package com.vlcxplayer.app.ui.player
 
+import android.content.ActivityNotFoundException
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -71,6 +72,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.vlcxplayer.app.data.subtitle.LocalSubtitleCandidate
 import com.vlcxplayer.app.data.subtitle.OnlineSubtitleCandidate
+import com.vlcxplayer.app.data.subtitle.OnlineSubtitleSupport
 import com.vlcxplayer.app.data.subtitle.SrtParser
 import com.vlcxplayer.app.data.subtitle.SubtitleCue
 import com.vlcxplayer.app.data.subtitle.SubtitleAssetStore
@@ -89,7 +91,9 @@ import com.vlcxplayer.app.ui.theme.XTextPrimary
 import com.vlcxplayer.app.ui.theme.XTextSecondary
 
 import java.io.File
+import java.util.Locale
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -216,7 +220,7 @@ private fun SubtitleExportButton(path: String, sourceName: String?) {
         if (source != null && uri != null) {
             saving = true
             scope.launch {
-                val saved = withContext(Dispatchers.IO) {
+                val saved = withContext(Dispatchers.IO + NonCancellable) {
                     runCatching {
                         val file = SubtitleAssetStore(context.filesDir).exportSource(source) ?: return@runCatching false
                         // Read before opening the destination; this action never changes the in-app copy.
@@ -235,8 +239,15 @@ private fun SubtitleExportButton(path: String, sourceName: String?) {
             val ext = File(path).extension
             val clean = sourceName.orEmpty().substringAfterLast('/').substringAfterLast('\\')
                 .substringBeforeLast('.').replace(Regex("""[^\p{L}\p{N}._ -]"""), "_").trim('.', ' ').take(100)
+            val base = clean.ifBlank { "Subtitle" }
+            val suggestedName = if (ext.isNotBlank()) "$base.$ext" else base
             pendingSource = path
-            runCatching { export.launch("${clean.ifBlank { "Subtitle" }}.$ext") }.onFailure {
+            try {
+                export.launch(suggestedName)
+            } catch (_: ActivityNotFoundException) {
+                pendingSource = null
+                Toast.makeText(context, "No file picker app available", Toast.LENGTH_SHORT).show()
+            } catch (_: Exception) {
                 pendingSource = null
                 Toast.makeText(context, "Couldn’t open the file picker", Toast.LENGTH_SHORT).show()
             }
@@ -417,7 +428,7 @@ private fun OnlineSearchTab(
                         .clickable { langExpanded = true }
                         .padding(horizontal = 10.dp, vertical = 14.dp)
                 ) {
-                    Text(subState.languageIso3.uppercase(), color = AccentText, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Text(subState.languageIso3.uppercase(Locale.ROOT), color = AccentText, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 }
                 DropdownMenu(
                     expanded = langExpanded,
@@ -483,6 +494,17 @@ private fun OnlineSearchTab(
             Text(subState.statusMessage, color = XGreenSuccess, fontSize = 12.sp, fontWeight = FontWeight.Medium)
         }
 
+        val keyedCandidates = remember(subState.candidates) {
+            val seen = mutableMapOf<String, Int>()
+            subState.candidates.map { candidate ->
+                val baseKey = onlineCandidateKey(candidate)
+                val count = seen.getOrDefault(baseKey, 0)
+                seen[baseKey] = count + 1
+                val uniqueKey = if (count == 0) baseKey else "$baseKey#$count"
+                uniqueKey to candidate
+            }
+        }
+
         LazyColumn(
             modifier = Modifier
                 .fillMaxWidth()
@@ -491,7 +513,7 @@ private fun OnlineSearchTab(
             verticalArrangement = Arrangement.spacedBy(8.dp),
             contentPadding = PaddingValues(bottom = 14.dp)
         ) {
-            items(subState.candidates, key = { "${it.provider}:${it.id}:${it.downloadUrl}" }) { candidate ->
+            items(keyedCandidates, key = { it.first }) { (_, candidate) ->
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -521,7 +543,7 @@ private fun OnlineSearchTab(
                                 BadgePill(text = "EXACT HASH", bg = Color(0x3334D399), fg = XGreenSuccess)
                             }
                             if (candidate.fps != null) {
-                                BadgePill(text = "${String.format("%.2f", candidate.fps)} fps", bg = colors.bg, fg = XTextSecondary)
+                                BadgePill(text = "${String.format(Locale.ROOT, "%.2f", candidate.fps)} fps", bg = colors.bg, fg = XTextSecondary)
                             }
                             if (candidate.matchReason.isNotBlank() && candidate.matchReason != candidate.provider) {
                                 Text(
@@ -799,6 +821,35 @@ private fun DelayStepButton(label: String, modifier: Modifier = Modifier, onClic
         contentAlignment = Alignment.Center
     ) {
         Text(label, color = XTextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+private val subtitleExtRegex = Regex("""(?i)\.(srt|ass|ssa|vtt|sbv|sub|ttml|dfxp|zip)$""")
+private val nonWordRegex = Regex("""[^\p{L}\p{N}]+""")
+
+private fun normalizedSubtitleName(text: String): String =
+    text.replace(subtitleExtRegex, "")
+        .lowercase(Locale.ROOT)
+        .replace(nonWordRegex, " ")
+        .trim()
+
+private fun onlineCandidateKey(candidate: OnlineSubtitleCandidate): String {
+    val name = normalizedSubtitleName(candidate.fileName)
+    val release = normalizedSubtitleName(candidate.releaseName)
+    return if (name.isBlank() || release.isBlank() ||
+        release in setOf("subtitle", "subtitles", "english") || candidate.nameInferred
+    ) {
+        "${candidate.provider}:${candidate.id}:${candidate.fileName}"
+    } else {
+        listOf(
+            name,
+            release,
+            OnlineSubtitleSupport.languageKey(candidate.language),
+            candidate.forced,
+            candidate.hearingImpaired,
+            candidate.aiTranslated,
+            candidate.fps?.let { kotlin.math.round(it * 100) }
+        ).joinToString("|")
     }
 }
 

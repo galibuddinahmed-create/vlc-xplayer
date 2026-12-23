@@ -23,7 +23,8 @@ internal class PlaybackHistoryToken internal constructor(
  */
 internal class PlaybackHistoryStore(
     private val dao: PlaybackStateDao,
-    private val scope: CoroutineScope
+    private val scope: CoroutineScope,
+    private val onStorageError: ((Throwable) -> Unit)? = null
 ) {
     private val tokens = mutableMapOf<String, WeakReference<PlaybackHistoryGeneration>>()
     private var tail: Deferred<*>? = null
@@ -86,6 +87,20 @@ internal class PlaybackHistoryStore(
         }
     }
 
+    @Synchronized
+    fun hideWatchHistory(uris: Collection<String>): Deferred<Unit> {
+        val unique = uris.distinct()
+        unique.forEach { uriString ->
+            tokens[uriString]?.get()?.let { it.visibility++ }
+        }
+        return enqueue {
+            val existing = unique.mapNotNull { uriString ->
+                if (dao.getState(uriString) != null) HiddenPlaybackHistoryEntity(uriString) else null
+            }
+            if (existing.isNotEmpty()) dao.hideWatchHistoryAll(existing)
+        }
+    }
+
     fun markReplayStarted(token: PlaybackHistoryToken): Deferred<Unit> = enqueue {
         val reveal = synchronized(this) {
             val allowed = token.mayReveal && token.openedVisibility == token.generation.visibility && valid(token)
@@ -96,7 +111,7 @@ internal class PlaybackHistoryStore(
     }
 
     fun unhideWatchHistory(uris: Collection<String>): Deferred<Unit> = enqueue {
-        dao.unhideWatchHistory(uris.distinct())
+        dao.unhideWatchHistoryChunked(uris.distinct())
     }
 
     @Synchronized
@@ -120,7 +135,14 @@ internal class PlaybackHistoryStore(
         val previous = tail
         return scope.async {
             previous?.join()
-            operation()
+            try {
+                operation()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                onStorageError?.invoke(error)
+                throw error
+            }
         }.also { tail = it }
     }
 }

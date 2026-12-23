@@ -17,8 +17,6 @@ abstract class AppDatabase : RoomDatabase() {
 
     companion object {
         internal const val DATABASE_NAME = "vlcxplayer.db"
-        @Volatile
-        private var INSTANCE: AppDatabase? = null
 
         private val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) = Unit
@@ -69,11 +67,5 @@ abstract class AppDatabase : RoomDatabase() {
                 .openHelperFactory(PreserveDatabaseOnCorruption(report))
                 .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
                 .build()
-
-        internal fun getInstance(context: Context, report: (StorageFailure) -> Unit): AppDatabase {
-            return INSTANCE ?: synchronized(this) {
-                INSTANCE ?: build(context, DATABASE_NAME, report).also { INSTANCE = it }
-            }
-        }
     }
 }

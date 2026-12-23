@@ -4,6 +4,8 @@ import com.vlcxplayer.app.util.recoverableResult
 import java.io.File
 import java.io.FilterInputStream
 import java.io.InputStream
+import java.nio.charset.Charset
+import java.nio.charset.StandardCharsets
 import java.text.Normalizer
 import java.util.Locale
 import java.util.zip.CRC32
@@ -23,6 +25,15 @@ internal object SubtitlePack {
     private val modifier = Regex("""(?i)(?:^|[._ -])(?:forced|sdh|cc)(?=$|[._ -])""")
     private val marks = Regex("""\p{M}+""")
     private val separators = Regex("""[^\p{L}\p{N}]+""")
+    private val brazilianLocale = Regex("""(?i)(?:^|[. _-])(?:pt[-_]br|pob)(?:$|[. _-])""")
+    private val europeanPortugueseLocale = Regex("""(?i)(?:^|[. _-])pt[-_]pt(?:$|[. _-])""")
+    private val zipCharsets: List<Charset> by lazy {
+        listOfNotNull(
+            StandardCharsets.UTF_8,
+            runCatching { Charset.forName("CP437") }.getOrNull(),
+            runCatching { Charset.forName("windows-1252") }.getOrNull()
+        ).distinct()
+    }
 
     /** Inspect the actual response rather than trusting a provider's archive flag. */
     fun readDownload(input: InputStream): ByteArray = readBySignature(input, allowGzip = true)
@@ -65,44 +76,87 @@ internal object SubtitlePack {
         }
 
         val opened = mutableListOf<Pair<File, ZipFile>>()
-        fun open(data: ByteArray): ZipFile {
-            val file = File.createTempFile("subtitle_pack_", ".zip", cacheDir)
-            try {
-                file.writeBytes(data)
-                return ZipFile(file).also { opened += file to it }
-            } catch (failure: Exception) {
-                file.delete()
-                throw failure
-            }
-        }
         try {
             val budget = Budget()
             val target = MediaFilenameParser.parse(video)
             val entries = mutableListOf<Member>()
             val nested = mutableListOf<Nested>()
-            fun scan(zip: ZipFile, prefix: String?, mayNest: Boolean) {
-                require(zip.size() <= MAX_ENTRIES - budget.entries) { "Too many archive entries" }
-                budget.entries += zip.size()
-                for (entry in zip.entries()) {
-                    // Member names are metadata only, never used as filesystem paths.
-                    if (entry.isDirectory || entry.size !in 1L..TEXT_LIMIT.toLong() || entry.name.length > 512) continue
-                    val name = listOfNotNull(prefix, entry.name.replace('\\', '/')).joinToString("/")
-                    if (mayNest && name.endsWith(".zip", true) && nested.size < MAX_NESTED) {
-                        nested += Nested(zip, entry, name.substringBeforeLast('.'))
-                        continue
+            fun openAndScan(data: ByteArray, prefix: String?, mayNest: Boolean) {
+                val file = File.createTempFile("subtitle_pack_", ".zip", cacheDir)
+                var zip: ZipFile? = null
+                try {
+                    file.writeBytes(data)
+                    val rawEntries = mutableListOf<ZipEntry>()
+                    var lastDecodeError: Exception? = null
+                    for (charset in zipCharsets) {
+                        val candidate = try {
+                            ZipFile(file, charset)
+                        } catch (e: IllegalArgumentException) {
+                            lastDecodeError = e
+                            continue
+                        } catch (e: java.util.zip.ZipException) {
+                            // OpenJDK 17+ / Android 14+ throws ZipException ("invalid CEN header (bad entry name or comment)")
+                            // instead of IllegalArgumentException for legacy non-UTF-8 ZIP member names.
+                            if (e.message?.contains("bad entry name", ignoreCase = true) == true) {
+                                lastDecodeError = e
+                                continue
+                            }
+                            throw e
+                        }
+                        if (candidate.size() > MAX_ENTRIES - budget.entries) {
+                            recoverableResult { candidate.close() }
+                            throw IllegalArgumentException("Too many archive entries")
+                        }
+                        try {
+                            rawEntries.clear()
+                            val enum = candidate.entries()
+                            while (enum.hasMoreElements()) {
+                                rawEntries += enum.nextElement()
+                            }
+                            zip = candidate
+                            break
+                        } catch (e: IllegalArgumentException) {
+                            recoverableResult { candidate.close() }
+                            lastDecodeError = e
+                        } catch (e: java.util.zip.ZipException) {
+                            recoverableResult { candidate.close() }
+                            if (e.message?.contains("bad entry name", ignoreCase = true) == true) {
+                                lastDecodeError = e
+                            } else {
+                                throw e
+                            }
+                        }
                     }
-                    val rank = rankEntry(video, target, name, language) ?: continue
-                    entries += Member(zip, entry, rank)
+                    val openedZip = zip ?: throw (lastDecodeError ?: IllegalArgumentException("Could not open subtitle archive."))
+                    opened += file to openedZip
+                    budget.entries += openedZip.size()
+                    for (entry in rawEntries) {
+                        // Member names are metadata only, never used as filesystem paths.
+                        if (entry.isDirectory || entry.name.length > 512) continue
+                        val name = listOfNotNull(prefix, entry.name.replace('\\', '/')).joinToString("/")
+                        if (mayNest && name.endsWith(".zip", true) && nested.size < MAX_NESTED) {
+                            if (entry.size in 1L..NESTED_BUDGET.toLong()) {
+                                nested += Nested(openedZip, entry, name.substringBeforeLast('.'))
+                            }
+                            continue
+                        }
+                        if (entry.size !in 1L..TEXT_LIMIT.toLong()) continue
+                        val rank = rankEntry(video, target, name, language) ?: continue
+                        entries += Member(openedZip, entry, rank)
+                    }
+                } catch (failure: Exception) {
+                    if (zip == null) file.delete()
+                    throw failure
                 }
             }
 
-            scan(open(payload), null, mayNest = !gzip)
+            openAndScan(payload, null, mayNest = !gzip)
             for (inner in nested) {
                 val size = inner.entry.size.toInt()
                 if (size > budget.nestedBytes) continue
                 budget.nestedBytes -= size
-                val data = readMember(inner.zip, inner.entry, budget) ?: continue
-                if (isZip(data)) recoverableResult { scan(open(data), inner.name, mayNest = false) }
+                val data = readMember(inner.zip, inner.entry, budget, maxSize = NESTED_BUDGET) ?: continue
+                if (isZip(data)) recoverableResult { openAndScan(data, inner.name, mayNest = false) }
             }
 
             for ((rank, contenders) in entries.sortedByDescending { it.rank }.groupBy { it.rank }) {
@@ -130,15 +184,17 @@ internal object SubtitlePack {
         error("No readable subtitle matching this video and language was found in the ZIP archive.")
     }
 
-    private fun readMember(zip: ZipFile, entry: ZipEntry, budget: Budget): ByteArray? {
-        if (entry.size !in 1L..minOf(budget.bytes, TEXT_LIMIT).toLong()) return null
+    private fun readMember(zip: ZipFile, entry: ZipEntry, budget: Budget, maxSize: Int = TEXT_LIMIT): ByteArray? {
+        if (entry.size !in 1L..minOf(budget.bytes, maxSize).toLong()) return null
+        val entryLimit = minOf(entry.size.toInt(), budget.bytes)
         return recoverableResult {
             var read = 0
             zip.getInputStream(entry).use { member ->
                 val bounded = object : FilterInputStream(member) {
                     override fun read(b: ByteArray, off: Int, len: Int): Int {
-                        if (budget.bytes <= 0) return -1
-                        val count = super.read(b, off, minOf(len, budget.bytes))
+                        val remainingForEntry = (entry.size - read + 1L).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+                        if (budget.bytes <= 0 || remainingForEntry <= 0) return -1
+                        val count = super.read(b, off, minOf(len, budget.bytes, remainingForEntry))
                         if (count > 0) {
                             budget.bytes -= count
                             read += count
@@ -146,7 +202,7 @@ internal object SubtitlePack {
                         return count
                     }
                 }
-                SrtParser.readSubtitle(bounded, minOf(entry.size.toInt(), budget.bytes))
+                SrtParser.readSubtitle(bounded, entryLimit)
             }.also {
                 require(read.toLong() == entry.size)
                 require(CRC32().apply { update(it) }.value == entry.crc)
@@ -163,12 +219,15 @@ internal object SubtitlePack {
         if (ext !in formats) return null
         val scoreName = basename.substringBeforeLast('.') + ".srt"
         val (stem, suffixLanguage) = LocalSubtitleMatcher.archiveNameParts(video, scoreName)
-        val folderLanguage = name.substringBeforeLast('/', "").substringAfterLast('/').takeIf { it.isNotBlank() }
-            ?.let { LocalSubtitleMatcher.subtitleLanguageTag("$it.srt") }
+        val folderName = name.substringBeforeLast('/', "").substringAfterLast('/').takeIf { it.isNotBlank() }
+        val folderLanguage = folderName?.let(LocalSubtitleMatcher::canonicalLanguage)
         val tagged = suffixLanguage ?: folderLanguage
         val localeName = basename.substringBeforeLast('.')
-        val brazilian = Regex("""(?i)(?:^|[. _-])(?:pt[-_]br|pob)(?:$|[. _-])""").containsMatchIn(localeName)
-        val preferredTag = if (brazilian && suffixLanguage == "por") "pt-br" else tagged
+        val baseBrazilian = brazilianLocale.containsMatchIn(localeName)
+        val folderBrazilian = folderName != null &&
+            (brazilianLocale.containsMatchIn(folderName) || OnlineSubtitleSupport.languageKey(folderName) == "pt-br")
+        val brazilian = baseBrazilian || (folderBrazilian && (suffixLanguage == null || !europeanPortugueseLocale.containsMatchIn(localeName)))
+        val preferredTag = if (brazilian && tagged == "por") "pt-br" else tagged
         val wantsAnyLanguage = language.equals("all", true)
         val sameLanguage = preferredTag != null && OnlineSubtitleSupport.languageMatches(preferredTag, language)
         if (tagged != null && !wantsAnyLanguage && !sameLanguage) return null

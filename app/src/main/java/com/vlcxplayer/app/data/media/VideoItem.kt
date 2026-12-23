@@ -2,6 +2,7 @@ package com.vlcxplayer.app.data.media
 
 import android.net.Uri
 import androidx.compose.runtime.Immutable
+import java.util.Locale
 
 @Immutable
 data class VideoItem(
@@ -68,9 +69,9 @@ object Formatters {
         val minutes = (totalSeconds % 3600L) / 60L
         val seconds = totalSeconds % 60L
         return if (hours > 0) {
-            String.format("%02d:%02d:%02d", hours, minutes, seconds)
+            String.format(Locale.ROOT, "%02d:%02d:%02d", hours, minutes, seconds)
         } else {
-            String.format("%02d:%02d", minutes, seconds)
+            String.format(Locale.ROOT, "%02d:%02d", minutes, seconds)
         }
     }
 
@@ -80,9 +81,9 @@ object Formatters {
         val mb = kb * 1024.0
         val gb = mb * 1024.0
         return when {
-            bytes >= gb -> String.format("%.2f GB", bytes / gb)
-            bytes >= mb -> String.format("%.1f MB", bytes / mb)
-            bytes >= kb -> String.format("%.0f KB", bytes / kb)
+            bytes >= gb -> String.format(Locale.ROOT, "%.2f GB", bytes / gb)
+            bytes >= mb -> String.format(Locale.ROOT, "%.1f MB", bytes / mb)
+            bytes >= kb -> String.format(Locale.ROOT, "%.0f KB", bytes / kb)
             else -> "$bytes B"
         }
     }

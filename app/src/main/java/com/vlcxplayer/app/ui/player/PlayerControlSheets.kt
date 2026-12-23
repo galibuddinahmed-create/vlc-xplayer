@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -48,6 +49,7 @@ import com.vlcxplayer.app.ui.theme.AccentText
 import com.vlcxplayer.app.ui.theme.AccentTint
 import com.vlcxplayer.app.ui.theme.XTextPrimary
 import com.vlcxplayer.app.ui.theme.XTextSecondary
+import java.util.Locale
 
 @Composable
 fun AudioTracksSheet(
@@ -60,6 +62,7 @@ fun AudioTracksSheet(
     Surface(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(max = 460.dp)
             .border(0.75.dp, colors.border, RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp)),
         color = colors.surface,
         shape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp)
@@ -77,11 +80,13 @@ fun AudioTracksSheet(
             }
 
             LazyColumn(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
                 contentPadding = PaddingValues(vertical = 4.dp)
             ) {
-                items(state.audioTracks) { track ->
+                items(state.audioTracks.distinctBy { it.id }, key = { it.id }) { track ->
                     val selected = track.id == state.currentAudioTrackId
                     Row(
                         modifier = Modifier
@@ -263,10 +268,10 @@ fun MoreOptionsSheet(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Hardware Decoder (MediaCodec)", color = XTextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                    val info = buildString {
-                        if (state.videoWidth > 0) append("${state.videoWidth}×${state.videoHeight}")
-                        state.videoFps?.let { append(" • ${String.format("%.2f", it)} fps") }
-                    }
+                    val info = buildList {
+                        if (state.videoWidth > 0 && state.videoHeight > 0) add("${state.videoWidth}×${state.videoHeight}")
+                        state.videoFps?.let { add("${String.format(Locale.ROOT, "%.2f", it)} fps") }
+                    }.joinToString(" • ")
                     if (info.isNotBlank()) {
                         Text("LibVLC Stream: $info", color = XTextSecondary, fontSize = 11.sp)
                     }

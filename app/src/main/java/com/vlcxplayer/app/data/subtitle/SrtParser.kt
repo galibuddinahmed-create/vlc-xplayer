@@ -62,15 +62,20 @@ object SrtParser {
         }
         val utf8 = runCatching { Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString() }
         if (utf8.isSuccess) return utf8.getOrThrow()
-        val languageKey = language.lowercase(Locale.ROOT).substringBefore('-').substringBefore('_')
+        val languageKey = OnlineSubtitleSupport.languageKey(language).substringBefore('-')
         return when (languageKey) {
-            "ara", "ar" -> decodeLegacy(bytes, "windows-1256")
-            "rus", "ru" -> decodeLegacy(bytes, "windows-1251")
-            "gre", "ell", "el" -> decodeLegacy(bytes, "windows-1253")
-            "jpn", "ja" -> decodeLegacy(bytes, "Shift_JIS")
-            "kor", "ko" -> decodeLegacy(bytes, "x-windows-949", "EUC-KR")
-            "chi", "zho", "zh" -> decodeChinese(bytes)
-            "tur", "tr" -> decodeLegacy(bytes, "windows-1254")
+            "ar", "fa" -> decodeLegacy(bytes, "windows-1256")
+            "ru", "uk", "bg", "be", "mk" -> decodeLegacy(bytes, "windows-1251")
+            "pl", "cs", "sk", "hu", "ro", "hr", "sr", "sl" -> decodeLegacy(bytes, "windows-1250")
+            "he" -> decodeLegacy(bytes, "windows-1255")
+            "vi" -> decodeLegacy(bytes, "windows-1258")
+            "th" -> decodeLegacy(bytes, "windows-874")
+            "lt", "lv", "et" -> decodeLegacy(bytes, "windows-1257")
+            "el" -> decodeLegacy(bytes, "windows-1253")
+            "ja" -> decodeLegacy(bytes, "Shift_JIS")
+            "ko" -> decodeLegacy(bytes, "x-windows-949", "EUC-KR")
+            "zh" -> decodeChinese(bytes)
+            "tr" -> decodeLegacy(bytes, "windows-1254")
             else -> decodeLegacy(bytes, "windows-1252")
         }
     }
@@ -120,23 +125,24 @@ object SrtParser {
     private fun charsetOrUtf8(name: String): Charset =
         runCatching { Charset.forName(name) }.getOrDefault(Charsets.UTF_8)
 
-    private fun readText(file: File): String {
+    private fun readText(file: File, language: String = "eng"): String {
         // Styled files may embed fonts. Keep the larger limit local to ASS/SSA parsing.
         val limit = if (file.extension.equals("ass", true) || file.extension.equals("ssa", true))
             32 * 1024 * 1024 else 8 * 1024 * 1024
-        return file.inputStream().use { decodeBytesToUtf8(readSubtitle(it, limit)) }
+        return file.inputStream().use { decodeBytesToUtf8(readSubtitle(it, limit), language) }
     }
     private fun normalize(raw: String): String = raw.removePrefix("\uFEFF")
         .replace("\r\n", "\n").replace("\r", "\n")
 
-    fun parse(file: File): List<SubtitleCue> = runCatching { parseText(readText(file)) }.getOrDefault(emptyList())
+    fun parse(file: File, language: String = "eng"): List<SubtitleCue> =
+        runCatching { parseText(readText(file, language)) }.getOrDefault(emptyList())
 
     fun canRewriteAsSrt(file: File): Boolean = file.extension.equals("srt", ignoreCase = true)
 
     /** Do not replace an attached subtitle when the original cannot be safely represented as SRT. */
-    fun parseForRewrite(file: File): List<SubtitleCue> {
+    fun parseForRewrite(file: File, language: String = "eng"): List<SubtitleCue> {
         require(canRewriteAsSrt(file)) { "Only SRT files can be baked without changing their format. Use playback delay instead." }
-        val text = normalize(readText(file))
+        val text = normalize(readText(file, language))
         require(!isWebVtt(text) && !isAss(text)) { "This file is not SRT. Use playback delay instead." }
         return parseSrt(text, strict = true).also {
             require(it.isNotEmpty()) { "No valid SRT cues to bake. The current subtitle was kept." }

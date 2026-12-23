@@ -80,6 +80,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     private fun <T> watchedStorage(flow: Flow<T>): Flow<T> = app.monitorStorageReads(flow, StorageArea.DATABASE)
     private val rawVideos = MutableStateFlow<List<VideoItem>>(emptyList())
     private val refreshController = LibraryRefreshController(viewModelScope)
+    internal val backupHolder = PortableBackupHolder(app, viewModelScope)
     private val isInitialLoading get() = refreshController.isInitialLoading
     private val isRefreshing get() = refreshController.isRefreshing
     private val selectedFolderId = MutableStateFlow<String?>(null)
@@ -223,11 +224,15 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         if (observerStarted) return
         observerStarted = true
         viewModelScope.launch {
-            mediaRepo.observeVideoChanges()
-                .debounce(650L)
-                .collect {
-                    refreshLibrary(silent = true, fromObserver = true)
-                }
+            try {
+                mediaRepo.observeVideoChanges()
+                    .debounce(650L)
+                    .collect {
+                        refreshLibrary(silent = true, fromObserver = true)
+                    }
+            } finally {
+                observerStarted = false
+            }
         }
     }
 
@@ -235,12 +240,14 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         libraryAccess = false
         refreshController.cancelAndReset()
         rawVideos.value = emptyList()
+        selectedFolderId.value = null
         selectedVideoIds.value = emptySet()
     }
 
     fun refreshLibrary(silent: Boolean = false, fromObserver: Boolean = false) {
         if (fromObserver && !libraryAccess) return
         if (!fromObserver) libraryAccess = true
+        val notifyOnError = !silent || isRefreshing.value
         refreshController.refresh(
             silent = silent,
             work = {
@@ -249,6 +256,10 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 val validIds = updated.map { it.id }.toSet()
                 rawVideos.value = updated
+                val currentFolder = selectedFolderId.value
+                if (currentFolder != null && updated.none { it.bucketId == currentFolder }) {
+                    selectedFolderId.value = null
+                }
                 selectedVideoIds.value = selectedVideoIds.value.intersect(validIds)
                 val added = if (oldIds.isEmpty()) 0 else validIds.count { it !in oldIds }
                 if (fromObserver && added > 0) {
@@ -256,7 +267,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 }
             },
             onError = {
-                if (!silent) showBanner("Could not refresh videos. Try again.")
+                if (notifyOnError) showBanner("Could not refresh videos. Try again.")
             }
         )
     }
@@ -302,7 +313,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
 
     fun toggleGridView() {
         viewModelScope.launch {
-            prefs.setGridView(!uiState.value.settings.isGridView)
+            prefs.toggleGridView()
         }
     }
 
@@ -359,7 +370,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         selectedVideoIds.value = selectedVideoIds.value - deletedIds
         val removal = if (movedToTrash) {
             // Android trash may be undone in Gallery. Hide the history while keeping its resume state.
-            deleted.map { app.playbackHistory.hideWatchHistory(it.toString()) }
+            listOf(app.playbackHistory.hideWatchHistory(deleted.map(Uri::toString)))
         } else listOf(app.playbackHistory.removeHistory(deleted.map(Uri::toString)))
         viewModelScope.launch {
             try {

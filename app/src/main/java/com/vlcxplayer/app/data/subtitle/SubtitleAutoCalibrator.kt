@@ -2,15 +2,18 @@ package com.vlcxplayer.app.data.subtitle
 
 import com.vlcxplayer.app.util.recoverableResult
 import android.content.Context
+import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
+import android.os.Build
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.nio.ByteOrder
 import java.util.Locale
 import kotlin.coroutines.coroutineContext
 import kotlin.math.abs
@@ -49,9 +52,10 @@ object SubtitleAutoCalibrator {
         currentPositionMs: Long,
         durationMs: Long,
         playingAudioOrdinal: Int? = null,
-        onProgress: (String) -> Unit = {}
+        onProgress: (String) -> Unit = {},
+        language: String = "eng"
     ): CalibrationResult = withContext(Dispatchers.Default) {
-        val rawCues = SrtParser.parse(srtFile)
+        val rawCues = SrtParser.parse(srtFile, language)
         val dialogue = rawCues.filter { it.text.isNotBlank() }
         if (dialogue.size < 5) {
             return@withContext CalibrationResult(
@@ -65,7 +69,7 @@ object SubtitleAutoCalibrator {
         } else 1.0
         // Do not change source format or bake a partially readable SRT.
         val rewriteCues = if (requestedScale != 1.0 && SrtParser.canRewriteAsSrt(srtFile)) {
-            recoverableResult { SrtParser.parseForRewrite(srtFile) }.getOrNull()
+            recoverableResult { SrtParser.parseForRewrite(srtFile, language) }.getOrNull()
         } else null
         val fpsScale = if (rewriteCues != null) requestedScale else 1.0
         val fpsNote = if (fpsScale != 1.0) {
@@ -76,7 +80,8 @@ object SubtitleAutoCalibrator {
 
         fun writeScaled(offsetMs: Long): File? {
             val cues = rewriteCues ?: return null
-            val dest = recoverableResult { File.createTempFile("synced_", ".srt", srtFile.parentFile) }.getOrNull()
+            val syncedDir = File(context.filesDir, "subtitles").apply { mkdirs() }
+            val dest = recoverableResult { File.createTempFile("synced_", ".srt", syncedDir) }.getOrNull()
                 ?: return null
             try {
                 return SrtParser.writeCalibratedSrt(cues, offsetMs, fpsScale, dest)
@@ -174,6 +179,7 @@ object SubtitleAutoCalibrator {
             if (cue.startMs !in windowStartMs until windowEndMs) continue
             val start = ((cue.startMs - windowStartMs) / BIN_MS).toInt()
             val end = minOf(cue.endMs, cue.startMs + ONSET_MS, windowEndMs)
+            if (end <= cue.startMs) continue
             for (bin in start..((end - 1 - windowStartMs) / BIN_MS).toInt()) {
                 // Highest weight at subtitle onset: extended on-screen time is not speech.
                 val weight = 1f - (bin - start).toFloat() / (ONSET_MS / BIN_MS + 1)
@@ -297,17 +303,45 @@ object SubtitleAutoCalibrator {
             codec.configure(audioFormat, null, null, 0)
             codec.start()
 
+            var pcmEncoding = AudioFormat.ENCODING_PCM_16BIT
+            var outputByteOrder: ByteOrder = ByteOrder.LITTLE_ENDIAN
+            fun updateOutputFormat(format: MediaFormat): Boolean {
+                pcmEncoding = if (format.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                    format.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                } else {
+                    AudioFormat.ENCODING_PCM_16BIT
+                }
+                outputByteOrder = if (format.containsKey("byte-order") && format.getInteger("byte-order") == 1) {
+                    ByteOrder.BIG_ENDIAN
+                } else {
+                    ByteOrder.LITTLE_ENDIAN
+                }
+                return when (pcmEncoding) {
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    AudioFormat.ENCODING_PCM_FLOAT -> true
+                    else -> Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                        (pcmEncoding == AudioFormat.ENCODING_PCM_24BIT_PACKED ||
+                            pcmEncoding == AudioFormat.ENCODING_PCM_32BIT)
+                }
+            }
+            val initialFormat = recoverableResult { codec.outputFormat }.getOrNull()
+            if (initialFormat != null && !updateOutputFormat(initialFormat)) return null
+
             val binEnergy = DoubleArray(numBins)
             val binCounts = IntArray(numBins)
             val endUs = (startMs + durationMs) * 1000L
             val info = MediaCodec.BufferInfo()
             var inputDone = false
             var outputDone = false
-            var iterations = 0
+            var outputFrames = 0
+            var idlePolls = 0
+            val maxOutputFrames = maxOf(60_000, numBins * 40)
+            val maxIdlePolls = 1_000
+            var totalIterations = 0
+            val maxTotalIterations = 200_000
 
-            while (!outputDone && iterations < 40_000) {
-                if (iterations % 64 == 0) coroutineContext.ensureActive()
-                iterations++
+            while (!outputDone && outputFrames < maxOutputFrames && idlePolls < maxIdlePolls && totalIterations < maxTotalIterations) {
+                if (totalIterations++ % 64 == 0) coroutineContext.ensureActive()
                 if (!inputDone) {
                     val inIdx = codec.dequeueInputBuffer(5_000)
                     if (inIdx >= 0) {
@@ -325,33 +359,84 @@ object SubtitleAutoCalibrator {
                 }
 
                 val outIdx = codec.dequeueOutputBuffer(info, 5_000)
-                if (outIdx >= 0) {
-                    val outBuf = codec.getOutputBuffer(outIdx)
-                    if (outBuf != null && info.size > 0) {
-                        val relMs = (info.presentationTimeUs / 1000L) - startMs
-                        val bin = (relMs / BIN_MS).toInt()
-                        if (relMs >= 0 && bin in 0 until numBins) {
-                            outBuf.position(info.offset)
-                            outBuf.limit(info.offset + info.size)
-                            // Read every channel. A fixed stride can miss a center dialogue channel.
-                            var sumSq = 0.0
-                            var samples = 0
-                            while (outBuf.remaining() >= 2) {
-                                val lo = outBuf.get().toInt() and 0xFF
-                                val hi = outBuf.get().toInt()
-                                val sample = ((hi shl 8) or lo).toShort().toDouble() / 32768.0
-                                sumSq += sample * sample
-                                samples++
-                            }
-                            if (samples > 0) {
-                                binEnergy[bin] += sqrt(sumSq / samples)
-                                binCounts[bin]++
+                when {
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        idlePolls = 0
+                        if (!updateOutputFormat(codec.outputFormat)) return null
+                    }
+                    outIdx >= 0 -> {
+                        idlePolls = 0
+                        outputFrames++
+                        val outBuf = codec.getOutputBuffer(outIdx)
+                        if (outBuf != null && info.size > 0) {
+                            val relMs = (info.presentationTimeUs / 1000L) - startMs
+                            val bin = (relMs / BIN_MS).toInt()
+                            if (relMs >= 0 && bin in 0 until numBins) {
+                                outBuf.position(info.offset)
+                                outBuf.limit(info.offset + info.size)
+                                outBuf.order(outputByteOrder)
+                                // Read every channel. A fixed stride can miss a center dialogue channel.
+                                var sumSq = 0.0
+                                var samples = 0
+                                when {
+                                    pcmEncoding == AudioFormat.ENCODING_PCM_16BIT -> {
+                                        while (outBuf.remaining() >= 2) {
+                                            val sample = outBuf.short.toDouble() / 32768.0
+                                            sumSq += sample * sample
+                                            samples++
+                                        }
+                                    }
+                                    pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT -> {
+                                        while (outBuf.remaining() >= 4) {
+                                            val sample = outBuf.float.toDouble()
+                                            if (sample.isFinite()) {
+                                                sumSq += sample * sample
+                                                samples++
+                                            }
+                                        }
+                                    }
+                                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                                        pcmEncoding == AudioFormat.ENCODING_PCM_24BIT_PACKED -> {
+                                        while (outBuf.remaining() >= 3) {
+                                            val b0 = outBuf.get().toInt() and 0xFF
+                                            val b1 = outBuf.get().toInt() and 0xFF
+                                            val b2 = outBuf.get().toInt() and 0xFF
+                                            val raw = if (outputByteOrder == ByteOrder.BIG_ENDIAN) {
+                                                ((b0 shl 16) or (b1 shl 8) or b2) shl 8 shr 8
+                                            } else {
+                                                (b0 or (b1 shl 8) or (b2 shl 16)) shl 8 shr 8
+                                            }
+                                            val sample = raw.toDouble() / 8_388_608.0
+                                            sumSq += sample * sample
+                                            samples++
+                                        }
+                                    }
+                                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                                        pcmEncoding == AudioFormat.ENCODING_PCM_32BIT -> {
+                                        while (outBuf.remaining() >= 4) {
+                                            val sample = outBuf.int.toDouble() / 2_147_483_648.0
+                                            sumSq += sample * sample
+                                            samples++
+                                        }
+                                    }
+                                    else -> {
+                                        codec.releaseOutputBuffer(outIdx, false)
+                                        return null
+                                    }
+                                }
+                                if (samples > 0) {
+                                    binEnergy[bin] += sqrt(sumSq / samples)
+                                    binCounts[bin]++
+                                }
                             }
                         }
+                        codec.releaseOutputBuffer(outIdx, false)
+                        if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            outputDone = true
+                        }
                     }
-                    codec.releaseOutputBuffer(outIdx, false)
-                    if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                        outputDone = true
+                    else -> {
+                        idlePolls++
                     }
                 }
             }

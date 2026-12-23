@@ -12,8 +12,10 @@ import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.preferencesDataStoreFile
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+
+internal const val MAX_API_KEY_LENGTH = 1024
+internal const val MAX_FOLDER_URI_LENGTH = 2048
 
 enum class SortOrder(val label: String) {
     DATE_DESC("Date (Newest)"),
@@ -121,8 +123,8 @@ class UserPreferences internal constructor(private val store: DataStore<Preferen
             it[Keys.PALETTE] = settings.paletteId
             it[Keys.AUTO_MATCH_LOCAL_SUBS] = settings.autoMatchLocalSubtitles
             it[Keys.SUBTITLE_LANG] = settings.subtitleLanguage
-            it[Keys.OS_API_KEY] = settings.openSubtitlesApiKey.trim()
-            it[Keys.SUBDL_API_KEY] = settings.subDlApiKey.trim()
+            it[Keys.OS_API_KEY] = sanitizeApiKey(settings.openSubtitlesApiKey)
+            it[Keys.SUBDL_API_KEY] = sanitizeApiKey(settings.subDlApiKey)
             it[Keys.AUTO_SYNC] = settings.autoSyncOnDownload
             it[Keys.AUTO_FETCH_ONLINE_SUBS] = settings.autoFetchOnlineSubtitles
             it[Keys.AUTO_FETCH_TITLE_FALLBACK] = settings.autoFetchTitleFallback
@@ -148,7 +150,7 @@ class UserPreferences internal constructor(private val store: DataStore<Preferen
     }
 
     suspend fun setLocalSubtitleFolderUri(uri: String) {
-        store.edit { it[Keys.LOCAL_SUB_FOLDER_URI] = uri }
+        store.edit { it[Keys.LOCAL_SUB_FOLDER_URI] = sanitizeFolderUri(uri) }
     }
 
     suspend fun setSubtitleLanguage(lang: String) {
@@ -156,11 +158,11 @@ class UserPreferences internal constructor(private val store: DataStore<Preferen
     }
 
     suspend fun setOpenSubtitlesApiKey(key: String) {
-        store.edit { it[Keys.OS_API_KEY] = key.trim() }
+        store.edit { it[Keys.OS_API_KEY] = sanitizeApiKey(key) }
     }
 
     suspend fun setSubDlApiKey(key: String) {
-        store.edit { it[Keys.SUBDL_API_KEY] = key.trim() }
+        store.edit { it[Keys.SUBDL_API_KEY] = sanitizeApiKey(key) }
     }
 
     suspend fun setAutoSyncOnDownload(enabled: Boolean) {
@@ -174,6 +176,16 @@ class UserPreferences internal constructor(private val store: DataStore<Preferen
     suspend fun setGridView(grid: Boolean) {
         store.edit { it[Keys.GRID_VIEW] = grid }
     }
+
+    suspend fun toggleGridView() {
+        store.edit { it[Keys.GRID_VIEW] = !(it[Keys.GRID_VIEW] ?: false) }
+    }
+
+    private fun sanitizeApiKey(raw: String): String =
+        raw.filterNot { it.isISOControl() }.trim().take(MAX_API_KEY_LENGTH)
+
+    private fun sanitizeFolderUri(raw: String): String =
+        raw.filterNot { it.isISOControl() }.trim().take(MAX_FOLDER_URI_LENGTH)
 
     suspend fun setSortOrder(order: SortOrder) {
         store.edit { it[Keys.SORT_ORDER] = order.name }
@@ -208,6 +220,10 @@ class UserPreferences internal constructor(private val store: DataStore<Preferen
         store.edit { if (it[Keys.PENDING_PORTABLE_IMPORT] == pending) it.remove(Keys.PENDING_PORTABLE_IMPORT) }
     }
 
+    internal suspend fun replacePortableImport(expected: String, updated: String) {
+        store.edit { if (it[Keys.PENDING_PORTABLE_IMPORT] == expected) it[Keys.PENDING_PORTABLE_IMPORT] = updated }
+    }
+
     /** Apply settings and durably queue the matching Room import without touching unrelated preference keys. */
     internal suspend fun stagePortableImport(
         settings: PortableSettings, extras: PortableExtras?, grantedFolder: String?, pending: String
@@ -215,14 +231,17 @@ class UserPreferences internal constructor(private val store: DataStore<Preferen
         store.edit {
             check(it[Keys.PENDING_PORTABLE_IMPORT] == null)
             it[Keys.PENDING_PORTABLE_IMPORT] = pending
-            extras?.openSubtitlesKey?.let { key -> it[Keys.OS_API_KEY] = key }
-            extras?.subDlKey?.let { key -> it[Keys.SUBDL_API_KEY] = key }
-            grantedFolder?.let { uri -> it[Keys.LOCAL_SUB_FOLDER_URI] = uri }
+            extras?.openSubtitlesKey?.let { key -> it[Keys.OS_API_KEY] = sanitizeApiKey(key) }
+            extras?.subDlKey?.let { key -> it[Keys.SUBDL_API_KEY] = sanitizeApiKey(key) }
+            grantedFolder?.let { uri -> it[Keys.LOCAL_SUB_FOLDER_URI] = sanitizeFolderUri(uri) }
             it[Keys.OLED_DARK_MODE] = settings.oledDarkMode
             it[Keys.PALETTE] = settings.paletteId
             it[Keys.AUTO_MATCH_LOCAL_SUBS] = settings.autoMatchLocalSubtitles
             it[Keys.SUBTITLE_LANG] = settings.subtitleLanguage
             it[Keys.AUTO_SYNC] = settings.autoSyncOnDownload
+            it[Keys.AUTO_FETCH_ONLINE_SUBS] = settings.autoFetchOnlineSubtitles
+            it[Keys.AUTO_FETCH_TITLE_FALLBACK] = settings.autoFetchTitleFallback
+            it[Keys.USE_SERIES_PLAYBACK_DEFAULTS] = settings.useSeriesPlaybackDefaults
             it[Keys.HW_ACCEL] = settings.hardwareAcceleration
             it[Keys.GRID_VIEW] = settings.isGridView
             it[Keys.SORT_ORDER] = settings.sortOrder

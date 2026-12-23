@@ -58,7 +58,9 @@ import com.vlcxplayer.app.ui.player.PlayerScreen
 import com.vlcxplayer.app.ui.theme.VlcXPlayerTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
@@ -137,9 +139,11 @@ class PlayerActivity : ComponentActivity() {
     private var autoAttemptedRevision = -1L
     private var autoEligibleSubtitleRevision = -1L
     private var streamRecordedForInput = false
+    private var settingsDeferred: Deferred<Boolean>? = null
     private var loadMediaJob: Job? = null
 
     private var hideControlsJob: Job? = null
+    private var isScrubbing = false
     private var toastJob: Job? = null
     private var sleepTimerJob: Job? = null
     private var saveProgressJob: Job? = null
@@ -183,14 +187,16 @@ class PlayerActivity : ComponentActivity() {
     private val pickSubtitleLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
-        if (!::vlcController.isInitialized) return@registerForActivityResult
-        pickingSubtitle = false
-        val sameMedia = pickerMediaRevision == mediaRevision && !switchingMedia
-        pickerMediaRevision = null
-        if (sameMedia && uri != null) importLocalSubtitleUri(uri)
-        if (!sameMedia) resumeAfterPicker = false
-        if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
-            resumeAfterSubtitlePicker()
+        storageGate.whenReady {
+            if (!::vlcController.isInitialized) return@whenReady
+            pickingSubtitle = false
+            val sameMedia = pickerMediaRevision == mediaRevision && !switchingMedia
+            pickerMediaRevision = null
+            if (sameMedia && uri != null) importLocalSubtitleUri(uri)
+            if (!sameMedia) resumeAfterPicker = false
+            if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+                resumeAfterSubtitlePicker()
+            }
         }
     }
 
@@ -343,25 +349,27 @@ class PlayerActivity : ComponentActivity() {
         parseIntentPlaylist(intent)
         restoreLocalPlaylist(restoreState)
 
-        loadMediaJob = lifecycleScope.launch {
-            appSettings = try {
+        settingsDeferred = lifecycleScope.async {
+            val loaded = try {
                 app.preferences.verifyStorage()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
                 app.reportStorageReadFailure(StorageArea.SETTINGS, error)
-                return@launch
+                return@async false
             }
+            appSettings = loaded
             uiState.update {
                 it.copy(
-                    oledDarkMode = appSettings.oledDarkMode,
-                    paletteId = appSettings.paletteId,
-                    hwDecodingEnabled = appSettings.hardwareAcceleration,
-                    subtitleTool = it.subtitleTool.copy(languageIso3 = appSettings.subtitleLanguage)
+                    oledDarkMode = loaded.oledDarkMode,
+                    paletteId = loaded.paletteId,
+                    hwDecodingEnabled = loaded.hardwareAcceleration,
+                    subtitleTool = it.subtitleTool.copy(languageIso3 = loaded.subtitleLanguage)
                 )
             }
-            loadCurrentPlaylistItem()
+            true
         }
+        queuePlaylistLoad()
 
         startPeriodicProgressSaver()
         if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
@@ -382,6 +390,10 @@ class PlayerActivity : ComponentActivity() {
                     onBack = ::handlePlayerBack,
                     onRetry = { reloadWithCurrentPosition(uiState.value.hwDecodingEnabled, retry = true) },
                     onToggleControls = { toggleControlsVisibility() },
+                    onScrubbingChange = { scrubbing ->
+                        isScrubbing = scrubbing
+                        if (scrubbing) hideControlsJob?.cancel() else scheduleAutoHideControls()
+                    },
                     onTogglePlayPause = {
                         if (!switchingMedia && (vlcController.isPlaying || waitingForAudioFocus ||
                             (uiState.value.isBuffering && vlcController.isPlayRequested()))) userPause()
@@ -617,12 +629,22 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onStop() {
         val keepAudio = canKeepBackgroundAudio()
+        val keepFocus = keepAudio && ::vlcController.isInitialized && (
+            vlcController.isPlaying ||
+                (uiState.value.isBuffering && vlcController.isPlayRequested()) ||
+                waitingForAudioFocus ||
+                resumeOnAudioFocus
+            )
         if (::vlcController.isInitialized) {
             vlcController.setAudioWithoutVideoOutput(keepAudio)
-            if (!keepAudio) vlcController.setHostPlaybackActive(false)
+            if (keepAudio && !keepFocus) vlcController.pause()
+            if (!keepFocus) vlcController.setHostPlaybackActive(false)
             vlcController.stopVideoOutput()
         }
-        if (!keepAudio || (!vlcController.isPlaying && keepAudio)) {
+        if (!keepAudio && ::audioSession.isInitialized) {
+            audioSession.stopBackground()
+        }
+        if (!keepFocus) {
             waitingForAudioFocus = false
             resumeOnAudioFocus = false
             if (::audioSession.isInitialized) audioSession.abandon()
@@ -726,6 +748,7 @@ class PlayerActivity : ComponentActivity() {
         carryDisabledSubtitles: Boolean = false,
         automaticAdvance: Boolean = false
     ) {
+        if (settingsDeferred?.await() == false) return
         val rawUri = playlistUris.getOrNull(currentIndex)?.takeIf { it.isNotBlank() } ?: run {
             vlcController.clearInput()
             switchingMedia = false
@@ -899,6 +922,8 @@ class PlayerActivity : ComponentActivity() {
         alreadyHasExternalSub: Boolean
     ) {
         localSubScanJob?.cancel()
+        localScanFinished = false
+        localMatchViable = false
         val initialChoice = subtitleRevision
         val initialMedia = mediaRevision
         val initialLanguage = uiState.value.subtitleTool.languageIso3
@@ -1057,7 +1082,7 @@ class PlayerActivity : ComponentActivity() {
         val state = uiState.value
         if (switchingMedia || state.uriString.isBlank()) return
         savePlaybackStateNow()
-        openedForHistory = false
+        if (retry) openedForHistory = false
         val audioTrack = state.audioTracks.firstOrNull { it.id == state.currentAudioTrackId }
         uiState.update { it.copy(
             errorMessage = null, isBuffering = true, isSeekable = false, mediaToken = it.mediaToken + 1
@@ -1452,13 +1477,24 @@ class PlayerActivity : ComponentActivity() {
         val revision = beginSubtitleChange()
 
         subtitleJob = lifecycleScope.launch {
-            runCatching {
+            var baked: File? = null
+            var attached = false
+            try {
                 val cues = withContext(Dispatchers.IO) { SrtParser.parseForRewrite(file) }
-                val baked = withContext(Dispatchers.IO) {
-                    SrtParser.writeCalibratedSrt(cues, delayMs, 1.0, File.createTempFile("shift_", ".srt", file.parentFile))
+                val target = withContext(Dispatchers.IO) {
+                    val temp = File.createTempFile("shift_", ".srt", file.parentFile)
+                    try {
+                        SrtParser.writeCalibratedSrt(cues, delayMs, 1.0, temp)
+                    } catch (error: Throwable) {
+                        temp.delete()
+                        throw error
+                    }
                 }
-                val newCues = withContext(Dispatchers.IO) { SrtParser.parse(baked) }
-                if (revision != subtitleRevision || !attachChecked(baked)) return@launch
+                baked = target
+                val newCues = withContext(Dispatchers.IO) { SrtParser.parse(target) }
+                currentCoroutineContext().ensureActive()
+                if (revision != subtitleRevision || !attachChecked(target)) return@launch
+                attached = true
                 // Preserve any delay adjustments made while the original delay was baked in.
                 val remainingDelayMs = uiState.value.subtitleDelayMs - delayMs
                 vlcController.setSubtitleDelayMs(remainingDelayMs)
@@ -1466,7 +1502,7 @@ class PlayerActivity : ComponentActivity() {
                     it.copy(
                         subtitleDelayMs = remainingDelayMs,
                         subtitleTool = it.subtitleTool.copy(
-                            activeExternalSrtPath = baked.absolutePath,
+                            activeExternalSrtPath = target.absolutePath,
                             activeSrtCues = newCues,
                             lastCalibration = null,
                             statusMessage = "Saved ${delayMs}ms shift permanently into SRT."
@@ -1475,8 +1511,12 @@ class PlayerActivity : ComponentActivity() {
                 }
                 savePlaybackStateNow()
                 showToast("Timing saved into SRT!")
-            }.onFailure {
-                if (revision == subtitleRevision) showToast(it.message ?: "Could not save subtitle timing")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                if (revision == subtitleRevision) showToast(error.message ?: "Could not save subtitle timing")
+            } finally {
+                if (!attached) baked?.delete()
             }
         }
     }
@@ -1668,6 +1708,9 @@ class PlayerActivity : ComponentActivity() {
         if (switchingMedia || !mayUseAudio() || uiState.value.uriString.isBlank()) return
         waitingForAudioFocus = false
         resumeOnAudioFocus = false
+        if (!foregroundResumed && !isInPictureInPictureMode) {
+            vlcController.setHostPlaybackActive(true)
+        }
         if (finishedPlayback) {
             cancelUpNext()
             reloadWithCurrentPosition(uiState.value.hwDecodingEnabled, retry = true)
@@ -1792,10 +1835,11 @@ class PlayerActivity : ComponentActivity() {
 
     private fun scheduleAutoHideControls() {
         hideControlsJob?.cancel()
+        if (isScrubbing) return
         hideControlsJob = lifecycleScope.launch {
             delay(3_800L)
             val s = uiState.value
-            if (s.isPlaying && !s.isBuffering && s.errorMessage == null && s.activeSheet == ActiveSheet.NONE) {
+            if (!isScrubbing && s.isPlaying && !s.isBuffering && s.errorMessage == null && s.activeSheet == ActiveSheet.NONE) {
                 uiState.update { it.copy(controlsVisible = false) }
             }
         }

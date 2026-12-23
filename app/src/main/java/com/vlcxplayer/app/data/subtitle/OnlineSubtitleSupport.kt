@@ -17,35 +17,83 @@ internal object OnlineSubtitleSupport {
         listOf(ProviderPage("download_count", page), ProviderPage("upload_date", page))
     }
 
-    private val isoLanguageAliases by lazy {
-        Locale.getISOLanguages().mapNotNull { iso2 ->
-            runCatching { Locale.forLanguageTag(iso2).isO3Language to iso2 }.getOrNull()
-        }.toMap()
+    internal val languageToIso3: Map<String, String> by lazy {
+        buildMap {
+            for (iso2 in Locale.getISOLanguages()) {
+                val locale = Locale.forLanguageTag(iso2)
+                val iso3 = runCatching { locale.isO3Language }.getOrNull()?.takeIf { it.isNotBlank() } ?: continue
+                val modern = when (iso2) {
+                    "iw" -> "he"
+                    "in" -> "id"
+                    "ji" -> "yi"
+                    else -> iso2
+                }
+                put(iso2, iso3)
+                put(modern, iso3)
+                put(iso3, iso3)
+                val name = locale.getDisplayLanguage(Locale.ENGLISH).lowercase(Locale.ROOT)
+                if (name.isNotBlank()) put(name, iso3)
+            }
+            // ISO 639-2/B bibliographic codes and common provider aliases
+            putAll(
+                mapOf(
+                    "fre" to "fra", "ger" to "deu", "dut" to "nld", "chi" to "zho",
+                    "cze" to "ces", "gre" to "ell", "rum" to "ron", "per" to "fas",
+                    "may" to "msa", "slo" to "slk", "baq" to "eus", "alb" to "sqi",
+                    "arm" to "hye", "geo" to "kat", "ice" to "isl", "mac" to "mkd",
+                    "wel" to "cym", "bur" to "mya", "tib" to "bod", "mao" to "mri",
+                    "he" to "heb", "iw" to "heb", "in" to "ind", "ji" to "yid",
+                    "id" to "ind", "yi" to "yid",
+                    "nb" to "nob", "nn" to "nno", "no" to "nor",
+                    "espanol" to "spa", "farsi" to "fas", "bangla" to "ben",
+                    "pob" to "por", "pbr" to "por", "pb" to "por",
+                    "brazilian portuguese" to "por", "portuguese (brazil)" to "por"
+                )
+            )
+        }
+    }
+
+    private val languageToIso2: Map<String, String> by lazy {
+        buildMap {
+            val iso3To2 = mutableMapOf<String, String>()
+            for (iso2 in Locale.getISOLanguages()) {
+                val locale = Locale.forLanguageTag(iso2)
+                val iso3 = runCatching { locale.isO3Language }.getOrNull()?.takeIf { it.isNotBlank() } ?: continue
+                val modern = when (iso2) {
+                    "iw" -> "he"
+                    "in" -> "id"
+                    "ji" -> "yi"
+                    else -> iso2
+                }
+                iso3To2.putIfAbsent(iso3, modern)
+                put(iso2, modern)
+                put(modern, modern)
+                put(iso3, modern)
+                val name = locale.getDisplayLanguage(Locale.ENGLISH).lowercase(Locale.ROOT)
+                if (name.isNotBlank()) put(name, modern)
+            }
+            iso3To2["heb"] = "he"
+            iso3To2["ind"] = "id"
+            iso3To2["yid"] = "yi"
+            for ((alias, iso3) in languageToIso3) {
+                val iso2 = iso3To2[iso3] ?: continue
+                putIfAbsent(alias, iso2)
+            }
+            put("iw", "he")
+            put("in", "id")
+            put("ji", "yi")
+        }
     }
 
     fun languageKey(language: String): String {
         val normalized = language.trim().lowercase(Locale.ROOT).replace('_', '-')
         return when (normalized) {
             "pob", "pbr", "pb", "pt-br", "brazilian portuguese", "portuguese (brazil)" -> "pt-br"
-            "eng", "en", "english" -> "en"
-            "spa", "es", "spanish" -> "es"
-            "fre", "fra", "fr", "french" -> "fr"
-            "ger", "deu", "de", "german" -> "de"
-            "ara", "ar", "arabic" -> "ar"
-            "por", "pt", "portuguese" -> "pt"
-            "ita", "it", "italian" -> "it"
-            "rus", "ru", "russian" -> "ru"
-            "jpn", "ja", "japanese" -> "ja"
-            "kor", "ko", "korean" -> "ko"
-            "chi", "zho", "zh", "chinese" -> "zh"
-            "hin", "hi", "hindi" -> "hi"
-            "tur", "tr", "turkish" -> "tr"
-            "dut", "nld", "nl", "dutch" -> "nl"
-            "pol", "pl", "polish" -> "pl"
-            "ind", "id", "indonesian" -> "id"
             else -> {
+                languageToIso2[normalized]?.let { return it }
                 val prefix = normalized.substringBefore('-')
-                (isoLanguageAliases[prefix] ?: prefix) + normalized.removePrefix(prefix)
+                val resolved = languageToIso2[prefix] ?: prefix
+                resolved + normalized.removePrefix(prefix)
             }
         }
     }

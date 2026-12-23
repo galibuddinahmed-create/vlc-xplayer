@@ -2,6 +2,7 @@ package com.vlcxplayer.app.data.media
 
 import java.io.File
 import java.io.OutputStream
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
@@ -14,7 +15,10 @@ internal class ThumbnailDiskCache(private val directory: File, private val maxBy
     fun read(uri: String, revision: String): File? = synchronized(lock) {
         val file = File(directory, key(uri, revision))
         if (!file.isFile || file.length() == 0L) return@synchronized null
-        file.setLastModified(System.currentTimeMillis())
+        val now = System.currentTimeMillis()
+        if (now - file.lastModified() >= LAST_MODIFIED_THROTTLE_MS) {
+            file.setLastModified(now)
+        }
         file
     }
 
@@ -26,8 +30,13 @@ internal class ThumbnailDiskCache(private val directory: File, private val maxBy
             if (!success || temporary.length() !in 1..maxBytes) return
             synchronized(lock) {
                 // Same directory: readers open either the old complete JPEG or the new one.
-                Files.move(temporary.toPath(), File(directory, key(uri, revision)).toPath(),
-                    StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                val target = File(directory, key(uri, revision)).toPath()
+                try {
+                    Files.move(temporary.toPath(), target,
+                        StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                } catch (_: AtomicMoveNotSupportedException) {
+                    Files.move(temporary.toPath(), target, StandardCopyOption.REPLACE_EXISTING)
+                }
                 pruneLocked()
             }
         } finally {
@@ -65,6 +74,7 @@ internal class ThumbnailDiskCache(private val directory: File, private val maxBy
     }
 
     private companion object {
+        const val LAST_MODIFIED_THROTTLE_MS = 60 * 60 * 1000L
         val lock = Any()
     }
 }

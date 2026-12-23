@@ -1,6 +1,7 @@
 package com.vlcxplayer.app.data.subtitle
 
 import java.time.LocalDate
+import java.util.Locale
 
 data class ParsedMediaQuery(
     val rawName: String,
@@ -35,9 +36,11 @@ object MediaFilenameParser {
     private val numberWords = listOf("one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten")
     private val romanNumbers = listOf("i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x")
 
-    internal fun normalizeInstallmentNumber(value: String): String =
-        value.toIntOrNull()?.toString() ?: numberWords.indexOf(value.lowercase()).takeIf { it >= 0 }?.plus(1)?.toString()
-        ?: romanNumbers.indexOf(value.lowercase()).takeIf { it >= 0 }?.plus(1)?.toString() ?: value.lowercase()
+    internal fun normalizeInstallmentNumber(value: String): String {
+        val lower = value.lowercase(Locale.ROOT)
+        return value.toIntOrNull()?.toString() ?: numberWords.indexOf(lower).takeIf { it >= 0 }?.plus(1)?.toString()
+            ?: romanNumbers.indexOf(lower).takeIf { it >= 0 }?.plus(1)?.toString() ?: lower
+    }
 
     private val leadingBracketRegex = Regex("""^\s*\[[^\]]+\]\s*""")
     private val bracketFollowedByMetadata = Regex(
@@ -53,7 +56,7 @@ object MediaFilenameParser {
     private val resolutionRegex = Regex("""(?i)\b(2160p|1080p|720p|480p|4k|uhd)\b""")
     private val sourceRegex = Regex("""(?i)\b(remux|blu-?ray|bdrip|brrip|web-?dl|webrip|hdtv|dvdrip|cam|ts|hdcam|amzn|nf|dsnp|atvp)\b""")
     private val junkTokensRegex = Regex(
-        """(?i)(?<=\s)(2160p|1080p|720p|480p|4k|uhd|hdr10\+?|hdr|dv|dolby|atmos|remux|blu-?ray|bdrip|brrip|web-?dl|webrip|web|hdtv|dvdrip|cam|hdcam|ts|telesync|x264|x265|h\.?264|h\.?265|hevc|av1|xvid|divx|10bit|8bit|aac|ac3|eac3|ddp5\.?1|dd5\.?1|dts(?:-hd)?|truehd|flac|mp3|dual[\s._-]?audio|multi|proper|repack|extended|unrated|directors[\s._-]?cut|amzn|nf|dsnp|hmax|atvp|yify|yts|rarbg|evo|sparks|flux|ntb|galaxyrg|pahe|psa|subsplease)\b.*"""
+        """(?i)(?<=\s)(2160p|1080p|720p|480p|4k|uhd|hdr10\+?|hdr|dv|dolby|atmos|remux|blu-?ray|bdrip|brrip|web-?dl|webrip|hdtv|dvdrip|hdcam|telesync|x264|x265|h\.?264|h\.?265|hevc|av1|xvid|divx|10bit|8bit|aac|ac3|eac3|ddp5\.?1|dd5\.?1|dts(?:-hd)?|truehd|flac|mp3|dual[\s._-]?audio|proper|repack|extended|unrated|directors[\s._-]?cut|amzn|nf|dsnp|hmax|atvp|yify|yts|rarbg|evo|sparks|flux|ntb|galaxyrg|pahe|psa|subsplease)\b.*"""
     )
 
     fun parse(filename: String): ParsedMediaQuery {
@@ -115,7 +118,7 @@ object MediaFilenameParser {
         val partMatch = partRegex.find(strippedBrackets)
         val editionMatch = editionRegex.find(strippedBrackets)
         if (editionMatch != null) titleCutIndex = minOf(titleCutIndex, editionMatch.range.first)
-        val edition = editionMatch?.value?.lowercase()?.let {
+        val edition = editionMatch?.value?.lowercase(Locale.ROOT)?.let {
             when {
                 it.startsWith("extended") -> "extended"
                 it.startsWith("director") -> "director"
@@ -126,8 +129,8 @@ object MediaFilenameParser {
             }
         }
 
-        val resolution = resolutionRegex.find(noExt)?.groupValues?.get(1)?.lowercase()
-        val source = sourceRegex.find(noExt)?.groupValues?.get(1)?.lowercase()
+        val resolution = resolutionRegex.find(noExt)?.groupValues?.get(1)?.lowercase(Locale.ROOT)
+        val source = sourceRegex.find(noExt)?.groupValues?.get(1)?.lowercase(Locale.ROOT)
             ?.replace("blu-ray", "bluray")
             ?.replace("webdl", "web-dl")
 

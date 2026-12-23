@@ -59,7 +59,10 @@ internal class StartupStorageGate(private val activity: ComponentActivity) {
                     // and cancel its scopes before allowing another action.
                     app.storageFailure.filterNotNull().first()
                     ready = false
-                    if (!activity.isFinishing && !activity.isDestroyed) activity.recreate()
+                    if (!activity.isFinishing && !activity.isDestroyed) {
+                        activity.viewModelStore.clear()
+                        activity.recreate()
+                    }
                 } else failure = problem
             }
         }

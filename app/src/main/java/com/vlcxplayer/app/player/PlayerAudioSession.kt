@@ -122,6 +122,7 @@ internal class PlayerAudioSession(
         if (closed || !transportRegistered) return false
         if (backgroundRequested) return true
         PublicPlaybackService.expectedKey = transportKey
+        PublicPlaybackService.pendingStop = false
         PublicPlaybackService.updatePlaying(transportKey, lastState == PlaybackState.STATE_PLAYING)
         val started = runCatching {
             ContextCompat.startForegroundService(context, Intent(context, PublicPlaybackService::class.java)
@@ -139,9 +140,16 @@ internal class PlayerAudioSession(
     fun stopBackground() {
         if (!backgroundRequested) return
         backgroundRequested = false
+        val ownsExpected = PublicPlaybackService.expectedKey == transportKey
+        val ownsActive = PublicPlaybackService.activeKey == transportKey
         PublicPlaybackService.updatePlaying(transportKey, false)
-        if (PublicPlaybackService.expectedKey == transportKey) PublicPlaybackService.expectedKey = null
-        context.stopService(Intent(context, PublicPlaybackService::class.java))
+        if (ownsExpected) {
+            PublicPlaybackService.expectedKey = null
+            PublicPlaybackService.pendingStop = true
+        }
+        if (ownsExpected || ownsActive) {
+            context.stopService(Intent(context, PublicPlaybackService::class.java))
+        }
     }
 
     fun abandon() {

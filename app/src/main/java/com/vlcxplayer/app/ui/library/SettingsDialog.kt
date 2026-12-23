@@ -58,6 +58,7 @@ import com.vlcxplayer.app.data.local.AppSettings
 import com.vlcxplayer.app.data.local.SubtitleAppearance
 import com.vlcxplayer.app.data.local.SubtitleTextColor
 import kotlin.math.roundToInt
+import java.util.Locale
 import com.vlcxplayer.app.ui.theme.LocalXColors
 import com.vlcxplayer.app.ui.theme.XGreenSuccess
 import com.vlcxplayer.app.ui.theme.AccentFill
@@ -89,15 +90,16 @@ fun SettingsDialog(
     settings: AppSettings,
     onPickSubtitleFolder: () -> Unit,
     onDismiss: () -> Unit,
-    onSave: (AppSettings, (Boolean) -> Unit) -> Unit
+    onSave: (AppSettings, (Boolean) -> Unit) -> Unit,
+    backupActions: (@Composable (enabled: Boolean, onBusy: (Boolean) -> Unit, onRestored: () -> Unit) -> Unit)? = null
 ) {
     var paletteId by rememberSaveable { mutableStateOf(settings.paletteId) }
     var oledDarkMode by rememberSaveable { mutableStateOf(settings.oledDarkMode) }
-    var autoMatchLocal by remember { mutableStateOf(settings.autoMatchLocalSubtitles) }
-    var selectedLang by remember { mutableStateOf(settings.subtitleLanguage) }
-    var osApiKey by remember { mutableStateOf(settings.openSubtitlesApiKey) }
-    var subDlKey by remember { mutableStateOf(settings.subDlApiKey) }
-    var autoSync by remember { mutableStateOf(settings.autoSyncOnDownload) }
+    var autoMatchLocal by rememberSaveable { mutableStateOf(settings.autoMatchLocalSubtitles) }
+    var selectedLang by rememberSaveable { mutableStateOf(settings.subtitleLanguage) }
+    var osApiKey by rememberSaveable { mutableStateOf(settings.openSubtitlesApiKey) }
+    var subDlKey by rememberSaveable { mutableStateOf(settings.subDlApiKey) }
+    var autoSync by rememberSaveable { mutableStateOf(settings.autoSyncOnDownload) }
     var autoFetch by rememberSaveable { mutableStateOf(settings.autoFetchOnlineSubtitles) }
     var titleFallback by rememberSaveable { mutableStateOf(settings.autoFetchTitleFallback) }
     var useSeriesDefaults by rememberSaveable { mutableStateOf(settings.useSeriesPlaybackDefaults) }
@@ -106,13 +108,15 @@ fun SettingsDialog(
     var subtitleScale by rememberSaveable { mutableStateOf(settings.subtitleAppearance.textScalePct) }
     var subtitleBackground by rememberSaveable { mutableStateOf(settings.subtitleAppearance.backgroundOpacityPct) }
     var subtitleMargin by rememberSaveable { mutableStateOf(settings.subtitleAppearance.bottomMarginPx) }
-    var hwAccel by remember { mutableStateOf(settings.hardwareAcceleration) }
+    var hwAccel by rememberSaveable { mutableStateOf(settings.hardwareAcceleration) }
     var langExpanded by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
     var saveFailed by remember { mutableStateOf(false) }
     var backupBusy by remember { mutableStateOf(false) }
+    val controlsEnabled = !saving && !backupBusy
 
-    val selectedLangLabel = SUPPORTED_SUBTITLE_LANGUAGES.firstOrNull { it.first == selectedLang }?.second ?: "English"
+    val selectedLangLabel = SUPPORTED_SUBTITLE_LANGUAGES.firstOrNull { it.first == selectedLang }?.second
+        ?: selectedLang.uppercase(Locale.ROOT)
 
     VlcXPlayerTheme(oledDarkMode, paletteId) {
         val colors = LocalXColors.current
@@ -135,11 +139,12 @@ fun SettingsDialog(
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    PalettePicker(VeloPalette.resolve(paletteId)) { paletteId = it.name }
+                    PalettePicker(VeloPalette.resolve(paletteId), enabled = controlsEnabled) { paletteId = it.name }
                     SettingsSwitchRow(
                         title = "Pure black background",
                         subtitle = "Turn off for a softly tinted background",
                         checked = oledDarkMode,
+                        enabled = controlsEnabled,
                         onCheckedChange = { oledDarkMode = it }
                     )
 
@@ -149,12 +154,14 @@ fun SettingsDialog(
                         title = "Auto-Match Subtitles on Phone",
                         subtitle = "Automatically attach matching local .srt/.ass/.vtt files when a video opens",
                         checked = autoMatchLocal,
+                        enabled = controlsEnabled,
                         onCheckedChange = { autoMatchLocal = it }
                     )
 
                     // Optional SAF folder grant for scanning Downloads / Movies subtitles on Android 13-16
                     OutlinedButton(
                         onClick = onPickSubtitleFolder,
+                        enabled = controlsEnabled,
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(5.dp)
                     ) {
@@ -195,13 +202,13 @@ fun SettingsDialog(
                                 .clip(RoundedCornerShape(5.dp))
                                 .background(colors.surfaceElevated)
                                 .border(0.75.dp, colors.border, RoundedCornerShape(5.dp))
-                                .clickable { langExpanded = true }
+                                .clickable(enabled = controlsEnabled) { langExpanded = true }
                                 .padding(horizontal = 14.dp, vertical = 12.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(selectedLangLabel, color = XTextPrimary, fontSize = 14.sp)
-                            Text(selectedLang.uppercase(), color = AccentText, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            Text(selectedLang.uppercase(Locale.ROOT), color = AccentText, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         }
                         DropdownMenu(
                             expanded = langExpanded,
@@ -224,6 +231,7 @@ fun SettingsDialog(
                         title = "Find Missing Subtitles Online",
                         subtitle = "Uses only the video's fingerprint and language when no local or embedded track is available. Requires an OpenSubtitles API key.",
                         checked = autoFetch,
+                        enabled = controlsEnabled,
                         onCheckedChange = { autoFetch = it }
                     )
 
@@ -231,23 +239,25 @@ fun SettingsDialog(
                         title = "Try clear title matches too",
                         subtitle = "If the fingerprint is inconclusive, sends the title and, for shows, its season and episode to OpenSubtitles. Ambiguous releases still stay manual.",
                         checked = titleFallback,
+                        enabled = controlsEnabled,
                         onCheckedChange = { titleFallback = it }
                     )
                     SettingsSwitchRow(
                         title = "Remember defaults for each series",
                         subtitle = "New episodes inherit subtitle language, delay, speed and audio choice from the same numbered season. Saved file choices win.",
                         checked = useSeriesDefaults,
+                        enabled = controlsEnabled,
                         onCheckedChange = { useSeriesDefaults = it }
                     )
                     Text("Subtitle Appearance", color = AccentText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                     Text("Applies when the player opens a video. Bitmap tracks and some styled subtitles can keep their original appearance.",
                         color = XTextSecondary, fontSize = 11.sp)
-                    SubtitleAppearanceSlider("Text size", "$subtitleScale%", subtitleScale, 75..160, 5) { subtitleScale = it }
-                    SubtitleAppearanceSlider("Black background", "$subtitleBackground%", subtitleBackground, 0..100, 10) { subtitleBackground = it }
-                    SubtitleAppearanceSlider("Raise above bottom", "$subtitleMargin px", subtitleMargin, 0..160, 10) { subtitleMargin = it }
+                    SubtitleAppearanceSlider("Text size", "$subtitleScale%", subtitleScale, 75..160, 5, controlsEnabled) { subtitleScale = it }
+                    SubtitleAppearanceSlider("Black background", "$subtitleBackground%", subtitleBackground, 0..100, 10, controlsEnabled) { subtitleBackground = it }
+                    SubtitleAppearanceSlider("Raise above bottom", "$subtitleMargin px", subtitleMargin, 0..160, 10, controlsEnabled) { subtitleMargin = it }
                     Box {
                         val color = SubtitleTextColor.entries.firstOrNull { it.name == subtitleColor } ?: SubtitleTextColor.WHITE
-                        OutlinedButton(onClick = { subtitleColorMenu = true }) { Text("Text color: ${color.label}") }
+                        OutlinedButton(enabled = controlsEnabled, onClick = { subtitleColorMenu = true }) { Text("Text color: ${color.label}") }
                         DropdownMenu(expanded = subtitleColorMenu, onDismissRequest = { subtitleColorMenu = false }) {
                             SubtitleTextColor.entries.forEach { option ->
                                 DropdownMenuItem(text = { Text(option.label) }, onClick = {
@@ -274,6 +284,7 @@ fun SettingsDialog(
                         title = "Auto-Calibrate on Download",
                         subtitle = "Align downloaded SRT timing with video FPS & audio speech automatically",
                         checked = autoSync,
+                        enabled = controlsEnabled,
                         onCheckedChange = { autoSync = it }
                     )
 
@@ -281,6 +292,7 @@ fun SettingsDialog(
                         title = "LibVLC Hardware Decoding",
                         subtitle = "MediaCodec HW acceleration with automatic software fallback",
                         checked = hwAccel,
+                        enabled = controlsEnabled,
                         onCheckedChange = { hwAccel = it }
                     )
 
@@ -300,6 +312,7 @@ fun SettingsDialog(
 
                     OutlinedTextField(
                         value = osApiKey,
+                        enabled = controlsEnabled,
                         visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
                         onValueChange = { osApiKey = it },
                         label = { Text("OpenSubtitles.com API Key", fontSize = 12.sp) },
@@ -320,6 +333,7 @@ fun SettingsDialog(
 
                     OutlinedTextField(
                         value = subDlKey,
+                        enabled = controlsEnabled,
                         visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
                         onValueChange = { subDlKey = it },
                         label = { Text("SubDL API Key", fontSize = 12.sp) },
@@ -340,11 +354,15 @@ fun SettingsDialog(
                     if (saveFailed) Text("Could not save settings. Your previous settings are unchanged.",
                         color = XTextPrimary, fontSize = 12.sp)
                     HorizontalDivider(color = colors.border)
-                    PortableBackupActions(
-                        enabled = !saving && !backupBusy,
-                        onBusy = { backupBusy = it },
-                        onRestored = onDismiss
-                    )
+                    if (backupActions != null) {
+                        backupActions(controlsEnabled, { backupBusy = it }, onDismiss)
+                    } else {
+                        PortableBackupActions(
+                            enabled = controlsEnabled,
+                            onBusy = { backupBusy = it },
+                            onRestored = onDismiss
+                        )
+                    }
                     Spacer(Modifier.height(2.dp))
                 }
             },
@@ -392,7 +410,7 @@ fun SettingsDialog(
 
 @Composable
 private fun SubtitleAppearanceSlider(
-    label: String, valueLabel: String, value: Int, range: IntRange, step: Int, onChange: (Int) -> Unit
+    label: String, valueLabel: String, value: Int, range: IntRange, step: Int, enabled: Boolean, onChange: (Int) -> Unit
 ) {
     Column {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -401,6 +419,7 @@ private fun SubtitleAppearanceSlider(
         }
         Slider(
             value = value.coerceIn(range).toFloat(),
+            enabled = enabled,
             valueRange = range.first.toFloat()..range.last.toFloat(),
             steps = (range.last - range.first) / step - 1,
             onValueChange = { onChange(it.roundToInt()) }
@@ -413,6 +432,7 @@ private fun SettingsSwitchRow(
     title: String,
     subtitle: String,
     checked: Boolean,
+    enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit
 ) {
     Row(
@@ -427,6 +447,7 @@ private fun SettingsSwitchRow(
         Spacer(Modifier.width(10.dp))
         Switch(
             checked = checked,
+            enabled = enabled,
             onCheckedChange = onCheckedChange,
             colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = AccentFill)
         )
@@ -434,7 +455,7 @@ private fun SettingsSwitchRow(
 }
 
 @Composable
-private fun PalettePicker(selected: VeloPalette, onSelect: (VeloPalette) -> Unit) {
+private fun PalettePicker(selected: VeloPalette, enabled: Boolean, onSelect: (VeloPalette) -> Unit) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text("Color theme", color = XTextPrimary, fontWeight = FontWeight.Medium)
@@ -446,7 +467,7 @@ private fun PalettePicker(selected: VeloPalette, onSelect: (VeloPalette) -> Unit
                 val shape = RoundedCornerShape(6.dp)
                 Box(
                     Modifier.weight(1f).height(48.dp)
-                        .selectable(active, role = Role.RadioButton) { onSelect(option) }
+                        .selectable(selected = active, enabled = enabled, role = Role.RadioButton) { onSelect(option) }
                         .padding(3.dp).clip(shape).background(option.fill)
                         .border(if (active) 2.dp else 0.dp, if (active) option.bright else Color.Transparent, shape),
                     contentAlignment = Alignment.Center

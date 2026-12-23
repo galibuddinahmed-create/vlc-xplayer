@@ -3,6 +3,8 @@ package com.vlcxplayer.app
 import android.Manifest
 import android.app.Activity
 import android.app.RecoverableSecurityException
+import android.content.ActivityNotFoundException
+import android.content.ClipData
 import android.content.Intent
 import android.content.IntentSender
 import android.content.pm.PackageManager
@@ -10,6 +12,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.os.TransactionTooLargeException
 import android.provider.MediaStore
 import android.provider.Settings
 import androidx.activity.ComponentActivity
@@ -40,8 +43,10 @@ import com.vlcxplayer.app.data.media.Formatters
 import com.vlcxplayer.app.ui.library.LibraryOneShotEvent
 import com.vlcxplayer.app.ui.library.LibraryScreen
 import com.vlcxplayer.app.ui.library.LibraryViewModel
+import com.vlcxplayer.app.ui.library.PortableBackupActions
 import com.vlcxplayer.app.ui.theme.VlcXPlayerTheme
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -53,6 +58,8 @@ class MainActivity : ComponentActivity() {
     private val videoAccess = mutableStateOf(VideoAccess.NONE)
     private var lastRequestedRefreshAt = 0L
     private var returningFromPermissionSettings = false
+    private var lastResumeLaunchAt = 0L
+    private var resumeWatchedJob: Job? = null
 
     private enum class DeleteStep { CONFIRM, WRITE_PERMISSION, LEGACY_DELETE, LEGACY_CONSENT, ANDROID_11_PREPARE, ANDROID_11_CONSENT }
     private data class DeleteBatch(
@@ -63,7 +70,8 @@ class MainActivity : ComponentActivity() {
         val names: List<String> = emptyList(),
         val totalBytes: Long = 0L,
         val hasUnknownSize: Boolean = false,
-        val trash: Boolean = false
+        val trash: Boolean = false,
+        val skippedMissing: Int = 0
     )
     private data class LegacyDeleteAttempt(val removed: Boolean = false, val consent: IntentSender? = null)
     private val pendingDelete = mutableStateOf<DeleteBatch?>(null)
@@ -93,13 +101,17 @@ class MainActivity : ComponentActivity() {
     ) { treeUri: Uri? ->
         storageGate.whenReady {
             if (treeUri != null) {
-                runCatching {
+                val persisted = runCatching {
                     contentResolver.takePersistableUriPermission(
                         treeUri,
                         Intent.FLAG_GRANT_READ_URI_PERMISSION
                     )
+                }.isSuccess
+                if (persisted) {
+                    viewModel.setLocalSubtitleFolderUri(treeUri.toString())
+                } else {
+                    viewModel.showBanner("Could not persist access to that subtitle folder")
                 }
-                viewModel.setLocalSubtitleFolderUri(treeUri.toString())
             }
         }
     }
@@ -176,8 +188,20 @@ class MainActivity : ComponentActivity() {
                     hasPartialMediaAccess = videoAccess.value == VideoAccess.SELECTED,
                     onRequestPermission = { requestVideoPermission() },
                     onOpenPermissionSettings = ::openPermissionSettings,
-                    onPickSingleVideo = { openDocumentLauncher.launch(arrayOf("video/*")) },
-                    onPickSubtitleFolder = { openSubtitleFolderLauncher.launch(null) },
+                    onPickSingleVideo = {
+                        try {
+                            openDocumentLauncher.launch(arrayOf("video/*"))
+                        } catch (_: ActivityNotFoundException) {
+                            viewModel.showBanner("No file picker app available on this device")
+                        }
+                    },
+                    onPickSubtitleFolder = {
+                        try {
+                            openSubtitleFolderLauncher.launch(null)
+                        } catch (_: ActivityNotFoundException) {
+                            viewModel.showBanner("No folder picker app available on this device")
+                        }
+                    },
                     onRefresh = { viewModel.refreshLibrary(silent = false) },
                     onSelectTab = viewModel::selectTab,
                     onOpenFolder = viewModel::openFolder,
@@ -193,21 +217,26 @@ class MainActivity : ComponentActivity() {
                         launchPlayer(video.uri, video.displayName, uris, titles, index)
                     },
                     onResumeWatched = { item ->
-                        val stream = StreamAddress.parse(item.uriString)
-                        val uri = Uri.parse(item.uriString)
-                        if (stream == null) {
-                            launchPlayer(uri, item.title, listOf(item.uriString), listOf(item.title), 0)
-                        } else {
-                            lifecycleScope.launch {
-                                val remembered = try {
-                                    (application as XPlayerApplication).playbackHistory.isRemembered(stream.url).await()
-                                } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                                    throw cancelled
-                                } catch (_: Exception) {
-                                    false
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - lastResumeLaunchAt >= 500L) {
+                            lastResumeLaunchAt = now
+                            val stream = StreamAddress.parse(item.uriString)
+                            if (stream == null) {
+                                val cleanUriString = item.uriString.trim()
+                                launchPlayer(Uri.parse(cleanUriString), item.title, listOf(cleanUriString), listOf(item.title), 0)
+                            } else {
+                                resumeWatchedJob?.cancel()
+                                resumeWatchedJob = lifecycleScope.launch {
+                                    val remembered = try {
+                                        (application as XPlayerApplication).playbackHistory.isRemembered(stream.url).await()
+                                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                        throw cancelled
+                                    } catch (_: Exception) {
+                                        false
+                                    }
+                                    launchPlayer(Uri.parse(stream.url), stream.label, listOf(stream.url), listOf(stream.label),
+                                        0, saveNetworkStream = remembered, resumeExistingHistory = true)
                                 }
-                                launchPlayer(uri, stream.label, listOf(stream.url), listOf(stream.label),
-                                    0, saveNetworkStream = remembered, resumeExistingHistory = true)
                             }
                         }
                     },
@@ -231,7 +260,15 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     onDeleteStream = viewModel::deleteStream,
-                    onSaveSettings = viewModel::updateSettings
+                    onSaveSettings = viewModel::updateSettings,
+                    backupActions = { enabled, onBusy, onRestored ->
+                        PortableBackupActions(
+                            enabled = enabled,
+                            onBusy = onBusy,
+                            onRestored = onRestored,
+                            holder = viewModel.backupHolder
+                        )
+                    }
                 )
                 val batch = pendingDelete.value
                 if (batch?.step == DeleteStep.CONFIRM) {
@@ -282,6 +319,7 @@ class MainActivity : ComponentActivity() {
                 putLong("totalBytes", batch.totalBytes)
                 putBoolean("unknownSize", batch.hasUnknownSize)
                 putBoolean("trash", batch.trash)
+                putInt("skippedMissing", batch.skippedMissing)
             })
         }
         super.onSaveInstanceState(outState)
@@ -299,7 +337,7 @@ class MainActivity : ComponentActivity() {
         val names = saved.getStringArrayList("names").orEmpty().take(uris.size).map { it.take(160) }
         val trash = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && saved.getBoolean("trash")
         return DeleteBatch(uris, step, next, deleted, names, saved.getLong("totalBytes").coerceAtLeast(0L),
-            saved.getBoolean("unknownSize"), trash)
+            saved.getBoolean("unknownSize"), trash, saved.getInt("skippedMissing").coerceAtLeast(0))
     }
 
     private fun isPublicMediaItem(uri: Uri): Boolean =
@@ -341,16 +379,36 @@ class MainActivity : ComponentActivity() {
         val preparing = batch.copy(step = DeleteStep.ANDROID_11_PREPARE)
         pendingDelete.value = preparing
         lifecycleScope.launch {
+            val (existingUris, skippedCount) = withContext(Dispatchers.IO) {
+                val existing = batch.uris.filter { uri ->
+                    try {
+                        contentResolver.query(uri, arrayOf(MediaStore.Video.Media._ID), null, null, null)?.use { c ->
+                            c.moveToFirst()
+                        } == true
+                    } catch (_: RuntimeException) {
+                        false
+                    }
+                }
+                existing to (batch.uris.size - existing.size)
+            }
+            if (pendingDelete.value != preparing) return@launch
+            if (existingUris.isEmpty()) {
+                finishDelete(preparing, "Selected videos are no longer available in MediaStore")
+                return@launch
+            }
+            val activeBatch = if (skippedCount > 0) {
+                preparing.copy(uris = existingUris, skippedMissing = skippedCount)
+            } else preparing
             val sender = withContext(Dispatchers.IO) {
                 try {
-                    MediaStore.createTrashRequest(contentResolver, batch.uris, true).intentSender
+                    MediaStore.createTrashRequest(contentResolver, activeBatch.uris, true).intentSender
                 } catch (_: RuntimeException) {
                     null
                 }
             }
             if (pendingDelete.value != preparing) return@launch
-            if (sender == null) finishDelete(preparing, "Unable to request Android trash; no files changed")
-            else launchDeleteConsent(preparing.copy(step = DeleteStep.ANDROID_11_CONSENT), sender)
+            if (sender == null) finishDelete(activeBatch, "Unable to request Android trash; no files changed")
+            else launchDeleteConsent(activeBatch.copy(step = DeleteStep.ANDROID_11_CONSENT), sender)
         }
     }
 
@@ -425,26 +483,55 @@ class MainActivity : ComponentActivity() {
             unconfirmed == 0 -> "Deleted $deleted videos"
             else -> "Deleted $deleted of ${batch.uris.size} videos"
         }
-        viewModel.showBanner(if (detail != null && deleted != 0) "$base. $detail." else base)
+        val skippedNote = if (batch.skippedMissing > 0) {
+            "Skipped ${batch.skippedMissing} video(s) already removed outside Velo"
+        } else null
+        val message = when {
+            deleted == 0 && detail != null -> listOfNotNull(detail, skippedNote).joinToString(". ")
+            detail != null && deleted != 0 -> "$base. ${listOfNotNull(detail, skippedNote).joinToString(". ")}."
+            skippedNote != null -> "$base. $skippedNote."
+            else -> base
+        }
+        viewModel.showBanner(message)
     }
 
     private fun shareVideoUris(uris: List<Uri>) {
         if (uris.isEmpty()) return
+        if (uris.size > 250) {
+            viewModel.showBanner("Select up to 250 videos to share at once")
+            return
+        }
+        val clip = ClipData.newRawUri(
+            if (uris.size == 1) "Video" else "Videos",
+            uris.first()
+        ).apply {
+            for (i in 1 until uris.size) {
+                addItem(ClipData.Item(uris[i]))
+            }
+        }
         val intent = if (uris.size == 1) {
             Intent(Intent.ACTION_SEND).apply {
                 type = "video/*"
                 putExtra(Intent.EXTRA_STREAM, uris.first())
+                clipData = clip
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
         } else {
             Intent(Intent.ACTION_SEND_MULTIPLE).apply {
                 type = "video/*"
                 putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
+                clipData = clip
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
         }
-        runCatching {
+        try {
             startActivity(Intent.createChooser(intent, if (uris.size == 1) "Share Video" else "Share ${uris.size} Videos"))
+        } catch (_: ActivityNotFoundException) {
+            viewModel.showBanner("No app available to share videos")
+        } catch (_: TransactionTooLargeException) {
+            viewModel.showBanner("Too many videos selected to share; try fewer items")
+        } catch (_: RuntimeException) {
+            viewModel.showBanner("Could not open share sheet; try selecting fewer videos")
         }
     }
 
@@ -479,9 +566,12 @@ class MainActivity : ComponentActivity() {
             }
             viewModel.startAutoRefreshObserver()
             val now = SystemClock.elapsedRealtime()
-            // The MediaStore observer handles ordinary updates. Refresh after permission actions and
-            // downgrade immediately, but do not rescan the whole library on every quick return.
-            if (force || changed || settingsReturn || lastRequestedRefreshAt == 0L || now - lastRequestedRefreshAt >= 30_000L) {
+            // The MediaStore observer handles ordinary updates. Refresh after permission actions,
+            // downgrade immediately, and when using SELECTED access (since swapping selected items
+            // in Android Settings does not change VideoAccess or fire the MediaStore observer).
+            if (force || changed || settingsReturn || access == VideoAccess.SELECTED ||
+                lastRequestedRefreshAt == 0L || now - lastRequestedRefreshAt >= 30_000L
+            ) {
                 lastRequestedRefreshAt = now
                 viewModel.refreshLibrary(silent = true)
             }
@@ -492,16 +582,20 @@ class MainActivity : ComponentActivity() {
         returningFromPermissionSettings = true
         try {
             startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
-        } catch (_: android.content.ActivityNotFoundException) {
+        } catch (_: ActivityNotFoundException) {
             returningFromPermissionSettings = false
             viewModel.showBanner("Open Android Settings → Apps → Velo → Permissions.")
         }
     }
 
     private fun requestVideoPermission() {
-        storagePermissionLauncher.launch(if (Build.VERSION.SDK_INT >= 34)
-            arrayOf(requiredVideoPermission(), Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
-        else arrayOf(requiredVideoPermission()))
+        try {
+            storagePermissionLauncher.launch(if (Build.VERSION.SDK_INT >= 34)
+                arrayOf(requiredVideoPermission(), Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+            else arrayOf(requiredVideoPermission()))
+        } catch (_: ActivityNotFoundException) {
+            viewModel.showBanner("Could not open permission dialog. Open Android Settings → Apps → Velo → Permissions.")
+        }
     }
 
     private fun launchPlayer(

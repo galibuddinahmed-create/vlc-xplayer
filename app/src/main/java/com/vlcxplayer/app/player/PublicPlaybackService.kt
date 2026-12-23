@@ -26,13 +26,36 @@ class PublicPlaybackService : Service() {
         else if (!playing && playbackWakeLock.isHeld) playbackWakeLock.release()
     }
 
+    private fun startForegroundCompat(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIFICATION, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        else startForeground(NOTIFICATION, notification)
+    }
+
+    private fun stopSelfAfterForeground(startId: Int) {
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(NotificationChannel(CHANNEL, "Background playback", NotificationManager.IMPORTANCE_LOW))
+        val notification = Notification.Builder(this, CHANNEL)
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setContentTitle("Velo background audio")
+            .setCategory(Notification.CATEGORY_TRANSPORT)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .build()
+        startForegroundCompat(notification)
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf(startId)
+    }
+
     @Suppress("DEPRECATION")
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val incoming = intent?.getStringExtra(EXTRA_KEY)
         val token = intent?.getParcelableExtra<MediaSession.Token>(EXTRA_TOKEN)
         val stop = intent?.getParcelableExtra<PendingIntent>(EXTRA_STOP)
-        if (incoming == null || incoming != expectedKey || token == null || stop == null) {
-            stopSelf(startId)
+        if (incoming == null || incoming != expectedKey || pendingStop || token == null || stop == null) {
+            if (activeKey == null || activeKey != expectedKey) {
+                stopSelfAfterForeground(startId)
+            } else {
+                stopSelf(startId)
+            }
             return START_NOT_STICKY
         }
         key = incoming
@@ -48,8 +71,7 @@ class PublicPlaybackService : Service() {
             .setStyle(Notification.MediaStyle().setMediaSession(token).setShowActionsInCompactView(0))
             .addAction(Notification.Action.Builder(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stop).build())
             .build()
-        if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIFICATION, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
-        else startForeground(NOTIFICATION, notification)
+        startForegroundCompat(notification)
         active = WeakReference(this)
         activeKey = incoming
         keepCpu(initialPlaying)
@@ -64,6 +86,7 @@ class PublicPlaybackService : Service() {
             activeKey = null
             active = null
         }
+        if (expectedKey == null) pendingStop = false
         key?.let {
             sendBroadcast(Intent(PlayerAudioSession.ACTION_TRANSPORT).setPackage(packageName)
                 .putExtra(EXTRA_KEY, it).putExtra(PlayerAudioSession.EXTRA_COMMAND, PlayerAudioSession.BACKGROUND_ENDED))
@@ -80,6 +103,7 @@ class PublicPlaybackService : Service() {
         @Volatile internal var activeKey: String? = null
             private set
         @Volatile internal var expectedKey: String? = null
+        @Volatile internal var pendingStop: Boolean = false
         private var active: WeakReference<PublicPlaybackService>? = null
         private var initialPlaying = false
 

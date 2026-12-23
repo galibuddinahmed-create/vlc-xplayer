@@ -51,8 +51,18 @@ interface PlaybackStateDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun hideWatchHistory(item: HiddenPlaybackHistoryEntity)
 
+    @Transaction
+    suspend fun hideWatchHistoryAll(entries: List<HiddenPlaybackHistoryEntity>) {
+        entries.forEach { hideWatchHistory(it) }
+    }
+
     @Query("DELETE FROM hidden_playback_history WHERE uriString IN (:uriStrings)")
     suspend fun unhideWatchHistory(uriStrings: List<String>)
+
+    @Transaction
+    suspend fun unhideWatchHistoryChunked(uriStrings: List<String>) {
+        uriStrings.chunked(500).forEach { unhideWatchHistory(it) }
+    }
 
     @Query("DELETE FROM playback_states WHERE uriString IN (:uriStrings)")
     suspend fun deleteStateChunk(uriStrings: List<String>)

@@ -65,12 +65,32 @@ class XPlayerApplication : Application(), SingletonImageLoader.Factory {
         _storageFailure.value = failure
     }
 
-    internal fun reportStorageReadFailure(area: StorageArea, error: Exception) {
+    private fun isCorruption(error: Throwable): Boolean {
+        var current: Throwable? = error
+        while (current != null) {
+            when (current) {
+                is CorruptionException,
+                is SQLiteDatabaseCorruptException -> return true
+                is IllegalStateException -> {
+                    val msg = current.message
+                    if (msg != null && (
+                            msg.contains("Room", ignoreCase = true) ||
+                            msg.contains("schema", ignoreCase = true) ||
+                            msg.contains("migration", ignoreCase = true) ||
+                            msg.contains("integrity", ignoreCase = true)
+                        )
+                    ) return true
+                }
+            }
+            current = current.cause
+        }
+        return false
+    }
+
+    internal fun reportStorageReadFailure(area: StorageArea, error: Throwable) {
         val existing = _storageFailure.value
         if (existing?.corruption != true) {
-            reportStorageFailure(StorageFailure(
-                area, corruption = error is CorruptionException || error is SQLiteDatabaseCorruptException
-            ))
+            reportStorageFailure(StorageFailure(area, corruption = isCorruption(error)))
         }
     }
 
@@ -81,43 +101,89 @@ class XPlayerApplication : Application(), SingletonImageLoader.Factory {
             awaitCancellation()
         }
 
+    private suspend inline fun <T> attemptRead(block: () -> T): Result<T> =
+        try {
+            Result.success(block())
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Result.failure(error)
+        }
+
     private suspend inline fun <T> readIfHealthy(block: () -> T): T? =
-        try { block() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }
+        attemptRead(block).getOrNull()
 
     internal suspend fun verifyStorage(): StorageFailure? = storageCheck.withLock {
         if (prepared && _storageFailure.value == null) return@withLock null
         withContext(Dispatchers.IO) {
-            val legacySettings = readIfHealthy { legacyPreferences.verifyStorage() }
-            val legacyDb = readIfHealthy { legacyDatabase.openHelper.writableDatabase; legacyDatabase }
-
             // Both fallback paths are separate persistent stores. An unreadable original file
-            // is never cleared, rewritten with defaults,.
-            preferences = if (legacySettings != null) legacyPreferences else
-                publicFallbackPreferences ?: UserPreferences(this@XPlayerApplication, "xplayer_public_recovery", ::reportStorageFailure).also { publicFallbackPreferences = it }
-            if (readIfHealthy { preferences.verifyStorage() } == null) {
-                return@withContext StorageFailure(StorageArea.SETTINGS, corruption = true).also(::reportStorageFailure)
+            // is never cleared or rewritten with defaults.
+            val legacySettingsResult = attemptRead { legacyPreferences.verifyStorage() }
+            val legacySettingsError = legacySettingsResult.exceptionOrNull()
+            val legacySettingsHealthy = legacySettingsResult.isSuccess
+            if (legacySettingsError != null && !isCorruption(legacySettingsError)) {
+                return@withContext StorageFailure(StorageArea.SETTINGS, corruption = false).also(::reportStorageFailure)
             }
-            database = legacyDb ?: publicFallbackDatabase
-                ?: AppDatabase.build(this@XPlayerApplication, "vlcxplayer-public-recovery.db", ::reportStorageFailure)
-                    .also { publicFallbackDatabase = it }
-            if (readIfHealthy { database.openHelper.writableDatabase } == null) {
-                return@withContext StorageFailure(StorageArea.DATABASE, corruption = true).also(::reportStorageFailure)
+            val chosenPrefs = if (legacySettingsHealthy) {
+                legacyPreferences
+            } else {
+                val fallback = publicFallbackPreferences
+                    ?: UserPreferences(this@XPlayerApplication, "xplayer_public_recovery", ::reportStorageFailure)
+                        .also { publicFallbackPreferences = it }
+                val fallbackError = attemptRead { fallback.verifyStorage() }.exceptionOrNull()
+                if (fallbackError != null) {
+                    return@withContext StorageFailure(StorageArea.SETTINGS, corruption = isCorruption(fallbackError))
+                        .also(::reportStorageFailure)
+                }
+                fallback
             }
+
+            val legacyDbResult = attemptRead { legacyDatabase.openHelper.writableDatabase }
+            val legacyDbError = legacyDbResult.exceptionOrNull()
+            val legacyDbHealthy = legacyDbResult.isSuccess
+            if (legacyDbError != null && !isCorruption(legacyDbError)) {
+                return@withContext StorageFailure(StorageArea.DATABASE, corruption = false).also(::reportStorageFailure)
+            }
+            val chosenDb = if (legacyDbHealthy) {
+                legacyDatabase
+            } else {
+                val fallback = publicFallbackDatabase
+                    ?: AppDatabase.build(this@XPlayerApplication, "vlcxplayer-public-recovery.db", ::reportStorageFailure)
+                        .also { publicFallbackDatabase = it }
+                val fallbackError = attemptRead { fallback.openHelper.writableDatabase }.exceptionOrNull()
+                if (fallbackError != null) {
+                    return@withContext StorageFailure(StorageArea.DATABASE, corruption = isCorruption(fallbackError))
+                        .also(::reportStorageFailure)
+                }
+                fallback
+            }
+
+            val databaseChanged = !::database.isInitialized || !::playbackHistory.isInitialized || database !== chosenDb
+            preferences = chosenPrefs
+            database = chosenDb
             usingSeparatePublicStorage = preferences !== legacyPreferences || database !== legacyDatabase
-            playbackHistory = PlaybackHistoryStore(database.playbackStateDao(), writes)
+            if (databaseChanged) {
+                playbackHistory = PlaybackHistoryStore(
+                    database.playbackStateDao(),
+                    writes,
+                    onStorageError = { error -> reportStorageReadFailure(StorageArea.DATABASE, error) }
+                )
+            }
 
             prepared = true
             _storageFailure.value = null
-            val chosenDb = database
-            val chosenPrefs = preferences
+            // Never merge a pending backup import from one store pair into the other.
+            val matchingPair = (legacyDbHealthy && legacySettingsHealthy) || (!legacyDbHealthy && !legacySettingsHealthy)
             writes.launch {
-                readIfHealthy {
-                    PortableBackupRepository(this@XPlayerApplication, chosenDb.playbackStateDao(), chosenPrefs)
-                        .resumePendingImport()
+                if (matchingPair) {
+                    readIfHealthy {
+                        PortableBackupRepository(this@XPlayerApplication, chosenDb.playbackStateDao(), chosenPrefs)
+                            .resumePendingImport()
+                    }
                 }
                 // Do not prune against a fallback history with missing references to old assets.
-                if (legacyDb != null) readIfHealthy {
-                    SubtitleAssetStore(filesDir).pruneUnreferencedWorkingFiles(legacyDb.playbackStateDao().savedSubtitlePaths())
+                if (legacyDbHealthy) readIfHealthy {
+                    SubtitleAssetStore(filesDir).pruneUnreferencedWorkingFiles(legacyDatabase.playbackStateDao().savedSubtitlePaths())
                 }
             }
             null

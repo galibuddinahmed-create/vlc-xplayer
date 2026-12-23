@@ -55,6 +55,7 @@ class VlcPlayerController(
     private var resolvingContent = false
     private var hostActive = false
     private var audioWithoutVideoOutput = false
+    private var videoOutputAttached = false
     private var nativeInputStarted = false
     private var needsVideoRebind = false
     private var resumeOpeningInput = false
@@ -297,6 +298,7 @@ class VlcPlayerController(
         if (released.get()) return
         if (nativeInputStarted) needsVideoRebind = true
         output.visible = false
+        videoOutputAttached = false
         output.detach()
     }
 
@@ -308,6 +310,7 @@ class VlcPlayerController(
         layout.post {
             if (released.get() || !output.visible || output.layout !== layout) return@post
             if (bindOutput()) {
+                if (!videoOutputAttached) return@post
                 runCatching { mediaPlayer.updateVideoSurfaces() }
                 if (needsVideoRebind && hostActive && nativeInputStarted && playbackReady &&
                     layout.isAttachedToWindow && layout.width > 0 && layout.height > 0
@@ -350,7 +353,9 @@ class VlcPlayerController(
     }
 
     private fun bindOutput(): Boolean {
-        if (!output.ensureAttached() && !audioWithoutVideoOutput) return false
+        val attached = output.ensureAttached()
+        videoOutputAttached = attached
+        if (!attached && !audioWithoutVideoOutput) return false
         if (hostActive && !resolvingContent) pendingPlayRequest?.let { req ->
             val asset = readyAsset
             readyAsset = null
@@ -524,16 +529,21 @@ class VlcPlayerController(
         }
     }
 
+    private fun ensurePlaybackAudioFocus(pauseIfDenied: Boolean = false): Boolean {
+        if (requestAudioFocus()) return true
+        pauseWhenReady = true
+        if (pauseIfDenied) runCatching { mediaPlayer.pause() }
+        isPlaying = false
+        isBuffering = false
+        onBufferingProgress(null)
+        onPlaybackStateChanged(false, false)
+        onAudioFocusDenied()
+        return false
+    }
+
     private fun startNativePlayback(primePaused: Boolean = false): Boolean {
         if (!hostActive || !nativeInputStarted || released.get()) return false
-        if (!primePaused && !requestAudioFocus()) {
-            pauseWhenReady = true
-            isBuffering = false
-            onBufferingProgress(null)
-            onPlaybackStateChanged(false, false)
-            onAudioFocusDenied()
-            return false
-        }
+        if (!primePaused && !ensurePlaybackAudioFocus()) return false
         if (primePaused) mediaPlayer.volume = 0 else mediaPlayer.volume = requestedVolumePercent
         mediaPlayer.play()
         return true
@@ -563,7 +573,7 @@ class VlcPlayerController(
                 if (needsVideoRebind && output.visible) refreshVideoOutput()
                 if (!mediaPlayer.isPlaying) {
                     startNativePlayback()
-                } else {
+                } else if (ensurePlaybackAudioFocus(pauseIfDenied = true)) {
                     mediaPlayer.volume = requestedVolumePercent
                 }
             }
@@ -582,7 +592,9 @@ class VlcPlayerController(
         if (!hostActive || !seekable || durationMs <= 0L) return
         val restore = pendingSeekMs
         pendingSeekMs = 0L
-        if (restore > 0L && restore < durationMs) seekTo(restore)
+        if (restore > 0L && restore < durationMs && !seekTo(restore)) {
+            pendingSeekMs = restore
+        }
     }
 
     fun seekTo(ms: Long): Boolean {

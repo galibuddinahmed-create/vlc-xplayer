@@ -25,33 +25,58 @@ internal class LibraryRefreshController(
     val isInitialLoading = MutableStateFlow(true)
     val isRefreshing = MutableStateFlow(false)
 
+    private val stateLock = Any()
     private var refreshGeneration = 0L
     private var refreshJob: Job? = null
     private var indicatorHoldJob: Job? = null
+    private var manualRefreshInFlight = false
+    private var pendingManualErrorHandler: ((Exception) -> Unit)? = null
 
     fun refresh(
         silent: Boolean,
         work: suspend () -> Unit,
         onError: (Exception) -> Unit = {}
     ) {
-        val token = ++refreshGeneration
-        val manualRefresh = !silent && !isInitialLoading.value
-        val keepIndicatorVisible = manualRefresh || isRefreshing.value
-        refreshJob?.cancel()
-        if (manualRefresh) {
-            isRefreshing.value = true
-            indicatorHoldJob?.cancel()
-            indicatorHoldJob = if (minVisibleDurationMs > 0L) {
-                scope.launch { delay(minVisibleDurationMs) }
-            } else {
-                null
+        val token: Long
+        val keepIndicatorVisible: Boolean
+        val notifyOnError: Boolean
+        val effectiveOnError: (Exception) -> Unit
+        val previousJob: Job?
+        val holdToAwait: Job?
+        synchronized(stateLock) {
+            token = ++refreshGeneration
+            val wasManualRefreshInFlight = manualRefreshInFlight
+            val startingManual = !silent && !isInitialLoading.value
+            keepIndicatorVisible = startingManual || isRefreshing.value
+            notifyOnError = !silent || wasManualRefreshInFlight
+            manualRefreshInFlight = startingManual || (silent && wasManualRefreshInFlight)
+            effectiveOnError = when {
+                !silent -> {
+                    pendingManualErrorHandler = if (startingManual) onError else null
+                    onError
+                }
+                wasManualRefreshInFlight -> pendingManualErrorHandler ?: onError
+                else -> onError
             }
+            previousJob = refreshJob
+            if (startingManual) {
+                isRefreshing.value = true
+                indicatorHoldJob?.cancel()
+                indicatorHoldJob = if (minVisibleDurationMs > 0L) {
+                    scope.launch { delay(minVisibleDurationMs) }
+                } else {
+                    null
+                }
+            }
+            holdToAwait = if (keepIndicatorVisible) indicatorHoldJob else null
         }
-        val holdToAwait = if (keepIndicatorVisible) indicatorHoldJob else null
-        refreshJob = scope.launch {
+        previousJob?.cancel()
+        val launched = scope.launch {
             try {
-                if (keepIndicatorVisible) {
-                    isRefreshing.value = true
+                synchronized(stateLock) {
+                    if (refreshGeneration == token && keepIndicatorVisible) {
+                        isRefreshing.value = true
+                    }
                 }
                 if (refreshTimeoutMs > 0L) {
                     withTimeout(refreshTimeoutMs) { work() }
@@ -60,34 +85,53 @@ internal class LibraryRefreshController(
                 }
                 holdToAwait?.join()
             } catch (timeout: TimeoutCancellationException) {
-                onError(IllegalStateException("Refresh timed out", timeout))
+                if (notifyOnError) effectiveOnError(IllegalStateException("Refresh timed out", timeout))
                 holdToAwait?.join()
             } catch (cancelled: CancellationException) {
-                if (refreshGeneration == token) {
-                    indicatorHoldJob?.cancel()
-                    indicatorHoldJob = null
+                synchronized(stateLock) {
+                    if (refreshGeneration == token) {
+                        indicatorHoldJob?.cancel()
+                        indicatorHoldJob = null
+                    }
                 }
                 throw cancelled
             } catch (error: Exception) {
-                onError(error)
+                if (notifyOnError) effectiveOnError(error)
                 holdToAwait?.join()
             } finally {
-                if (refreshGeneration == token) {
-                    indicatorHoldJob = null
-                    isInitialLoading.value = false
-                    isRefreshing.value = false
+                synchronized(stateLock) {
+                    if (refreshGeneration == token) {
+                        indicatorHoldJob = null
+                        manualRefreshInFlight = false
+                        pendingManualErrorHandler = null
+                        isRefreshing.value = false
+                        isInitialLoading.value = false
+                    }
                 }
+            }
+        }
+        synchronized(stateLock) {
+            if (refreshGeneration == token) {
+                refreshJob = launched
             }
         }
     }
 
     fun cancelAndReset() {
-        ++refreshGeneration
-        indicatorHoldJob?.cancel()
-        indicatorHoldJob = null
-        refreshJob?.cancel()
-        refreshJob = null
-        isInitialLoading.value = false
-        isRefreshing.value = false
+        val jobToCancel: Job?
+        val holdToCancel: Job?
+        synchronized(stateLock) {
+            ++refreshGeneration
+            holdToCancel = indicatorHoldJob
+            indicatorHoldJob = null
+            jobToCancel = refreshJob
+            refreshJob = null
+            manualRefreshInFlight = false
+            pendingManualErrorHandler = null
+            isRefreshing.value = false
+            isInitialLoading.value = false
+        }
+        holdToCancel?.cancel()
+        jobToCancel?.cancel()
     }
 }
